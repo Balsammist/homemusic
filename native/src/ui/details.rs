@@ -105,7 +105,12 @@ impl LyricLine {
         };
         if self.timing.is_empty() {
             if smooth {
-                return reveal(0, glyphs, self.seconds, line_end.unwrap_or(self.seconds + 4.));
+                return reveal(
+                    0,
+                    glyphs,
+                    self.seconds,
+                    line_end.unwrap_or(self.seconds + 4.),
+                );
             }
             return (glyphs, 0);
         }
@@ -127,7 +132,8 @@ impl LyricLine {
             + previous.map_or(0.7, |word| {
                 (word.end.unwrap_or(current.begin) - word.begin).clamp(0.2, 1.2)
             });
-        let deadline = following.map_or(f64::INFINITY, |word| word.begin)
+        let deadline = following
+            .map_or(f64::INFINITY, |word| word.begin)
             .min(line_end.unwrap_or(f64::INFINITY));
         let finish = current
             .end
@@ -260,6 +266,13 @@ pub fn show(
         }
     });
     header.append(&close);
+    let recenter = super::button(
+        "Вернуться к текущей строке",
+        Some("location-center-symbolic"),
+        "tonal",
+    );
+    recenter.set_visible(false);
+    header.insert_child_after(&recenter, Some(&header_title));
     let fullscreen = super::icon_button("view-fullscreen-symbolic", "Полноэкранный текст", "flat");
     fullscreen.set_visible(!artist_only && !album_only);
     header.insert_child_after(&fullscreen, Some(&header_title));
@@ -411,13 +424,53 @@ pub fn show(
     }
     let synced: Rc<RefCell<Vec<LyricRow>>> = Rc::default();
     let active = Rc::new(Cell::new(None::<usize>));
+    let manual_scroll = Rc::new(Cell::new(0));
+    let manual_for_input = manual_scroll.clone();
+    let recenter_for_input = recenter.clone();
+    let scroll_input = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    scroll_input.set_propagation_phase(gtk::PropagationPhase::Capture);
+    scroll_input.connect_scroll(move |_, _, _| {
+        manual_for_input.set(glib::monotonic_time() + 4_000_000);
+        recenter_for_input.set_visible(true);
+        glib::Propagation::Proceed
+    });
+    lyrics_scroll.add_controller(scroll_input);
+    let manual_for_drag = manual_scroll.clone();
+    let recenter_for_drag = recenter.clone();
+    let scrollbar_drag = gtk::GestureDrag::new();
+    scrollbar_drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+    scrollbar_drag.connect_drag_update(move |_, _, _| {
+        manual_for_drag.set(glib::monotonic_time() + 4_000_000);
+        recenter_for_drag.set_visible(true);
+    });
+    lyrics_scroll.vscrollbar().add_controller(scrollbar_drag);
+    let manual_for_keys = manual_scroll.clone();
+    let scroll_keys = gtk::EventControllerKey::new();
+    scroll_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    scroll_keys.connect_key_pressed(move |_, key, _, _| {
+        if matches!(
+            key,
+            gtk::gdk::Key::Page_Up
+                | gtk::gdk::Key::Page_Down
+                | gtk::gdk::Key::Home
+                | gtk::gdk::Key::End
+                | gtk::gdk::Key::Up
+                | gtk::gdk::Key::Down
+        ) {
+            manual_for_keys.set(glib::monotonic_time() + 4_000_000);
+        }
+        glib::Propagation::Proceed
+    });
+    lyrics_scroll.add_controller(scroll_keys);
     let closed = Rc::new(Cell::new(false));
     let timer_lines = synced.clone();
     let timer_active = active.clone();
     let timer_closed = closed.clone();
     let timer_box = lines_box.clone();
     let timer_container = lyrics_box.clone();
+    let manual_timer = manual_scroll.clone();
     let scroll_animation = Cell::new(None::<(i64, f64, f64)>);
+    let previous_target = Cell::new(None::<f64>);
     let previous_paint = Cell::new(None);
     lyrics_scroll.add_tick_callback(move |timer_scroll, clock| {
         if timer_closed.get() {
@@ -478,26 +531,26 @@ pub fn show(
             update_test_state(test_generation, |state| {
                 state["max_blur"] = serde_json::json!(max_blur)
             });
-            if follow
-                && let Some(i) = current
-                && let Some(bounds) = lines[i].container.compute_bounds(&timer_box)
-            {
-                let adjustment = timer_scroll.vadjustment();
-                let top = timer_box
-                    .compute_bounds(&timer_container)
-                    .map(|b| f64::from(b.y()))
-                    .unwrap_or(0.)
-                    + f64::from(bounds.y());
-                let target = (top - adjustment.page_size() * 0.35).clamp(
-                    adjustment.lower(),
-                    (adjustment.upper() - adjustment.page_size()).max(adjustment.lower()),
-                );
+        }
+        let adjustment = timer_scroll.vadjustment();
+        let target = if follow && frame >= manual_timer.get() {
+            current.and_then(|index| {
+                focus_target(&adjustment, &lines[index], &timer_box, &timer_container)
+            })
+        } else {
+            None
+        };
+        let old_target = previous_target.replace(target);
+        match target {
+            Some(target) if old_target.is_none_or(|old| (target - old).abs() > 1.) => {
                 if motion {
                     scroll_animation.set(Some((frame, adjustment.value(), target)));
                 } else {
                     adjustment.set_value(target);
                 }
             }
+            None => scroll_animation.set(None),
+            _ => (),
         }
         if let Some((start, at, target)) = scroll_animation.get() {
             let t = if motion {
@@ -512,17 +565,16 @@ pub fn show(
                 scroll_animation.set(None);
             }
         }
-        if appearance.animation != 0
+        let animation =
+            appearance.word_animation(current.is_some_and(|i| !lines[i].line.timing.is_empty()));
+        if animation != 0
             && let Some(i) = current
         {
             let row = &lines[i];
             let next = lines.get(i + 1).map(|next| next.line.seconds);
-            let (count, step) = row.line.progress(
-                &row.glyph_ends,
-                now,
-                next,
-                appearance.animation == 2 && motion,
-            );
+            let (count, step) =
+                row.line
+                    .progress(&row.glyph_ends, now, next, animation == 2 && motion);
             let state = (i, count, step);
             if previous_paint.replace(Some(state)) != Some(state) {
                 paint_highlight(&row.label, &row.glyph_ends, count, f64::from(step) / 16.);
@@ -534,6 +586,27 @@ pub fn show(
         }
         glib::ControlFlow::Continue
     });
+
+    {
+        let rows = synced.clone();
+        let active = active.clone();
+        let scroll = lyrics_scroll.clone();
+        let box_widget = lines_box.clone();
+        let container_widget = lyrics_box.clone();
+        let manual = manual_scroll.clone();
+        recenter.connect_clicked(move |_| {
+            manual.set(0);
+            let Some(i) = active.get() else { return };
+            let rows = rows.borrow();
+            let adjustment = scroll.vadjustment();
+            if let Some(target) = rows
+                .get(i)
+                .and_then(|row| focus_target(&adjustment, row, &box_widget, &container_widget))
+            {
+                adjustment.set_value(target);
+            }
+        });
+    }
 
     let info_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
     if let Some((description, action)) = audio_source {
@@ -596,6 +669,7 @@ pub fn show(
         });
     });
     let translate = translate_button.clone();
+    let focus_control = recenter.downgrade();
     let close_rx = rx.clone();
     window.connect_close_request(move |_| {
         closed.set(true);
@@ -623,6 +697,9 @@ pub fn show(
                     translation_id.set(translation_id.get().wrapping_add(1));
                     original_lines.borrow_mut().clear();
                     active.set(None);
+                    if let Some(button) = focus_control.upgrade() {
+                        button.set_visible(matches!(&result, Ok(found) if matches!(&found.lyrics, Lyrics::Synced(lines) if !lines.is_empty())));
+                    }
                     source.set_visible(false);
                     let result = result.map(|found| {
                         if let Some(i) = found.source {
@@ -810,7 +887,7 @@ pub fn show(
         let track = retry_track.clone();
         std::thread::spawn(move || {
             let result = fetch_lyrics(&external_agent(), &track);
-            let _ = tx.send_blocking(lyrics_event(result, appearance));
+            let _ = tx.send_blocking(lyrics_event(result, appearance, &track));
         });
     });
     std::thread::spawn(move || {
@@ -819,13 +896,15 @@ pub fn show(
             let result = if let Some(prefetch) = prefetch {
                 // A downloaded companion may have appeared after playback started.
                 saved_lyrics(&track).map(Ok).unwrap_or_else(|| {
-                    prefetch.get_or_init(|| fetch_lyrics(&agent, &track)).clone()
+                    prefetch
+                        .get_or_init(|| fetch_lyrics(&agent, &track))
+                        .clone()
                 })
             } else {
                 fetch_lyrics(&agent, &track)
             };
             if tx
-                .send_blocking(lyrics_event(result, appearance))
+                .send_blocking(lyrics_event(result, appearance, &track))
                 .is_err()
             {
                 return;
@@ -911,6 +990,79 @@ fn track_metadata(track: &Track) -> String {
     fields.join("\n")
 }
 
+fn is_lyric_credit(line: &str) -> bool {
+    let normalized = line.trim().trim_matches(['[', ']']).to_lowercase();
+    [
+        "lyrics by:",
+        "lyric by:",
+        "written by:",
+        "composer:",
+        "translation by:",
+        "translated by:",
+        "перевод:",
+        "слова:",
+    ]
+    .iter()
+    .any(|prefix| normalized.starts_with(prefix))
+}
+
+fn is_track_header(line: &str, track: &Track) -> bool {
+    let line = line.trim();
+    let title = track.title.trim();
+    let artist = track.artist.trim();
+    !title.is_empty()
+        && !artist.is_empty()
+        && [
+            format!("{title} - {artist}"),
+            format!("{artist} - {title}"),
+            format!("{title} — {artist}"),
+            format!("{artist} — {title}"),
+        ]
+        .iter()
+        .any(|header| line.eq_ignore_ascii_case(header))
+}
+
+pub(super) fn sanitize_synced_metadata(mut lines: Vec<LyricLine>, track: &Track) -> Vec<LyricLine> {
+    // Only remove known credit/header forms. A line equal to the song title can
+    // be a real lyric and is intentionally retained.
+    while lines
+        .first()
+        .is_some_and(|line| is_lyric_credit(&line.words) || is_track_header(&line.words, track))
+    {
+        lines.remove(0);
+    }
+    lines
+}
+
+fn sanitize_plain_metadata(text: &str, track: &Track) -> String {
+    let mut lines = text.lines();
+    let mut output = Vec::new();
+    while let Some(line) = lines.next() {
+        if output.is_empty() && (is_lyric_credit(line) || is_track_header(line, track)) {
+            continue;
+        }
+        output.push(line);
+    }
+    output.join("\n")
+}
+
+fn focus_target(
+    adjustment: &gtk::Adjustment,
+    line: &LyricRow,
+    lines: &gtk::Box,
+    container: &gtk::Box,
+) -> Option<f64> {
+    let bounds = line.container.compute_bounds(lines)?;
+    if adjustment.page_size() <= 0. || bounds.height() <= 0. {
+        return None;
+    }
+    let top = f64::from(lines.compute_bounds(container)?.y() + bounds.y());
+    Some((top - adjustment.page_size() * 0.35).clamp(
+        adjustment.lower(),
+        (adjustment.upper() - adjustment.page_size()).max(adjustment.lower()),
+    ))
+}
+
 fn active_line(lines: &[LyricRow], position: f64, real_timing: bool) -> Option<usize> {
     let i = lines
         .partition_point(|row| row.line.seconds <= position)
@@ -969,7 +1121,16 @@ pub(super) fn fetch_lyrics(
 fn lyrics_event(
     result: Result<super::lyric_sources::Match, String>,
     appearance: super::settings::LyricsAppearance,
+    track: &Track,
 ) -> Event {
+    let result = result.map(|mut found| {
+        found.lyrics = match found.lyrics {
+            Lyrics::Synced(lines) => Lyrics::Synced(sanitize_synced_metadata(lines, track)),
+            Lyrics::Plain(words) => Lyrics::Plain(sanitize_plain_metadata(&words, track)),
+            notice => notice,
+        };
+        found
+    });
     let versions = if let Ok(found) = &result
         && appearance.romanize
     {
@@ -1129,15 +1290,17 @@ pub(super) fn parse_lrc(value: &str) -> Vec<LyricLine> {
 }
 
 pub(super) fn external_agent() -> ureq::Agent {
-    let preference = crate::config::preference("proxy");
-    let mut config = ureq::Agent::config_builder();
-    if let Some(proxy) = preference
-        .as_str()
-        .and_then(|value| ureq::Proxy::new(value.trim()).ok())
-    {
-        config = config.proxy(Some(proxy));
-    }
-    config.build().into()
+    // Keep external requests on the configured proxy; localhost API requests use Api separately.
+    let proxy = std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("https_proxy"))
+        .or_else(|_| std::env::var("ALL_PROXY"))
+        .unwrap_or_else(|_| "http://127.0.0.1:2080".into());
+    ureq::Agent::config_builder()
+        .proxy(Some(ureq::Proxy::new(&proxy).unwrap_or_else(|_| {
+            ureq::Proxy::new("http://127.0.0.1:2080").unwrap()
+        })))
+        .build()
+        .into()
 }
 
 fn article_attempts(track: &Track) -> Vec<(&'static str, &str, &'static str)> {
@@ -1459,6 +1622,46 @@ mod tests {
     }
 
     #[test]
+    fn lyric_cleanup_removes_only_explicit_headers_and_credits() {
+        let track = Track {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            ..Track::default()
+        };
+        let lines = vec![
+            LyricLine {
+                words: "Song - Artist".into(),
+                ..LyricLine::default()
+            },
+            LyricLine {
+                words: "Lyrics by: Someone".into(),
+                ..LyricLine::default()
+            },
+            LyricLine {
+                words: "Song".into(),
+                ..LyricLine::default()
+            },
+            LyricLine {
+                words: "♪".into(),
+                ..LyricLine::default()
+            },
+        ];
+        let cleaned = sanitize_synced_metadata(lines, &track);
+        assert_eq!(
+            cleaned
+                .iter()
+                .map(|line| line.words.as_str())
+                .collect::<Vec<_>>(),
+            ["Song", "♪"]
+        );
+        assert_eq!(
+            sanitize_plain_metadata("Song - Artist\nLyrics by: Someone\nSong", &track),
+            "Song"
+        );
+        assert_eq!(sanitize_plain_metadata("Song\n♪", &track), "Song\n♪");
+    }
+
+    #[test]
     fn plain_or_invalid_lyrics_never_acquire_fake_timestamps() {
         assert!(parse_lrc("Plain words\n[00:99]Invalid\n[00:NaN]Invalid").is_empty());
     }
@@ -1469,8 +1672,16 @@ mod tests {
             seconds: 1.,
             words: "Go now!".into(),
             timing: vec![
-                LyricWord { begin: 1., end: Some(2.), byte_end: 3 },
-                LyricWord { begin: 2., end: Some(2.1), byte_end: 6 },
+                LyricWord {
+                    begin: 1.,
+                    end: Some(2.),
+                    byte_end: 3,
+                },
+                LyricWord {
+                    begin: 2.,
+                    end: Some(2.1),
+                    byte_end: 6,
+                },
             ],
             end: Some(2.02),
             ..LyricLine::default()

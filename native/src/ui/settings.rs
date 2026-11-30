@@ -37,6 +37,7 @@ const APPEARANCE: &[&str] = &[
     "player_album_line",
     "player_cover_fit",
     "system_window_frame",
+    "queue_layout",
 ];
 const LYRICS: &[&str] = &[
     "lyrics_size",
@@ -50,6 +51,7 @@ const LYRICS: &[&str] = &[
     "lyrics_agents",
     "lyrics_neutral",
     "lyrics_animation",
+    "lyrics_word_animation",
     "lyrics_in_player",
     "lyrics_live_in_player",
     "lyrics_hide_status",
@@ -549,6 +551,16 @@ impl Ui {
         let interface = group(page, "Интерфейс");
         self.choice(
             &interface,
+            "Вид очереди",
+            "В режиме с разделами отдельно видны текущий трек, ручная очередь и продолжение списка.",
+            "queue_layout",
+            &["Единый список", "С разделами"],
+            pref_index("queue_layout", 0, 2),
+            |index| json!(index),
+            |u| u.fill_queue_panel(),
+        );
+        self.choice(
+            &interface,
             "Размер текста",
             "",
             "text_size",
@@ -651,12 +663,12 @@ impl Ui {
         self.choice(
             &player,
             "Кнопка воспроизведения",
-            "Размер и действие кнопки сохраняются.",
+            "В паузе кнопка круглая. При воспроизведении углы становятся более выраженными.",
             "player_button_shape",
             &[
-                "Заполненная круглая",
-                "Заполненная скруглённая",
-                "Тональная круглая",
+                "Заполненная",
+                "Заполненная · более выраженные углы",
+                "Тональная",
             ],
             pref_index("player_button_shape", 0, 3),
             |index| json!(index),
@@ -967,10 +979,20 @@ impl Ui {
         self.choice(
             &display,
             "Подсветка караоке",
-            "Плавная подсветка использует тайминг слов, если он есть.",
+            "Способ подсветки слов в активной строке.",
             "lyrics_animation",
             &["Строкой", "По словам", "Плавная"],
             pref_index("lyrics_animation", 2, 3),
+            |index| json!(index),
+            update.clone(),
+        );
+        self.choice(
+            &display,
+            "Когда анимировать слова",
+            "Для текста с таймингами строк можно приблизительно рассчитать время каждого слова.",
+            "lyrics_word_animation",
+            &["Всегда", "Только с таймингами слов", "Никогда"],
+            pref_index("lyrics_word_animation", 0, 3),
             |index| json!(index),
             update.clone(),
         );
@@ -2010,6 +2032,7 @@ pub(super) struct LyricsAppearance {
     pub(super) soft_focus: bool,
     focus: bool,
     pub(super) animation: u64,
+    word_animation: u64,
     pub(super) real_timing: bool,
     pub(super) hide_status: bool,
     pub(super) romanize: bool,
@@ -2035,6 +2058,7 @@ impl LyricsAppearance {
             neutral: value["lyrics_neutral"].as_bool().unwrap_or(false),
             soft_focus: value["lyrics_soft_focus"].as_bool().unwrap_or(false),
             animation: value["lyrics_animation"].as_u64().unwrap_or(2).min(2),
+            word_animation: value["lyrics_word_animation"].as_u64().unwrap_or(0).min(2),
             real_timing: value["lyrics_real_timing"].as_bool().unwrap_or(true),
             hide_status: value["lyrics_hide_status"].as_bool().unwrap_or(false),
             romanize: value["lyrics_romanize"].as_bool().unwrap_or(false),
@@ -2051,6 +2075,14 @@ impl LyricsAppearance {
         }
     }
 
+    pub(super) fn word_animation(&self, has_timings: bool) -> u64 {
+        match self.word_animation {
+            0 => self.animation,
+            1 if has_timings => self.animation,
+            _ => 0,
+        }
+    }
+
     pub(super) fn decorate(&self, parent: &impl IsA<gtk::Widget>) {
         let parent = parent.as_ref();
         for (class, active) in [
@@ -2063,8 +2095,8 @@ impl LyricsAppearance {
             ("lyrics-soft-focus", self.soft_focus),
             ("lyrics-subtitle-small", self.subtitle_size == 0),
             ("lyrics-subtitle-large", self.subtitle_size == 2),
-            ("karaoke-sample", self.animation != 0),
-            ("karaoke-smooth-sample", self.animation == 2),
+            ("karaoke-sample", self.word_animation(true) != 0),
+            ("karaoke-smooth-sample", self.word_animation(true) == 2),
         ] {
             if active {
                 parent.add_css_class(class);

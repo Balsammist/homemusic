@@ -18,8 +18,11 @@ pub(super) fn test_press() -> serde_json::Value {
 }
 
 struct Ripple {
-    target: glib::WeakRef<gtk::Widget>,
-    origin: graphene::Point,
+    bounds: graphene::Rect,
+    point: graphene::Point,
+    clips: Vec<graphene::Rect>,
+    color: gdk::RGBA,
+    corners: f64,
     started: i64,
     test: bool,
 }
@@ -69,6 +72,10 @@ pub(super) fn wrap(content: &impl IsA<gtk::Widget>) -> gtk::Overlay {
             && let (Some(overlay), Some(canvas)) = (controller.widget(), weak_canvas.upgrade())
             && animations_enabled(&overlay)
             && let Some((target, origin)) = press_target(&overlay, event)
+            && let (Some(bounds), Some(point)) = (
+                target.compute_bounds(&canvas),
+                target.compute_point(&canvas, &origin),
+            )
         {
             let running = ripple.borrow().is_some();
             let test = crate::config::test();
@@ -83,9 +90,18 @@ pub(super) fn wrap(content: &impl IsA<gtk::Widget>) -> gtk::Overlay {
                     });
                 });
             }
+            let clips = std::iter::successors(target.parent(), gtk::Widget::parent)
+                .filter(|widget| {
+                    widget.overflow() == gtk::Overflow::Hidden || widget.is::<gtk::ScrolledWindow>()
+                })
+                .filter_map(|widget| widget.compute_bounds(&canvas))
+                .collect();
             ripple.replace(Some(Ripple {
-                target: target.downgrade(),
-                origin,
+                bounds,
+                point,
+                clips,
+                color: target.color(),
+                corners: corner_radius(&target),
                 started: glib::monotonic_time(),
                 test,
             }));
@@ -93,13 +109,10 @@ pub(super) fn wrap(content: &impl IsA<gtk::Widget>) -> gtk::Overlay {
             if !running {
                 let ripple = ripple.clone();
                 canvas.add_tick_callback(move |canvas, _| {
-                    let keep = ripple.borrow().as_ref().is_some_and(|press| {
-                        glib::monotonic_time() - press.started < FINISH_US
-                            && press
-                                .target
-                                .upgrade()
-                                .is_some_and(|target| target.is_mapped())
-                    }) && animations_enabled(canvas);
+                    let keep =
+                        ripple.borrow().as_ref().is_some_and(|press| {
+                            glib::monotonic_time() - press.started < FINISH_US
+                        }) && animations_enabled(canvas);
                     canvas.queue_draw();
                     if keep {
                         glib::ControlFlow::Continue
@@ -159,21 +172,8 @@ fn draw(canvas: &gtk::DrawingArea, cr: &cairo::Context, press: &Ripple) {
     if elapsed >= FINISH_US || !animations_enabled(canvas) {
         return;
     }
-    let Some(target) = press
-        .target
-        .upgrade()
-        .filter(|target| target.is_mapped() && target.is_sensitive())
-    else {
-        return;
-    };
-    let (Some(bounds), Some(point)) = (
-        target.compute_bounds(canvas),
-        target.compute_point(canvas, &press.origin),
-    ) else {
-        return;
-    };
-    let (x, y, width, height) = rect(&bounds);
-    let (cx, cy) = (f64::from(point.x()), f64::from(point.y()));
+    let (x, y, width, height) = rect(&press.bounds);
+    let (cx, cy) = (f64::from(press.point.x()), f64::from(press.point.y()));
     let progress = (elapsed as f64 / EXPAND_US as f64).clamp(0.0, 1.0);
     let far_x = (cx - x).abs().max((x + width - cx).abs());
     let far_y = (cy - y).abs().max((y + height - cy).abs());
@@ -184,20 +184,14 @@ fn draw(canvas: &gtk::DrawingArea, cr: &cairo::Context, press: &Ripple) {
     if press.test {
         TEST_PRESS.with(|state| state.borrow_mut()["painted"] = serde_json::Value::Bool(true));
     }
-    let color = target.color();
+    let color = press.color;
     let _ = cr.save();
-    let mut parent = target.parent();
-    while let Some(ancestor) = parent {
-        if (ancestor.overflow() == gtk::Overflow::Hidden || ancestor.is::<gtk::ScrolledWindow>())
-            && let Some(bounds) = ancestor.compute_bounds(canvas)
-        {
-            let (x, y, width, height) = rect(&bounds);
-            cr.rectangle(x, y, width, height);
-            cr.clip();
-        }
-        parent = ancestor.parent();
+    for bounds in &press.clips {
+        let (x, y, width, height) = rect(bounds);
+        cr.rectangle(x, y, width, height);
+        cr.clip();
     }
-    rounded_clip(cr, x, y, width, height, corner_radius(&target));
+    rounded_clip(cr, x, y, width, height, press.corners);
     cr.set_source_rgba(
         color.red().into(),
         color.green().into(),
@@ -221,13 +215,12 @@ fn rect(bounds: &graphene::Rect) -> (f64, f64, f64, f64) {
 fn corner_radius(target: &gtk::Widget) -> f64 {
     if target.has_css_class("menu-item") {
         0.0
-    } else if target.has_css_class("large-play")
-        && target
-            .root()
-            .and_downcast::<gtk::Window>()
-            .is_some_and(|root| root.has_css_class("player-play-rect"))
-    {
-        12.0
+    } else if target.has_css_class("large-play") {
+        if target.has_css_class("transport-playing") {
+            12.
+        } else {
+            24.
+        }
     } else if target.is::<gtk::Switch>()
         || ["recommendation", "quick-card", "album-tile", "now-card"]
             .iter()

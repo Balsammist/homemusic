@@ -36,7 +36,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -96,7 +96,7 @@ enum Event {
     Resolved(u64, Result<Value, String>),
     NowLyrics(u64, Vec<details::LyricLine>),
     Notice(Result<Value, String>, String),
-    Cover(String, i32, Result<Vec<u8>, String>),
+    Cover(String, Result<Option<gdk::Texture>, String>),
     Collection(u64, Result<Value, String>),
     AlbumMetadata(u64, Result<Value, String>),
     ArtistMetadata(u64, Result<String, String>),
@@ -111,9 +111,13 @@ enum Event {
 }
 struct Ui {
     window: gtk::ApplicationWindow,
+    navigation_stage: motion::Stage,
+    navigation_anchor: Cell<Option<gtk::graphene::Point>>,
+    page_loading: Cell<bool>,
     api: Api,
     net: Network,
     navigation: Network,
+    navigation_request: Arc<AtomicU64>,
     enrichment: Network,
     collection_writer: Network,
     collection_cache: RefCell<HashMap<&'static str, CollectionCache>>,
@@ -189,6 +193,7 @@ struct Ui {
     last_tick: Cell<Instant>,
     last_progress: Cell<u64>,
     play_button: gtk::Button,
+    play_face: material::TransportFace,
     lyrics_button: gtk::Button,
     now_lyrics: lyric_display::NowLyrics,
     seek: gtk::Scale,
@@ -227,7 +232,7 @@ struct Ui {
     played_history: RefCell<VecDeque<Track>>,
     history: RefCell<Vec<String>>,
     history_index: Cell<usize>,
-    history_move: Cell<bool>,
+    history_move: Cell<isize>,
     shelves: gtk::Box,
     sidebar_items: gtk::Box,
     page_cover: gtk::Picture,
@@ -246,6 +251,7 @@ struct Ui {
     repeat: Cell<u8>,
     shuffled: Cell<bool>,
     queue_original: RefCell<Vec<Track>>,
+    queue_source: RefCell<Option<String>>,
     motion_mode: Cell<u32>,
     repeat_button: gtk::Button,
     shuffle_button: gtk::ToggleButton,
@@ -394,10 +400,11 @@ pub fn build(app: &gtk::Application, present: bool) {
     );
     import_button.set_visible(false);
 
-    let center = vbox(12);
+    let center = vbox(16);
     center.add_css_class("content");
     center.set_hexpand(true);
-    body.append(&center);
+    let navigation_stage = motion::Stage::new(&center);
+    body.append(&navigation_stage);
 
     let search = gtk::SearchEntry::new();
     search.add_css_class("search");
@@ -427,7 +434,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     let w = window.clone();
     close.connect_clicked(move |_| w.close());
 
-    let page_header = hbox(20);
+    let page_header = hbox(24);
     page_header.add_css_class("page-header");
     page_header.set_widget_name("page-header");
     let page_cover = gtk::Picture::new();
@@ -469,7 +476,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     hero_text.append(&wave_button);
     hero.append(&hero_text);
     hero.append(&label("≋", "hero-symbol"));
-    let shelves = vbox(14);
+    let shelves = vbox(16);
     shelves.set_margin_start(24);
     shelves.set_margin_end(24);
     shelves.append(&hero);
@@ -478,14 +485,14 @@ pub fn build(app: &gtk::Application, present: bool) {
         .vexpand(true)
         .child(&shelves)
         .build();
-    center.append(&motion::surface(&home_scroll));
+    center.append(&home_scroll);
     let settings_view = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
         .visible(false)
         .build();
-    center.append(&motion::surface(&settings_view));
-    let artist_body = vbox(20);
+    center.append(&settings_view);
+    let artist_body = vbox(24);
     artist_body.set_margin_start(24);
     artist_body.set_margin_end(24);
     let artist_view = gtk::ScrolledWindow::builder()
@@ -494,7 +501,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         .child(&artist_body)
         .visible(false)
         .build();
-    center.append(&motion::surface(&artist_view));
+    center.append(&artist_view);
     let tools = hbox(8);
     let queue_button = button("Очередь", Some("view-list-symbolic"), "");
     let mix_button = button("Слушать", Some("media-playback-start-symbolic"), "primary");
@@ -604,7 +611,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     e.set_justify(gtk::Justification::Center);
     empty.append(&e);
     overlay.add_overlay(&empty);
-    center.append(&motion::surface(&overlay));
+    center.append(&overlay);
     let more_button = button("Показать ещё", None, "tonal");
     more_button.set_visible(false);
     more_button.set_halign(gtk::Align::Center);
@@ -791,6 +798,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         "primary large-play",
     );
     play_button.set_widget_name("player-play");
+    let play_face = material::TransportFace::new(&play_button);
     let next = icon_button("media-skip-forward-symbolic", "Следующий трек", "flat");
     let shuffle_player = gtk::ToggleButton::new();
     shuffle_player.set_child(Some(&symbol("media-playlist-shuffle-symbolic")));
@@ -897,9 +905,13 @@ pub fn build(app: &gtk::Application, present: bool) {
     let (tx, rx) = async_channel::unbounded();
     let ui = Rc::new(Ui {
         window,
+        navigation_stage,
+        navigation_anchor: Cell::new(None),
+        page_loading: Cell::new(false),
         api: Api::new(),
         net: Network::new(2),
         navigation: Network::new(2),
+        navigation_request: Arc::new(AtomicU64::new(0)),
         enrichment: Network::with_capacity(1, 8),
         collection_writer: Network::with_capacity(1, 8),
         collection_cache: RefCell::new(HashMap::new()),
@@ -974,6 +986,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         last_tick: Cell::new(Instant::now()),
         last_progress: Cell::new(0),
         play_button,
+        play_face,
         lyrics_button: lyrics.clone(),
         now_lyrics,
         seek,
@@ -1018,7 +1031,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         played_history: RefCell::new(VecDeque::new()),
         history: RefCell::new(vec![]),
         history_index: Cell::new(0),
-        history_move: Cell::new(false),
+        history_move: Cell::new(0),
         shelves,
         sidebar_items,
         page_cover,
@@ -1037,6 +1050,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         repeat: Cell::new(0),
         shuffled: Cell::new(false),
         queue_original: RefCell::new(vec![]),
+        queue_source: RefCell::new(None),
         motion_mode: Cell::new(read_pref("motion_mode").as_u64().unwrap_or(
             if read_pref("animations").as_bool() == Some(false) {
                 0
@@ -1429,6 +1443,7 @@ pub fn build(app: &gtk::Application, present: bool) {
             }
             if !q.is_empty() {
                 u.invalidate_continuation();
+                u.set_queue_source(&u.title.text());
                 u.user_queue_end.set(0);
                 *u.queue_original.borrow_mut() = q.clone();
                 *u.wave.borrow_mut() = None;
@@ -1614,6 +1629,8 @@ impl Ui {
         }) {
             self.collection_cache.borrow_mut().entry(route).or_default().fetching = false;
             if self.page.borrow().as_str() == route {
+                self.page_loading.set(false);
+                self.render_items();
                 self.notice("Список занят. Повторите попытку.", true);
             }
         }
@@ -1631,7 +1648,7 @@ impl Ui {
     fn open_cached_collection(self: &Rc<Self>, route: &'static str, refresh: bool) {
         let cached = self.collection_cache.borrow().get(route).and_then(|entry| entry.value.clone());
         if let Some(value) = cached {
-            self.handle(Event::Page(self.request.get(), route.to_owned(), Ok(value)));
+            self.render_cached_page(self.request.get(), route.to_owned(), value);
         } else {
             self.subtitle.set_text("Загружаем…");
         }
@@ -1647,6 +1664,22 @@ impl Ui {
         entry.fetching = false;
     }
 
+    fn render_cached_page(self: &Rc<Self>, generation: u64, route: String, value: Value) {
+        if !self.page_loading.get() || self.page.borrow().as_str() != route {
+            self.handle(Event::Page(generation, route, Ok(value)));
+            return;
+        }
+        let u = Rc::downgrade(self);
+        self.navigation_stage.after_paint(move || {
+            if let Some(u) = u.upgrade()
+                && u.request.get() == generation
+                && u.page_loading.get()
+            {
+                u.handle(Event::Page(generation, route, Ok(value)));
+            }
+        });
+    }
+
     fn request(
         self: &Rc<Self>,
         kind: String,
@@ -1656,6 +1689,7 @@ impl Ui {
     ) {
         let generation = self.request.get() + 1;
         self.request.set(generation);
+        self.navigation_request.store(generation, Ordering::Relaxed);
         self.notice("Загружаем…", false);
         if (post.is_none() || kind.starts_with("wave_preview:"))
             && !matches!(kind.as_str(), "downloads" | "download_jobs")
@@ -1667,7 +1701,7 @@ impl Ui {
                 .find(|(k, _)| k == &kind)
                 .map(|(_, v)| v.clone());
             if let Some(v) = cached {
-                self.handle(Event::Page(generation, kind, Ok(v)));
+                self.render_cached_page(generation, kind, v);
                 return;
             }
         }
@@ -1676,7 +1710,11 @@ impl Ui {
         let is_navigation = post.is_none();
         let pool = if is_navigation { &self.navigation } else { &self.net };
         let enrichment = self.enrichment.clone();
+        let latest = self.navigation_request.clone();
         if !pool.run(move || {
+            if is_navigation && latest.load(Ordering::Relaxed) != generation {
+                return;
+            }
             let result = if let Some(body) = post {
                 api.post(&path, body)
             } else if query.is_empty() {
@@ -1685,6 +1723,9 @@ impl Ui {
                 let params: Vec<_> = query.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 api.query_with_timeout(&path, &params, Duration::from_secs(25))
             };
+            if is_navigation && latest.load(Ordering::Relaxed) != generation {
+                return;
+            }
             let local = result.as_ref().ok().filter(|_| {
                 path.starts_with("/api/nd/artists/") || path.starts_with("/api/nd/albums/")
             }).cloned();
@@ -1715,6 +1756,8 @@ impl Ui {
                 self.wave_start_request.set(None);
                 self.update_play_control();
             }
+            self.page_loading.set(false);
+            self.render_items();
             self.notice("Запрос не отправлен. Повторите попытку", true);
         }
     }
@@ -1743,8 +1786,21 @@ impl Ui {
     }
 
     fn navigate(self: &Rc<Self>, key: &str, refresh: bool) {
+        let anchor = self.navigation_anchor.take();
+        if self.page.borrow().as_str() != key && !self.page.borrow().is_empty() {
+            let movement = self.history_move.get();
+            let pattern = if movement != 0 {
+                motion::Transition::History(movement)
+            } else if key.starts_with('/') || key.starts_with("artist_tracks:") {
+                motion::Transition::Detail(anchor)
+            } else {
+                motion::Transition::Section
+            };
+            self.navigation_stage.transition(pattern, self.motion_mode.get());
+        }
         self.remember_startup_page(key);
-        if !self.history_move.get() && self.history.borrow().last().map(String::as_str) != Some(key)
+        if self.history_move.get() == 0
+            && self.history.borrow().get(self.history_index.get()).map(String::as_str) != Some(key)
         {
             let n = self.history_index.get();
             let mut history = self.history.borrow_mut();
@@ -1774,7 +1830,10 @@ impl Ui {
         self.notice("", false);
         // Invalidate pending responses even for locally rendered destinations.
         self.request.set(self.request.get() + 1);
+        self.navigation_request.store(self.request.get(), Ordering::Relaxed);
         *self.page.borrow_mut() = key.into();
+        self.page_loading.set(!matches!(key, "settings" | "search")
+            && !key.starts_with("artist_tracks:") && !key.starts_with("personal:"));
         self.set_items(vec![]);
         self.subtitle.set_text("Загружаем…");
         self.more_button.set_visible(false);
@@ -1862,7 +1921,6 @@ impl Ui {
             self.content_list.set_visible(false);
             self.show_preferences();
             self.settings_view.set_visible(true);
-            motion::page(&self.settings_view, self.motion_mode.get());
             self.more_button.set_visible(false);
             return;
         }
@@ -1932,6 +1990,21 @@ impl Ui {
         self.title.set_text(title);
         self.subtitle.set_text(sub);
         self.request(key.into(), path.into(), vec![], None);
+    }
+
+    fn navigate_from(self: &Rc<Self>, key: &str, title: &str, artwork: &gtk::Picture) {
+        self.navigation_anchor.set(artwork.compute_bounds(&self.navigation_stage)
+            .map(|rect| gtk::graphene::Point::new(
+                rect.x() + rect.width() / 2., rect.y() + rect.height() / 2.,
+            )));
+        self.navigate(key, false);
+        if self.page_loading.get() && key.starts_with("/api/") {
+            self.title.set_text(title);
+            if let Some(texture) = artwork.paintable() {
+                self.page_cover.set_paintable(Some(&texture));
+                self.page_cover.set_visible(true);
+            }
+        }
     }
     fn is_album(route: &str) -> bool {
         route.starts_with("/api/nd/albums/") || route.starts_with("/api/catalog/album/")
@@ -2068,6 +2141,7 @@ impl Ui {
             empty.set_text(match page.as_str() {
                 "downloads" => "Нет скачанных треков",
                 "download_jobs" => "Нет задач загрузки",
+                _ if self.page_loading.get() => "Загружаем…",
                 _ => "Нет треков",
             });
         }
@@ -2088,6 +2162,10 @@ impl Ui {
         self.select_panel("queue");
     }
     fn show_wave_page(self: &Rc<Self>, page: &str) {
+        if self.page.borrow().as_str() != page {
+            self.navigation_stage.transition(motion::Transition::Section, self.motion_mode.get());
+        }
+        self.page_loading.set(true);
         self.home_scroll.set_visible(false);
         self.settings_view.set_visible(false);
         self.artist_view.set_visible(false);
@@ -2141,6 +2219,7 @@ impl Ui {
             }
             Some(Item::Track(_t)) => {
                 self.invalidate_continuation();
+                self.set_queue_source(&self.title.text());
                 if self.page.borrow().as_str() == "wave_preview" {
                     *self.wave.borrow_mut() = self.preview_wave.borrow().clone();
                 }
@@ -2290,7 +2369,7 @@ impl Ui {
             self.player.command(&["stop"]);
             self.reset_timeline(self.timeline_duration(), 0.);
             self.playing.set(false);
-            set_md_icon(&self.play_button, "media-playback-start-symbolic");
+            self.update_play_control();
         }
     }
     fn update_now(self: &Rc<Self>, t: &Track) {
@@ -2428,19 +2507,25 @@ impl Ui {
             |paused| !paused,
         );
         let busy = self.resolving_pause.get().is_some()
-            || self.wave_start_request.get() == Some(self.request.get());
-        let icon = if requested_play {
-            "media-playback-pause-symbolic"
+            || self.wave_start_request.get() == Some(self.request.get())
+            || self.player.loading();
+        self.play_face.update(requested_play, busy);
+        if requested_play {
+            self.play_button.add_css_class("transport-playing");
         } else {
-            "media-playback-start-symbolic"
-        };
-        set_md_icon(&self.play_button, icon);
+            self.play_button.remove_css_class("transport-playing");
+        }
         if busy {
             self.play_button.add_css_class("buffering");
         } else {
             self.play_button.remove_css_class("buffering");
         }
-        let label = if requested_play { "Пауза" } else { "Воспроизвести" };
+        let label = match (busy, requested_play) {
+            (true, true) => "Загрузка · Пауза",
+            (true, false) => "Загрузка · Воспроизвести",
+            (false, true) => "Пауза",
+            (false, false) => "Воспроизвести",
+        };
         if self.play_button.tooltip_text().as_deref() != Some(label) {
             set_action_label(&self.play_button, label);
         }
@@ -2806,8 +2891,14 @@ impl Ui {
                     self.wave_start_request.set(None);
                     self.update_play_control();
                 }
+                if kind == *self.page.borrow() && self.page_loading.replace(false) && result.is_ok() {
+                    self.navigation_stage.transition(motion::Transition::Content, self.motion_mode.get());
+                }
                 match result {
-                    Err(e) => self.notice(&e, true),
+                    Err(e) => {
+                        self.render_items();
+                        self.notice(&e, true);
+                    }
                     Ok(mut v) => {
                         if kind == "home" {
                             if let Some(likes) = self.collection_cache.borrow().get("likes").and_then(|entry| entry.value.as_ref()) {
@@ -2838,12 +2929,12 @@ impl Ui {
                             self.content_list.set_visible(false);
                             self.page_tools.set_visible(false);
                             self.title.set_text(&text(&v["artist"], "name"));
+                            let albums = v["albums"].as_array().map_or(0, Vec::len);
+                            let singles = v["singles"].as_array().map_or(0, Vec::len);
                             self.subtitle.set_text(&format!(
-                                "{} релизов",
-                                ["albums", "singles", "compilations"]
-                                    .iter()
-                                    .map(|key| v[*key].as_array().map(Vec::len).unwrap_or(0))
-                                    .sum::<usize>()
+                                "{} · {}",
+                                artist::count_label(albums, ["альбом", "альбома", "альбомов"]),
+                                artist::count_label(singles, ["сингл / EP", "сингла / EP", "синглов / EP"]),
                             ));
                             if let Some(url) = v["artist"]["picture_url"]
                                 .as_str()
@@ -2852,7 +2943,6 @@ impl Ui {
                                 self.page_cover.set_visible(true);
                                 self.load_cover(url, &self.page_cover);
                             }
-                            motion::page(&self.artist_view, self.motion_mode.get());
                             self.notice("", false);
                             return;
                         }
@@ -2892,10 +2982,9 @@ impl Ui {
                                 items.push(Item::Card {
                                     title: text(x, if artist { "name" } else { "title" }),
                                     sub: if artist {
-                                        format!(
-                                            "{} альбомов",
-                                            x["album_count"].as_u64().unwrap_or(0)
-                                        )
+                                        x["album_count"].as_u64().map_or_else(String::new, |count| {
+                                            artist::count_label(count as usize, ["альбом", "альбома", "альбомов"])
+                                        })
                                     } else {
                                         text(x, "artist")
                                     },
@@ -3134,11 +3223,6 @@ impl Ui {
                         } else if Self::is_collection(&kind) {
                             self.fill_card_page();
                         }
-                        match kind.as_str() {
-                            "home" => motion::page(&self.home_scroll, self.motion_mode.get()),
-                            _ if self.artist_view.is_visible() => motion::page(&self.artist_view, self.motion_mode.get()),
-                            _ => motion::page(&self.content_list, self.motion_mode.get()),
-                        }
                         if kind.starts_with("wave_preview:") {
                             *self.preview_wave.borrow_mut() =
                                 v["session_id"].as_str().map(String::from);
@@ -3147,6 +3231,7 @@ impl Ui {
                         }
                         if kind == "mix_play" || kind == "likes_play" {
                             self.invalidate_continuation();
+                            self.set_queue_source(if kind == "mix_play" { "Микс дня" } else { "Любимые треки" });
                             let tracks: Vec<_> = self
                                 .items
                                 .borrow()
@@ -3209,6 +3294,7 @@ impl Ui {
                                     self.queue.borrow_mut().extend(fresh);
                                     self.play_index(next);
                                 } else {
+                                    self.set_queue_source("Моя волна");
                                     self.user_queue_end.set(0);
                                     *self.queue.borrow_mut() = q;
                                     self.play_index(0);
@@ -3336,6 +3422,7 @@ impl Ui {
                             self.notice("В подборке пока нет доступных треков", false);
                         } else {
                             self.invalidate_continuation();
+                            self.set_queue_source(value["name"].as_str().or(value["title"].as_str()).unwrap_or(""));
                             *self.wave.borrow_mut() = None;
                             self.user_queue_end.set(0);
                             *self.queue_original.borrow_mut() = tracks.clone();
@@ -3346,7 +3433,7 @@ impl Ui {
                     Err(error) => self.notice(&error, true),
                 }
             }
-            Event::Cover(url, size, result) => {
+            Event::Cover(url, result) => {
                 self.cover_pending.borrow_mut().remove(&url);
                 let waiters = self.cover_waiters.borrow_mut().remove(&url);
                 if result.is_err() {
@@ -3383,39 +3470,22 @@ impl Ui {
                     }
                     return;
                 }
-                if let Ok(bytes) = result {
+                if let Ok(Some(texture)) = result {
                     self.cover_retries.borrow_mut().remove(&url);
-                    let stream =
-                        gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
-                    if let Ok(pixbuf) = gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
-                        &stream,
-                        size,
-                        size,
-                        true,
-                        gio::Cancellable::NONE,
-                    ) {
-                        let texture = gdk::Texture::for_pixbuf(&pixbuf);
-                        if let Some(waiters) = waiters {
-                            for weak in waiters {
-                                if let Some(p) = weak.upgrade() {
-                                    if self
-                                        .cover_bindings
-                                        .borrow()
-                                        .get(&(p.as_ptr() as usize))
-                                        .map(|(_, key)| key)
-                                        != Some(&url)
-                                    {
-                                        continue;
-                                    }
-                                    self.set_loaded_cover(&p, &texture);
-                                }
+                    if let Some(waiters) = waiters {
+                        for weak in waiters {
+                            if let Some(p) = weak.upgrade()
+                                && self.cover_bindings.borrow().get(&(p.as_ptr() as usize))
+                                    .is_some_and(|(_, key)| key == &url)
+                            {
+                                self.set_loaded_cover(&p, &texture);
                             }
                         }
-                        let mut cache = self.cover_cache.borrow_mut();
-                        cache.push_back((url, texture));
-                        while cache.len() > 80 {
-                            cache.pop_front();
-                        }
+                    }
+                    let mut cache = self.cover_cache.borrow_mut();
+                    cache.push_back((url, texture));
+                    while cache.len() > 80 {
+                        cache.pop_front();
                     }
                 }
             }
@@ -3506,12 +3576,12 @@ impl Ui {
             picture.set_paintable(None::<&gdk::Texture>);
             return;
         }
-        let size = if picture.width_request() > 160 {
-            384
-        } else if picture.width_request() > 64 {
-            256
-        } else {
-            128
+        let hi_dpi = picture.scale_factor() > 1;
+        let size = match (picture.width_request(), hi_dpi) {
+            (161.., _) | (65..=160, true) => 384,
+            (65..=160, false) => 192,
+            (..=64, true) => 128,
+            _ => 96,
         };
         let mut url = source.to_string();
         for old in ["250x250", "1000x1000"] {
@@ -3561,9 +3631,16 @@ impl Ui {
             let result = if visible_request && !wanted.lock().unwrap().contains(&key) {
                 Err("Artwork request no longer visible".into())
             } else {
-                api.image(&url)
+                api.image(&url).map(|bytes| {
+                    // Decode and scale on the artwork worker. Only the resulting
+                    // immutable texture crosses into the GTK frame loop.
+                    let input = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
+                    gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
+                        &input, size, size, true, gio::Cancellable::NONE,
+                    ).ok().map(|pixbuf| gdk::Texture::for_pixbuf(&pixbuf))
+                })
             };
-            let _ = tx.send_blocking(Event::Cover(key, size, result));
+            let _ = tx.send_blocking(Event::Cover(key, result));
         }) {
             self.cover_pending.borrow_mut().remove(&pending_key);
             let weak = weak_ui.clone();
@@ -4340,6 +4417,11 @@ fn install_test_control(ui: &Rc<Ui>) {
             value["cover_viewer"] = cover_viewer::test_state();
             value["page_cover_rect"] = json!(named_test_bounds(&u.window.clone().upcast(), &u.window, "page-cover-preview"));
             value["settings_motion"] = json!(settings::test_widget("settings-pages").as_ref().map(motion::state));
+            value["navigation_motion"] = u.navigation_stage.probe();
+            value["transport_face"] = json!({
+                "loading": u.play_button.has_css_class("buffering"),
+                "playing_shape": u.play_button.has_css_class("transport-playing"),
+            });
             value["preview_motion"] = json!(settings::test_widget("motion-preview-pages").as_ref().map(motion::state));
             value["player_lyrics_visible"] = json!(u.lyrics_button.is_visible());
             value["player_live_lyrics_visible"] = json!(u.now_lyrics.widget().is_visible());
@@ -4492,6 +4574,13 @@ fn install_test_control(ui: &Rc<Ui>) {
             value["screenshot"] = capture;
             value["queue_rows"] =
                 json!(queue_positions(&u.queue_panel.clone().upcast(), &u.window));
+            if u.queue_is_visible() {
+                if let Some(clear) = settings::test_widget("queue-clear").filter(|w| w.is_mapped()) {
+                    value["queue_clear_rect"] = json!(clear.compute_bounds(&u.window)
+                        .map(|b| (b.x(), b.y(), b.width(), b.height())));
+                }
+                value["queue_grouped"] = json!(u.queue_panel.has_css_class("grouped-queue"));
+            }
             let _ = reply.send(value);
         }
     });
@@ -4658,7 +4747,16 @@ fn queue_positions(widget: &gtk::Widget, window: &gtk::ApplicationWindow) -> Vec
     {
         if let Some(b) = widget.compute_bounds(window) {
             if b.y() > 0. && b.y() < window.height() as f32 {
-                rows.push(json!({"index":index,"x":b.x(),"y":b.y(),"width":b.width(),"height":b.height()}));
+                let texts = child(widget, 1);
+                let title = child(&texts, 0);
+                let artist = child(&texts, 1);
+                let heading = widget.parent().and_then(|group| group.first_child())
+                    .filter(|heading| heading.is_visible())
+                    .and_then(|heading| heading.first_child().and_downcast::<gtk::Label>())
+                    .map(|label| label.text().to_string());
+                rows.push(json!({"index":index,"x":b.x(),"y":b.y(),"width":b.width(),"height":b.height(),
+                    "section":heading,"title_link":title.has_css_class("media-link"),"artist_link":artist.has_css_class("media-link"),
+                    "has_album":artist.next_sibling().is_some()}));
             }
         }
     }

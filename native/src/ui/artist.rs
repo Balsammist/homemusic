@@ -1,4 +1,18 @@
 use super::*;
+
+pub(super) fn count_label(count: usize, forms: [&str; 3]) -> String {
+    let form = if (11..=14).contains(&(count % 100)) {
+        forms[2]
+    } else {
+        match count % 10 {
+            1 => forms[0],
+            2..=4 => forms[1],
+            _ => forms[2],
+        }
+    };
+    format!("{count} {form}")
+}
+
 impl Ui {
     pub(super) fn fill_artist(self: &Rc<Self>, v: &Value) {
         self.artist_covers.borrow_mut().clear();
@@ -19,6 +33,7 @@ impl Ui {
         actions.set_selection_mode(gtk::SelectionMode::None);
         actions.set_min_children_per_line(1);
         actions.set_max_children_per_line(4);
+        actions.set_halign(gtk::Align::Start);
         actions.set_column_spacing(8);
         actions.set_row_spacing(8);
         let wave = button(
@@ -95,60 +110,35 @@ impl Ui {
             .map(|t| self.pinned(t))
             .collect();
         if !top.is_empty() {
-            self.artist_body
-                .append(&label("Популярные треки", "section-title"));
-            let all = top.clone();
-            for (index, t) in top.iter().take(5).enumerate() {
-                let row = hbox(8);
-                let b = gtk::Button::new();
-                b.add_css_class("artist-track");
-                let content = hbox(8);
-                let picture = gtk::Picture::new();
-                picture.set_size_request(48, 48);
-                picture.set_content_fit(gtk::ContentFit::Cover);
-                picture.set_can_shrink(true);
-                content.append(&cover_frame(&picture, 48));
-                self.load_cover(&t.cover(), &picture);
-                let texts = vbox(2);
-                texts.set_valign(gtk::Align::Center);
-                let title = label(&t.title, "track-title");
-                title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                title.set_max_width_chars(45);
-                let link_track = t.clone();
-                self.link_track_title(&title, move || Some(link_track.clone()));
-                texts.append(&title);
-                let metadata = t.clone();
-                texts.append(&self.metadata_line(move || Some(metadata.clone())));
-                content.append(&texts);
-                b.set_hexpand(true);
-                b.set_child(Some(&content));
-                let u = self.clone();
-                let tracks = all.clone();
-                b.connect_clicked(move |_| {
+            let popular = vbox(4);
+            popular.set_widget_name("artist-popular-tracks");
+            let title = label("Популярные треки", "section-title");
+            title.set_margin_bottom(8);
+            popular.append(&title);
+            let tracks = Rc::new(top.clone());
+            for (index, track) in top.iter().take(5).enumerate() {
+                let u = Rc::downgrade(self);
+                let tracks = tracks.clone();
+                let row = self.track_action_row(index, track, move || {
+                    let Some(u) = u.upgrade() else { return };
+                    if u.current.borrow().as_ref().is_some_and(|current| {
+                        current.reference == tracks[index].reference
+                    }) {
+                        u.toggle_play();
+                        return;
+                    }
                     u.invalidate_continuation();
+                    u.set_queue_source(&u.title.text());
                     u.user_queue_end.set(index);
                     *u.wave.borrow_mut() = None;
-                    *u.queue_original.borrow_mut() = tracks.clone();
-                    *u.queue.borrow_mut() = tracks.clone();
+                    *u.queue_original.borrow_mut() = tracks.as_ref().clone();
+                    *u.queue.borrow_mut() = tracks.as_ref().clone();
                     u.play_index(index);
                 });
-                row.append(&b);
-                row.append(&label(
-                    &time_text(t.duration_s.unwrap_or(0.)),
-                    "small muted",
-                ));
-                let gesture = gtk::GestureClick::new();
-                gesture.set_button(3);
-                let u = self.clone();
-                let t = t.clone();
-                gesture.connect_pressed(move |g, _, x, y| {
-                    if let Some(w) = g.widget() {
-                        u.context_item(Item::Track(t.clone()), index, &w, x, y);
-                    }
-                });
-                row.add_controller(gesture);
-                self.artist_body.append(&row);
+                row.set_widget_name(&format!("artist-popular-{index}"));
+                popular.append(&row);
             }
+            self.artist_body.append(&popular);
         }
         if top.len() > 5 {
             let more = button("Показать все", None, "tonal");
@@ -176,26 +166,28 @@ impl Ui {
                 continue;
             }
             self.artist_body.append(&label(
-                &format!("{title} · {}", releases.len()),
+                title,
                 "section-title",
             ));
             let flow = gtk::FlowBox::new();
             flow.set_selection_mode(gtk::SelectionMode::None);
             flow.set_min_children_per_line(2);
-            flow.set_max_children_per_line(5);
-            flow.set_column_spacing(12);
-            flow.set_row_spacing(12);
-            self.append_releases(&flow, &releases, 0, 24);
+            flow.set_max_children_per_line(12);
+            flow.set_column_spacing(8);
+            flow.set_row_spacing(16);
+            flow.set_halign(gtk::Align::Start);
+            flow.set_widget_name("artist-discography");
+            self.append_releases(&flow, &releases, 0, 12);
             self.artist_body.append(&flow);
-            if releases.len() > 24 {
+            if releases.len() > 12 {
                 let more = button("Показать ещё", None, "tonal");
                 let u = self.clone();
                 let flow = flow.clone();
-                let offset = Rc::new(Cell::new(24));
+                let offset = Rc::new(Cell::new(12));
                 more.connect_clicked(move |b| {
                     let start = offset.get();
-                    u.append_releases(&flow, &releases, start, 24);
-                    offset.set(start + 24);
+                    u.append_releases(&flow, &releases, start, 12);
+                    offset.set(start + 12);
                     b.set_visible(offset.get() < releases.len());
                 });
                 self.artist_body.append(&more);
@@ -224,11 +216,12 @@ impl Ui {
                 .or_else(|| album["cover_art"].as_str().map(|id| format!("/api/nd/cover/{id}?size=96")))
                 .unwrap_or_default();
             flow.insert(
-                &self.media_card(
+                &self.build_media_card(
                     &text(album, "title"),
                     &subtitle,
                     &path,
                     &cover,
+                    false,
                 ),
                 -1,
             );

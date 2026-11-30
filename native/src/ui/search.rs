@@ -83,6 +83,17 @@ impl Ui {
         path: &str,
         cover: &str,
     ) -> gtk::Widget {
+        self.build_media_card(title, subtitle, path, cover, true)
+    }
+
+    pub(super) fn build_media_card(
+        self: &Rc<Self>,
+        title: &str,
+        subtitle: &str,
+        path: &str,
+        cover: &str,
+        show_tooltip: bool,
+    ) -> gtk::Widget {
         let artist = path.contains("/artist/") || path.contains("/artists/");
         let card = button("", None, "album-tile");
         card.set_width_request(160);
@@ -130,10 +141,13 @@ impl Ui {
             column.append(&footer);
         }
         card.set_child(Some(&column));
-        card.set_tooltip_text(Some(title));
+        if show_tooltip {
+            card.set_tooltip_text(Some(title));
+        }
         let u = self.clone();
         let route = path.to_string();
-        card.connect_clicked(move |_| u.navigate(&route, false));
+        let heading = title.to_owned();
+        card.connect_clicked(move |_| u.navigate_from(&route, &heading, &picture));
         let gesture = gtk::GestureClick::new();
         gesture.set_button(3);
         let u = self.clone();
@@ -204,10 +218,16 @@ impl Ui {
         let flow = gtk::FlowBox::new();
         flow.set_selection_mode(gtk::SelectionMode::None);
         flow.set_min_children_per_line(1);
-        flow.set_max_children_per_line(6);
-        flow.set_column_spacing(12);
-        flow.set_row_spacing(12);
+        flow.set_max_children_per_line(12);
+        flow.set_column_spacing(8);
+        flow.set_row_spacing(16);
         flow.set_homogeneous(true);
+        flow.set_halign(gtk::Align::Start);
+        self.append_card_batch(&flow, entries);
+        flow
+    }
+
+    fn append_card_batch(self: &Rc<Self>, flow: &gtk::FlowBox, entries: &[Item]) {
         for entry in entries {
             if let Item::Card {
                 title,
@@ -219,7 +239,6 @@ impl Ui {
                 flow.insert(&self.media_card(title, sub, path, cover), -1);
             }
         }
-        flow
     }
     pub(super) fn fill_card_page(self: &Rc<Self>) {
         if self.collection_view.selected() == 1 {
@@ -233,7 +252,26 @@ impl Ui {
         if self.items.borrow().is_empty() {
             self.artist_body.append(&label("Ничего не найдено", "empty-title"));
         } else {
-            self.artist_body.append(&self.card_flow(&self.items.borrow()));
+            const PAGE: usize = 32;
+            let entries = self.items.borrow();
+            let head = entries.len().min(PAGE);
+            let flow = self.card_flow(&entries[..head]);
+            self.artist_body.append(&flow);
+            if entries.len() > head {
+                let more = button("Показать ещё", None, "tonal");
+                let u = Rc::downgrade(self);
+                let offset = Cell::new(head);
+                more.connect_clicked(move |button| {
+                    let Some(u) = u.upgrade() else { return };
+                    let entries = u.items.borrow();
+                    let start = offset.get().min(entries.len());
+                    let end = (start + PAGE).min(entries.len());
+                    u.append_card_batch(&flow, &entries[start..end]);
+                    offset.set(end);
+                    button.set_visible(end < entries.len());
+                });
+                self.artist_body.append(&more);
+            }
         }
         self.artist_view.set_visible(true);
         self.content_list.set_visible(false);
@@ -308,40 +346,60 @@ impl Ui {
         self.content_list.set_visible(false);
     }
     fn search_track(self: &Rc<Self>, index: usize, track: &Track) -> gtk::Widget {
-        let row = hbox(8);
+        let u = self.clone();
+        self.track_action_row(index, track, move || u.activate_or_toggle(index))
+    }
+
+    pub(super) fn track_action_row(
+        self: &Rc<Self>,
+        index: usize,
+        track: &Track,
+        activate: impl Fn() + 'static,
+    ) -> gtk::Widget {
+        let row = hbox(12);
         row.add_css_class("artist-track");
         let picture = gtk::Picture::new();
-        picture.set_size_request(40, 40);
+        picture.set_size_request(48, 48);
+        picture.set_can_shrink(true);
         picture.set_content_fit(gtk::ContentFit::Cover);
-        row.append(&cover_frame(&picture, 40));
+        row.append(&cover_frame(&picture, 48));
         self.defer_cover(&track.cover(), &picture);
-        let texts = vbox(2);
+        let texts = vbox(4);
         texts.set_hexpand(true);
-        let title = button(&track.title, None, "media-link");
+        texts.set_valign(gtk::Align::Center);
+        let title = label(&track.title, "track-title");
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         title.set_halign(gtk::Align::Start);
-        let u = self.clone();
         let t = track.clone();
-        title.connect_clicked(move |_| u.open_album(&t));
+        self.link_track_title(&title, move || Some(t.clone()));
         texts.append(&title);
         let metadata = track.clone();
         texts.append(&self.metadata_line(move || Some(metadata.clone())));
         row.append(&texts);
-        row.append(&label(
-            &track
-                .duration_s
-                .map(time_text)
-                .unwrap_or_else(|| "—".into()),
-            "small muted",
-        ));
+        let activate = Rc::new(activate);
         let play = icon_button("media-playback-start-symbolic", "Слушать", "flat");
-        let u = self.clone();
-        play.connect_clicked(move |_| u.activate(index));
+        play.add_css_class("row-action");
+        let start = activate.clone();
+        play.connect_clicked(move |_| start());
         row.append(&play);
         let more = icon_button("view-more-symbolic", "Действия с треком", "flat");
+        more.add_css_class("row-action");
         let u = self.clone();
         let data = Item::Track(track.clone());
         more.connect_clicked(move |b| u.context_item(data.clone(), index, b.upcast_ref(), 0., 0.));
         row.append(&more);
+        let duration = label(&track.duration_s.map(time_text).unwrap_or_else(|| "—".into()), "small muted");
+        duration.set_xalign(1.);
+        duration.set_width_chars(5);
+        row.append(&duration);
+        let activate_row = gtk::GestureClick::new();
+        activate_row.set_button(1);
+        activate_row.connect_released(move |_, presses, _, _| {
+            if presses == 2 {
+                activate();
+            }
+        });
+        row.add_controller(activate_row);
         let click = gtk::GestureClick::new();
         click.set_button(3);
         let u = self.clone();

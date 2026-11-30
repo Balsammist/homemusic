@@ -138,17 +138,19 @@ impl NowLyrics {
             let tx = ui.tx.clone();
             let latest = self.generation.clone();
             let prefetch = Arc::new(details::LyricPrefetch::new());
-            self.prefetch.replace(Some((track.reference.clone(), prefetch.clone())));
+            self.prefetch
+                .replace(Some((track.reference.clone(), prefetch.clone())));
             let job = move || {
                 if latest.load(Ordering::Relaxed) != generation {
                     return;
                 }
-                let result = prefetch.get_or_init(|| {
-                    details::fetch_lyrics(&details::external_agent(), &track)
-                });
+                let result = prefetch
+                    .get_or_init(|| details::fetch_lyrics(&details::external_agent(), &track));
                 let lines = match result {
                     Ok(found) => match &found.lyrics {
-                        details::Lyrics::Synced(lines) => lines.clone(),
+                        details::Lyrics::Synced(lines) => {
+                            details::sanitize_synced_metadata(lines.clone(), &track)
+                        }
                         _ => Vec::new(),
                     },
                     Err(_) => Vec::new(),
@@ -181,8 +183,14 @@ impl NowLyrics {
         }
         let ends = self.glyph_ends.borrow();
         let next = lines.get(i + 1).map(|line| line.seconds);
-        let smooth = self.button.settings().is_gtk_enable_animations();
-        let (count, step) = line.progress(&ends, position, next, smooth);
+        let appearance = super::settings::LyricsAppearance::current();
+        let animation = appearance.word_animation(!line.timing.is_empty());
+        let smooth = animation == 2 && self.button.settings().is_gtk_enable_animations();
+        let (count, step) = if animation == 0 {
+            (line.glyph_ends().len(), 0)
+        } else {
+            line.progress(&ends, position, next, smooth)
+        };
         if self.paint.replace(Some((count, step))) != Some((count, step)) {
             details::paint_highlight(&self.label, &ends, count, f64::from(step) / 16.);
         }
@@ -204,9 +212,7 @@ mod tests {
 
     #[test]
     fn now_playing_lyric_preview_holds_the_last_nonempty_line_in_gaps() {
-        let lines = details::parse_lrc(
-            "[00:01]\n[00:05]<00:05>First<00:06>\n[00:09]\n[00:12]Next",
-        );
+        let lines = details::parse_lrc("[00:01]\n[00:05]<00:05>First<00:06>\n[00:09]\n[00:12]Next");
         assert_eq!(preview_line(&lines, 0.), Some(1));
         assert_eq!(preview_line(&lines, 8.), Some(1));
         assert_eq!(preview_line(&lines, 10.), Some(1));

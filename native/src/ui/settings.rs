@@ -301,8 +301,9 @@ impl Ui {
         let results = vbox(18);
         results.set_widget_name("settings-results");
         pages.add_named(&results, Some("results"));
-        let surface = motion::surface(&pages);
-        content.append(&surface);
+        content.append(&pages);
+        let stage = motion::Stage::wrap(&content);
+        stage.set_widget_name("settings-motion-stage");
         let mut first = None;
         for (index, (title, icon)) in SECTIONS.iter().enumerate() {
             let tab = gtk::ToggleButton::new();
@@ -324,6 +325,7 @@ impl Ui {
             let u = Rc::downgrade(self);
             let body = pages.downgrade();
             let search = search.downgrade();
+            let stage = stage.downgrade();
             tab.connect_clicked(move |tab| {
                 let (Some(u), Some(body), Some(search)) =
                     (u.upgrade(), body.upgrade(), search.upgrade())
@@ -335,9 +337,11 @@ impl Ui {
                 let searching = body.visible_child_name().as_deref() == Some("results");
                 search.set_text("");
                 if previous != index as u32 || searching {
+                    if let Some(stage) = stage.upgrade() {
+                        stage.expand_from(tab, u.motion_mode.get());
+                    }
                     u.render_settings_section(index, &body);
                     u.settings_view.vadjustment().set_value(0.);
-                    motion::page(&body, u.motion_mode.get());
                 }
             });
             navigation.insert(&tab, -1);
@@ -371,7 +375,7 @@ impl Ui {
             }
         });
         self.render_settings_section(self.settings.section.get() as usize, &pages);
-        self.settings_view.set_child(Some(&content));
+        self.settings_view.set_child(Some(&stage));
         self.settings_view.vadjustment().set_value(0.);
         if crate::config::read_settings().is_err() {
             self.notice(
@@ -899,10 +903,12 @@ impl Ui {
         }
         update_lyrics_preview(&preview);
         let weak = preview.downgrade();
-        let update = move |_: &Rc<Self>| {
+        let update = move |u: &Rc<Self>| {
             if let Some(preview) = weak.upgrade() {
                 update_lyrics_preview(&preview);
             }
+            let settings = Value::Object(crate::config::read_settings().unwrap_or_default());
+            u.now_lyrics.configure(u, &settings);
         };
         for (title, description, key, choices, initial) in [
             (

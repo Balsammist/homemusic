@@ -147,7 +147,7 @@ impl Ui {
         let u = self.clone();
         let route = path.to_string();
         let heading = title.to_owned();
-        card.connect_clicked(move |_| u.navigate_from(&route, &heading, &picture));
+        card.connect_clicked(move |card| u.navigate_from(&route, &heading, card, &picture));
         let gesture = gtk::GestureClick::new();
         gesture.set_button(3);
         let u = self.clone();

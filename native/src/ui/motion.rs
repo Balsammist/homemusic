@@ -165,10 +165,17 @@ pub(super) fn state(widget: &gtk::Widget) -> (f64, f32) {
     (widget.opacity(), offset)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+pub(super) struct Origin {
+    bounds: graphene::Rect,
+    content: Option<gtk::gsk::RenderNode>,
+    radius: f32,
+}
+
+#[derive(Clone)]
 pub(super) enum Transition {
     Section,
-    Detail(Option<graphene::Point>),
+    Container(Origin, bool),
     History(isize),
     Content,
 }
@@ -187,6 +194,8 @@ mod stage {
         pub(super) last: RefCell<Option<gtk::gsk::RenderNode>>,
         pub(super) active: RefCell<Option<Passage>>,
         pub(super) frame_gaps: RefCell<Vec<i64>>,
+        pub(super) bounds: Cell<Option<graphene::Rect>>,
+        pub(super) origin: Cell<Option<graphene::Rect>>,
     }
 
     #[glib::object_subclass]
@@ -220,19 +229,66 @@ mod stage {
             };
             let t = passage.progress;
             let spatial = 1. - (1. - t).powi(3);
-            let width = self.obj().width() as f32;
-            let height = self.obj().height() as f32;
-            snapshot.push_clip(&graphene::Rect::new(0., 0., width, height));
-            let (old_x, new_x, new_y, scale, anchor) = match passage.pattern {
-                Transition::Section => (0., 0., 8. * (1. - spatial), 1., None),
-                Transition::Detail(origin) => (0., 0., 0., 0.95 + spatial * 0.05, origin),
+            let stage = self.obj();
+            let area = stage.visible_area();
+            snapshot.push_clip(&area);
+            if let Transition::Container(origin, reverse) = &passage.pattern {
+                let amount = if *reverse { 1. - spatial } else { spatial };
+                let mix = |start: f32, end: f32| start + (end - start) * amount;
+                let bounds = graphene::Rect::new(
+                    mix(origin.bounds.x(), area.x()),
+                    mix(origin.bounds.y(), area.y()),
+                    mix(origin.bounds.width(), area.width()),
+                    mix(origin.bounds.height(), area.height()),
+                );
+                self.bounds.set(Some(bounds));
+                let backdrop = if *reverse { &node } else { &passage.previous };
+                let detail = if *reverse { &passage.previous } else { &node };
+                snapshot.append_node(backdrop);
+                let (start, finish) = if *reverse {
+                    (24., origin.radius)
+                } else {
+                    (origin.radius, 24.)
+                };
+                let corner = start + (finish - start) * spatial;
+                snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(bounds, corner));
+                let background = stage.surface_color();
+                snapshot.append_color(&background, &bounds);
+                let reveal = ((amount - 0.13) / 0.53).clamp(0., 1.);
+                if reveal > 0. {
+                    snapshot.append_node(detail);
+                    if reveal < 1. {
+                        let mut veil = background;
+                        veil.set_alpha(1. - reveal);
+                        snapshot.append_color(&veil, &bounds);
+                    }
+                }
+                if let Some(content) = origin.content.as_ref() {
+                    let opacity = (1. - amount / 0.54).clamp(0., 1.);
+                    if opacity > 0. {
+                        snapshot.save();
+                        snapshot.translate(&graphene::Point::new(bounds.x(), bounds.y()));
+                        let grow = 1. + amount * 0.25;
+                        snapshot.scale(grow, grow);
+                        snapshot.push_opacity(f64::from(opacity));
+                        snapshot.append_node(content);
+                        snapshot.pop();
+                        snapshot.restore();
+                    }
+                }
+                snapshot.pop();
+                snapshot.pop();
+                return;
+            }
+            let (old_x, new_x, new_y) = match passage.pattern {
+                Transition::Section => (0., 0., 8. * (1. - spatial)),
                 Transition::History(direction) => {
                     let distance = if direction < 0 { -24. } else { 24. };
-                    (-distance * spatial, distance * (1. - spatial), 0., 1., None)
+                    (-distance * spatial, distance * (1. - spatial), 0.)
                 }
-                Transition::Content => (0., 0., 4. * (1. - spatial), 1., None),
+                Transition::Content => (0., 0., 4. * (1. - spatial)),
+                Transition::Container(..) => unreachable!(),
             };
-            let center = anchor.unwrap_or_else(|| graphene::Point::new(width / 2., height / 2.));
             // A fade-through uses one translucent render layer per frame.
             // Two full-size opacity layers would require two Cairo surfaces.
             if t < 0.22 {
@@ -245,11 +301,7 @@ mod stage {
             } else {
                 let enter = (t - 0.22) / 0.78;
                 snapshot.save();
-                snapshot.translate(&graphene::Point::new(
-                    new_x + center.x() * (1. - scale),
-                    new_y + center.y() * (1. - scale),
-                ));
-                snapshot.scale(scale, scale);
+                snapshot.translate(&graphene::Point::new(new_x, new_y));
                 snapshot.push_opacity(f64::from(1. - (1. - enter).powi(3)));
                 snapshot.append_node(&node);
                 snapshot.pop();
@@ -267,14 +319,105 @@ glib::wrapper! {
 }
 
 impl Stage {
-    pub(super) fn new(content: &gtk::Box) -> Self {
-        let stage: Self = glib::Object::new();
+    pub(super) fn new(content: &impl IsA<gtk::Widget>) -> Self {
+        let stage = Self::wrap(content);
         stage.add_css_class("navigation-stage");
+        stage.set_vexpand(true);
+        stage
+    }
+
+    pub(super) fn wrap(content: &impl IsA<gtk::Widget>) -> Self {
+        let stage: Self = glib::Object::builder()
+            .property("orientation", gtk::Orientation::Vertical)
+            .build();
         stage.set_overflow(gtk::Overflow::Hidden);
         stage.set_hexpand(true);
-        stage.set_vexpand(true);
         stage.append(content);
         stage
+    }
+
+    fn visible_area(&self) -> graphene::Rect {
+        let area = graphene::Rect::new(0., 0., self.width() as f32, self.height() as f32);
+        self.ancestor(gtk::ScrolledWindow::static_type())
+            .and_then(|scroller| scroller.compute_bounds(self))
+            .and_then(|viewport| area.intersection(&viewport))
+            .unwrap_or(area)
+    }
+
+    #[allow(deprecated)] // The named CSS palette also supports GTK 4.16.
+    fn surface_color(&self) -> gtk::gdk::RGBA {
+        let role = if self.has_css_class("panel-motion-stage") {
+            "hm_surface_container_low"
+        } else {
+            "hm_surface_container_lowest"
+        };
+        self.style_context()
+            .lookup_color(role)
+            .unwrap_or_else(|| gtk::gdk::RGBA::new(0.07, 0.07, 0.07, 1.))
+    }
+
+    pub(super) fn origin(&self, widget: &impl IsA<gtk::Widget>) -> Option<Origin> {
+        let widget = widget.as_ref();
+        let mut bounds = widget.compute_bounds(self)?;
+        if bounds.width() <= 0. || bounds.height() <= 0. || !widget.is_mapped() {
+            return None;
+        }
+        let snapshot = gtk::Snapshot::new();
+        let full = bounds;
+        let mut cropped = false;
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            let (x, y) = label.layout_offsets();
+            let (width, height) = label.layout().pixel_size();
+            if width > 0 && height > 0 {
+                bounds = graphene::Rect::new(
+                    full.x() + x as f32,
+                    full.y() + y as f32,
+                    width as f32,
+                    height as f32,
+                );
+                snapshot.push_clip(&graphene::Rect::new(
+                    0.,
+                    0.,
+                    bounds.width(),
+                    bounds.height(),
+                ));
+                snapshot.translate(&graphene::Point::new(-(x as f32), -(y as f32)));
+                cropped = true;
+            }
+        }
+        gtk::WidgetPaintable::new(Some(widget)).snapshot(
+            &snapshot,
+            full.width().into(),
+            full.height().into(),
+        );
+        if cropped {
+            snapshot.pop();
+        }
+        Some(Origin {
+            bounds,
+            content: snapshot.to_node(),
+            radius: if widget.has_css_class("album-tile") {
+                16.
+            } else {
+                20.
+            },
+        })
+    }
+
+    pub(super) fn waiting_for_first_frame(&self) -> bool {
+        self.imp()
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|passage| passage.progress <= 0.)
+            && self.imp().bounds.get().is_none()
+    }
+
+    pub(super) fn expand_from(&self, widget: &impl IsA<gtk::Widget>, mode: u32) {
+        let transition = self.origin(widget).map_or(Transition::Section, |origin| {
+            Transition::Container(origin, false)
+        });
+        self.transition(transition, mode);
     }
 
     pub(super) fn transition(&self, pattern: Transition, mode: u32) {
@@ -297,6 +440,10 @@ impl Stage {
         let Some(previous) = previous else {
             return;
         };
+        imp.origin.set(match &pattern {
+            Transition::Container(origin, _) => Some(origin.bounds),
+            _ => None,
+        });
         let running = imp
             .active
             .replace(Some(Passage {
@@ -306,6 +453,7 @@ impl Stage {
             }))
             .is_some();
         imp.frame_gaps.borrow_mut().clear();
+        imp.bounds.set(None);
         self.queue_draw();
         if running {
             return;
@@ -323,6 +471,8 @@ impl Stage {
             };
             let duration = match passage.pattern {
                 Transition::Content => 170_000.,
+                Transition::Container(_, true) => 280_000.,
+                Transition::Container(..) => 360_000.,
                 _ if mode == 2 => 300_000.,
                 _ => 220_000.,
             };
@@ -366,6 +516,8 @@ impl Stage {
         serde_json::json!({
             "progress": imp.active.borrow().as_ref().map(|active| active.progress),
             "frame_gaps_us": *imp.frame_gaps.borrow(),
+            "container": imp.bounds.get().map(|r| [r.x(), r.y(), r.width(), r.height()]),
+            "origin": imp.origin.get().map(|r| [r.x(), r.y(), r.width(), r.height()]),
         })
     }
 }

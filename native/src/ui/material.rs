@@ -20,41 +20,25 @@ impl TransportFace {
         indicator.set_content_height(24);
         indicator.add_css_class("theme-painted");
         indicator.set_accessible_role(gtk::AccessibleRole::Presentation);
-        let phase = Rc::new(Cell::new(0.));
-        let painted = phase.clone();
+        let elapsed = Rc::new(Cell::new(0.));
+        let painted = elapsed.clone();
         indicator.set_draw_func(move |widget, cr, width, height| {
-            use std::f64::consts::TAU;
-
-            let phase: f64 = if widget.settings().is_gtk_enable_animations() {
+            let seconds = if widget.settings().is_gtk_enable_animations() {
                 painted.get()
             } else {
                 0.
             };
-            let form = (phase.floor() as usize) % 4;
-            let next = (form + 1) % 4;
-            let blend = (1. - ((phase.fract()) * std::f64::consts::PI).cos()) / 2.;
-            let center = (f64::from(width) / 2., f64::from(height) / 2.);
-            let shape = |i: usize, angle: f64| match i {
-                0 => 7.8 + 2.3 * (4. * angle).cos(),
-                1 => 7.9 + 1.6 * (5. * angle).cos(),
-                2 => 8. + 2. * (3. * angle).cos(),
-                _ => 8. + 1.5 * (6. * angle).cos(),
-            };
-            for step in 0..64 {
-                let angle = f64::from(step) * TAU / 64.;
-                let r = shape(form, angle) * (1. - blend) + shape(next, angle) * blend;
-                let rotated = angle + phase * TAU / 8.;
-                let x = center.0 + r * rotated.cos();
-                let y = center.1 + r * rotated.sin();
-                if step == 0 { cr.move_to(x, y); } else { cr.line_to(x, y); }
-            }
-            cr.close_path();
-            let color = widget.color();
-            cr.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(), color.alpha().into());
-            let _ = cr.fill();
+            draw_loading_indicator(
+                cr,
+                widget.color(),
+                f64::from(width),
+                f64::from(height),
+                seconds,
+            );
         });
         indicator.connect_map(move |widget| {
-            let phase = phase.clone();
+            let elapsed = elapsed.clone();
+            elapsed.set(0.);
             let origin = Cell::new(None);
             widget.add_tick_callback(move |widget, clock| {
                 if !widget.is_mapped() || !widget.settings().is_gtk_enable_animations() {
@@ -63,7 +47,7 @@ impl TransportFace {
                 let now = clock.frame_time();
                 let start = origin.get().unwrap_or(now);
                 origin.set(Some(start));
-                phase.set(((now - start) as f64 / 440_000.) % 8.);
+                elapsed.set((now - start) as f64 / 1_000_000.);
                 widget.queue_draw();
                 glib::ControlFlow::Continue
             });
@@ -75,12 +59,94 @@ impl TransportFace {
     }
 
     pub(super) fn update(&self, playing: bool, loading: bool) {
-        let name = if loading { "loading" } else if playing { "pause" } else { "play" };
+        let name = if loading {
+            "loading"
+        } else if playing {
+            "pause"
+        } else {
+            "play"
+        };
         if self.stack.visible_child_name().as_deref() != Some(name) {
             self.stack.set_visible_child_name(name);
         }
     }
 }
+#[derive(serde::Deserialize)]
+struct LoadingShapes {
+    scale: f64,
+    morphs: Vec<Vec<[[f64; 8]; 2]>>,
+}
+
+fn draw_loading_indicator(
+    cr: &gtk::cairo::Context,
+    color: gdk::RGBA,
+    width: f64,
+    height: f64,
+    elapsed: f64,
+) {
+    use std::f64::consts::TAU;
+    use std::sync::OnceLock;
+
+    static SHAPES: OnceLock<LoadingShapes> = OnceLock::new();
+    let shapes = SHAPES.get_or_init(|| {
+        serde_json::from_str(include_str!("../../assets/md3-loading-morphs.json"))
+            .expect("valid built-in Material 3 loading geometry")
+    });
+    let step = elapsed / 0.650;
+    let index = step.floor() as usize % shapes.morphs.len();
+    let time = step.fract() * 0.650;
+    // AndroidX indeterminate loading: damping 0.6, stiffness 200, and an
+    // independent clockwise rotation with a 4666 ms period.
+    let frequency = 200_f64.sqrt();
+    let damped = frequency * 0.8;
+    let spring = 1.
+        - (-0.6 * frequency * time).exp() * ((damped * time).cos() + 0.75 * (damped * time).sin());
+    let progress = spring.clamp(0., 1.);
+    let curves = &shapes.morphs[index];
+    let interpolate =
+        |pair: &[[f64; 8]; 2], i: usize| pair[0][i] + (pair[1][i] - pair[0][i]) * progress;
+    let mut bounds = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for pair in curves {
+        for axis in 0..2 {
+            for point in (axis..8).step_by(2) {
+                let coordinate = interpolate(pair, point);
+                bounds[axis] = bounds[axis].min(coordinate);
+                bounds[axis + 2] = bounds[axis + 2].max(coordinate);
+            }
+        }
+    }
+    cr.translate(width / 2., height / 2.);
+    cr.rotate(TAU * ((step.floor() + spring) / 4. + elapsed / 4.666));
+    cr.scale(shapes.scale, shapes.scale);
+    cr.translate(-(bounds[0] + bounds[2]) / 2., -(bounds[1] + bounds[3]) / 2.);
+    if let Some(pair) = curves.first() {
+        cr.move_to(interpolate(pair, 0), interpolate(pair, 1));
+    }
+    for pair in curves {
+        cr.curve_to(
+            interpolate(pair, 2),
+            interpolate(pair, 3),
+            interpolate(pair, 4),
+            interpolate(pair, 5),
+            interpolate(pair, 6),
+            interpolate(pair, 7),
+        );
+    }
+    cr.close_path();
+    cr.set_source_rgba(
+        color.red().into(),
+        color.green().into(),
+        color.blue().into(),
+        color.alpha().into(),
+    );
+    let _ = cr.fill();
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Bar {
     Progress,

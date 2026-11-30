@@ -55,6 +55,9 @@ impl Ui {
     }
     pub(super) fn select_panel(self: &Rc<Self>, name: &str) {
         let changed = self.panel_stack.visible_child_name().as_deref() != Some(name);
+        if changed && let Some((tab, _)) = self.panel_tabs.iter().find(|(_, key)| key == name) {
+            self.panel_stage.expand_from(tab, self.motion_mode.get());
+        }
         self.panel_stack.set_visible_child_name(name);
         self.show_details.set(Some(true));
         self.update_panels();

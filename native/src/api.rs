@@ -357,8 +357,12 @@ pub fn tracks(v: &Value) -> Vec<Track> {
                     row["owned"] = json!(true);
                 }
             }
-            if row["album_title"].is_null() {
-                if let Some(album) = row["album"].as_str().map(String::from) {
+            if row["album_title"].as_str().is_none_or(|title| title.trim().is_empty()) {
+                if let Some(album) = row["album"].as_str()
+                    .or_else(|| row["album"]["title"].as_str())
+                    .or_else(|| row["album"]["name"].as_str())
+                    .filter(|name| !name.trim().is_empty()).map(str::to_owned)
+                {
                     row["album_title"] = json!(album);
                 }
             }
@@ -384,6 +388,11 @@ mod track_shape_tests {
         let rows =
             tracks(&json!([{"ref":"dz:77","nd_song_id":"local-copy","title":"Canonical song"}]));
         assert_eq!(rows[0].reference, "dz:77");
+    }
+    #[test]
+    fn track_can_have_the_same_title_as_its_album() {
+        let rows = tracks(&json!([{"ref":"dz:77","title":"Single","album_title":"","album":{"title":"Single"}}]));
+        assert_eq!(rows[0].album_title.as_deref(), Some("Single"));
     }
     #[test]
     fn malformed_record_cannot_erase_other_results_or_invent_identity() {

@@ -1,5 +1,5 @@
 /* Native MD3 roles from Quickshell; geometry follows Material component tokens. */
-* { font-family: "Inter", "Noto Sans", sans-serif; font-size: 14px; }
+* { font-family: sans-serif; font-size: 14px; }
 window, window.background, .app-root { background: @hm_surface; color: @hm_on_surface; }
 .md-icon { font-family: "Material Symbols Rounded"; font-size: 24px; font-weight: 400; }
 button { background-image: none; color: @hm_on_surface; background: transparent; border: none; box-shadow: none; padding: 8px 16px; min-height: 24px; border-radius: 20px; transition: background-color 160ms cubic-bezier(0.2,0,0,1), border-radius 160ms cubic-bezier(0.2,0,0,1); }
@@ -307,6 +307,7 @@ dropdown > button { color: @hm_on_surface; }
 .topbar button.panel-toggle .md-icon { color: inherit; }
 .now-track-details { margin-top: 4px; }
 .now-source { font-size: 12px; }
+.now-metadata-divider { margin: 0 1px; }
 
 .sidebar > button.nav { padding-left: 16px; }
 
@@ -395,3 +396,21 @@ button.now-lyric-preview:hover { background: mix(@hm_secondary_container, @hm_on
 .artwork-link:focus-visible { outline: 2px solid @hm_primary; outline-offset: -3px; }
 
 .now-lyric-wave { color: @hm_primary; }
+
+.reader-backdrop { background-color: rgba(0, 0, 0, 0.52); }
+.reader-surface { background-color: @hm_surface_container_high; border-radius: 24px; box-shadow: 0 12px 32px alpha(black, 0.35); }
+.reader-surface.reader-expanded, .reader-surface.reader-detached { border-radius: 0; box-shadow: none; }
+.lyrics-fade-top { background-image: linear-gradient(to bottom, @hm_surface_container_high, alpha(@hm_surface_container_high, 0)); }
+.lyrics-fade-bottom { background-image: linear-gradient(to top, @hm_surface_container_high, alpha(@hm_surface_container_high, 0)); }
+.page-loading-indicator { color: @hm_primary; margin-left: 24px; }
+.topbar button.panel-toggle { border-radius: 24px; transition: border-radius 320ms cubic-bezier(0.2, 0.9, 0.3, 1.15), background-color 200ms ease-out; }
+.topbar button.panel-toggle:checked, .topbar button.panel-toggle.selected { border-radius: 14px; }
+.motion-off .topbar button.panel-toggle { transition: none; }
+
+scrollbar, scrollbar trough { background-color: transparent; background-image: none; box-shadow: none; border: 0; border-radius: 999px; }
+scrollbar slider { background: @hm_outline_variant; border: 0; border-radius: 999px; min-width: 4px; min-height: 4px; }
+scrollbar:hover trough, scrollbar.dragging trough { background-color: alpha(@hm_surface_container_highest, 0.55); }
+scrollbar:hover slider { background: @hm_outline; }
+scrollbar slider:active, scrollbar.dragging slider { background: @hm_primary; }
+.favorites-cover { background: @hm_secondary_container; }
+.favorites-cover .md-icon { color: @hm_on_secondary_container; }

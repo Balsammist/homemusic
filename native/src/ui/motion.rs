@@ -307,6 +307,22 @@ mod stage {
                 snapshot.pop();
                 return;
             }
+            if matches!(passage.pattern, Transition::Home) {
+                let travel = t * t * (3. - 2. * t);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(0., 12. * travel));
+                snapshot.append_node(&passage.previous);
+                snapshot.restore();
+                snapshot.push_opacity(f64::from(travel));
+                snapshot.append_color(&stage.surface_color(), &area);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(0., -22. * (1. - spatial)));
+                snapshot.append_node(&node);
+                snapshot.restore();
+                snapshot.pop();
+                snapshot.pop();
+                return;
+            }
             let (old_x, new_x, new_y) = match passage.pattern {
                 Transition::Section => (0., 0., 8. * (1. - spatial)),
                 Transition::History(direction) => {
@@ -314,8 +330,7 @@ mod stage {
                     (-distance * spatial, distance * (1. - spatial), 0.)
                 }
                 Transition::Content => (0., 0., 4. * (1. - spatial)),
-                Transition::Home => (0., 0., -16. * (1. - spatial)),
-                Transition::Container(..) | Transition::Lateral(_) => unreachable!(),
+                Transition::Home | Transition::Container(..) | Transition::Lateral(_) => unreachable!(),
             };
             // A fade-through uses one translucent render layer per frame.
             // Two full-size opacity layers would require two Cairo surfaces.
@@ -390,6 +405,7 @@ impl Stage {
         if bounds.width() <= 0. || bounds.height() <= 0. || !widget.is_mapped() {
             return None;
         }
+        bounds.intersection(&self.visible_area())?;
         let snapshot = gtk::Snapshot::new();
         let full = bounds;
         let mut cropped = false;
@@ -439,6 +455,10 @@ impl Stage {
             .as_ref()
             .is_some_and(|passage| passage.progress <= 0.)
             && self.imp().bounds.get().is_none()
+    }
+
+    pub(super) fn progress(&self) -> Option<f32> {
+        self.imp().active.borrow().as_ref().map(|passage| passage.progress)
     }
 
     pub(super) fn transition(&self, pattern: Transition, mode: u32) {
@@ -491,7 +511,7 @@ impl Stage {
             let duration = match passage.pattern {
                 Transition::Content => 170_000.,
                 Transition::Lateral(_) => 240_000.,
-                Transition::Home => 250_000.,
+                Transition::Home => 380_000.,
                 Transition::Container(_, true) => 280_000.,
                 Transition::Container(..) => 360_000.,
                 _ if mode == 2 => 300_000.,
@@ -536,7 +556,7 @@ impl Stage {
     pub(super) fn probe(&self) -> serde_json::Value {
         let imp = self.imp();
         serde_json::json!({
-            "progress": imp.active.borrow().as_ref().map(|active| active.progress),
+            "progress": self.progress(),
             "frame_gaps_us": *imp.frame_gaps.borrow(),
             "container": imp.bounds.get().map(|r| [r.x(), r.y(), r.width(), r.height()]),
             "origin": imp.origin.get().map(|r| [r.x(), r.y(), r.width(), r.height()]),

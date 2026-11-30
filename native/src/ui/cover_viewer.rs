@@ -171,18 +171,11 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
         ("zoom-out-symbolic", "Уменьшить", "cover-zoom-out", 2),
         ("zoom-in-symbolic", "Увеличить", "cover-zoom-in", 3),
         ("zoom-fit-best-symbolic", "Сбросить вид", "cover-reset", 4),
-        (
-            "view-fullscreen-symbolic",
-            "Во весь экран",
-            "cover-fullscreen",
-            5,
-        ),
     ] {
         let button = icon_button(icon, label, "tonal");
         button.set_widget_name(key);
         let painter = art.clone();
         let view = view.clone();
-        let reader = reader.clone();
         button.connect_clicked(move |_| match action {
             0 => rotate(&painter, &view, -std::f64::consts::FRAC_PI_2),
             1 => rotate(&painter, &view, std::f64::consts::FRAC_PI_2),
@@ -195,7 +188,7 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
                 view.offset.set((0., 0.));
                 painter.queue_draw();
             }
-            _ => reader.toggle_fullscreen(),
+            _ => (),
         });
         tools.append(&button);
     }

@@ -74,6 +74,8 @@ pub(super) fn install(window: &impl IsA<gtk::Widget>) {
         cr.arc(x, y, 1.5, 0., std::f64::consts::TAU);
         let _ = cr.fill();
     });
+    let wheel = Rc::new(RefCell::new(None));
+    install_wheel(window, wheel.clone());
     let click = gtk::GestureClick::new();
     click.set_button(0);
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -81,6 +83,7 @@ pub(super) fn install(window: &impl IsA<gtk::Widget>) {
     let indicator = marker.clone();
     click.connect_pressed(move |gesture, _, x, y| {
         let Some(root) = gesture.widget() else { return };
+        wheel.borrow_mut().take();
         root.remove_css_class("keyboard-navigation");
         if stop(&state, &root, &indicator) {
             gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -94,7 +97,7 @@ pub(super) fn install(window: &impl IsA<gtk::Widget>) {
             if let Ok(scroll) = widget.clone().downcast::<gtk::ScrolledWindow>() {
                 let a = scroll.vadjustment();
                 if a.upper() - a.lower() > a.page_size() {
-                        let _ = scroll.activate_action("lyrics.stop-follow", None);
+                    let _ = scroll.activate_action("lyrics.stop-follow", None);
                     *state.borrow_mut() = Some(Session {
                         scroll,
                         origin: (x, y),
@@ -163,6 +166,97 @@ pub(super) fn install(window: &impl IsA<gtk::Widget>) {
     let indicator = marker.clone();
     window.connect_unmap(move |root| {
         stop(&state, root.as_ref(), &indicator);
+    });
+}
+
+struct Wheel {
+    scroll: gtk::glib::WeakRef<gtk::ScrolledWindow>,
+    speed: f64,
+    frame: i64,
+}
+
+fn install_wheel(window: &impl IsA<gtk::Widget>, state: Rc<RefCell<Option<Wheel>>>) {
+    let events = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+    events.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let running = Rc::new(Cell::new(false));
+    events.connect_scroll(move |events, dx, dy| {
+        if dy == 0. || dy.abs() < dx.abs() || events.unit() != gdk::ScrollUnit::Wheel
+            || events.current_event_state().intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+            || !motion::enabled(1)
+        {
+            return glib::Propagation::Proceed;
+        }
+        let Some(root) = events.widget() else { return glib::Propagation::Proceed };
+        let Some((x, y)) = events.current_event().and_then(|event| event.position()) else {
+            return glib::Propagation::Proceed;
+        };
+        let mut candidate = root.pick(x, y, gtk::PickFlags::DEFAULT);
+        while let Some(widget) = candidate {
+            if widget.is::<gtk::Range>() || widget.is::<gtk::SpinButton>() || widget.is::<gtk::DropDown>() {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(scroll) = widget.downcast_ref::<gtk::ScrolledWindow>() {
+                let adjustment = scroll.vadjustment();
+                let bottom = adjustment.lower().max(adjustment.upper() - adjustment.page_size());
+                if (dy < 0. && adjustment.value() > adjustment.lower())
+                    || (dy > 0. && adjustment.value() < bottom)
+                {
+                    let _ = scroll.activate_action("lyrics.stop-follow", None);
+                    let mut wheel = state.borrow_mut();
+                    let impulse = dy * 980.;
+                    if let Some(active) = wheel.as_mut().filter(|active| {
+                        active.scroll.upgrade().as_ref() == Some(scroll)
+                    }) {
+                        if active.speed * impulse < 0. {
+                            active.speed = 0.;
+                        }
+                        active.speed = (active.speed + impulse).clamp(-4800., 4800.);
+                    } else {
+                        *wheel = Some(Wheel {
+                            scroll: scroll.downgrade(),
+                            speed: impulse.clamp(-4800., 4800.),
+                            frame: glib::monotonic_time(),
+                        });
+                    }
+                    if !running.replace(true) {
+                        tick_wheel(&root, state.clone(), running.clone());
+                    }
+                    return glib::Propagation::Stop;
+                }
+            }
+            candidate = widget.parent();
+        }
+        glib::Propagation::Proceed
+    });
+    window.add_controller(events);
+}
+
+fn tick_wheel(root: &gtk::Widget, state: Rc<RefCell<Option<Wheel>>>, running: Rc<Cell<bool>>) {
+    root.add_tick_callback(move |_, clock| {
+        let mut wheel = state.borrow_mut();
+        if let Some(active) = wheel.as_mut()
+            && let Some(scroll) = active.scroll.upgrade().filter(|scroll| scroll.is_mapped())
+            && motion::enabled(1)
+        {
+            let frame = clock.frame_time();
+            let delta = ((frame - active.frame) as f64 / 1_000_000.).clamp(0., 0.04);
+            active.frame = frame;
+            let adjustment = scroll.vadjustment();
+            let previous = adjustment.value();
+            let next = (previous + active.speed * delta).clamp(
+                adjustment.lower(), adjustment.lower().max(adjustment.upper() - adjustment.page_size()),
+            );
+            active.speed *= (-14. * delta).exp();
+            let still_moving = active.speed.abs() > 8. && (delta == 0. || (next - previous).abs() > 0.01);
+            if still_moving {
+                drop(wheel);
+                adjustment.set_value(next);
+                return glib::ControlFlow::Continue;
+            }
+        }
+        wheel.take();
+        running.set(false);
+        glib::ControlFlow::Break
     });
 }
 

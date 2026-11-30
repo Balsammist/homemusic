@@ -101,6 +101,7 @@ impl NowLyrics {
         });
         let stack = gtk::Stack::new();
         stack.set_vhomogeneous(false);
+        stack.set_interpolate_size(true);
         stack.set_overflow(gtk::Overflow::Hidden);
         button.set_overflow(gtk::Overflow::Hidden);
         stack.set_transition_type(gtk::StackTransitionType::None);
@@ -111,6 +112,7 @@ impl NowLyrics {
         waveform.set_content_height(20);
         waveform.set_content_width(96);
         waveform.set_halign(gtk::Align::Center);
+        waveform.set_valign(gtk::Align::Center);
         let wave_levels = Rc::new(Cell::new([0.; 7]));
         let draw_levels = wave_levels.clone();
         waveform.add_css_class("now-lyric-wave");
@@ -340,10 +342,6 @@ impl NowLyrics {
             return;
         };
         let PreviewState::Line(i) = state else {
-            if !self.in_gap.get() {
-                self.stack
-                    .set_height_request(self.labels[self.active_label.get()].height().max(20));
-            }
             self.visible_line.set(None);
             self.in_gap.set(true);
             self.display_state.set(DisplayState::Gap);
@@ -353,7 +351,6 @@ impl NowLyrics {
             return;
         };
         self.in_gap.set(false);
-        self.stack.set_height_request(-1);
         self.display_state.set(DisplayState::Line);
         let line = &lines[i];
         if self.visible_line.replace(Some(i)) != Some(i) {
@@ -382,7 +379,6 @@ impl NowLyrics {
             self.active_label.set(next_label);
             self.button.set_visible(true);
         }
-        self.waveform.set_visible(false);
         let label = &self.labels[self.active_label.get()];
         let ends = self.glyph_ends.borrow();
         let next = lines.get(i + 1).map(|line| line.seconds);
@@ -409,7 +405,7 @@ impl NowLyrics {
                 gtk::StackTransitionType::None
             });
             self.stack
-                .set_transition_duration(if animated { 150 } else { 0 });
+                .set_transition_duration(if animated { 240 } else { 0 });
         }
     }
 }

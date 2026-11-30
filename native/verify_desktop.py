@@ -194,6 +194,16 @@ class NativeDisplay(VirtualDisplay):
         if not os.environ.get('HOMEMUSIC_VERIFY_PRIVATE_BUS'):
             os.environ.pop('DBUS_SESSION_BUS_ADDRESS', None)
 
+    def wheel(self, state, rect, down):
+        window = subprocess.check_output(
+            ['xdotool', 'search', '--onlyvisible', '--pid', str(state['_pid'])], text=True, timeout=5
+        ).splitlines()[0]
+        x, y, w, h = rect
+        subprocess.run(
+            ['xdotool', 'mousemove', '--window', window, str(round(x+w/2)), str(round(y+h/2)),
+             'click', '5' if down else '4'], check=True, timeout=5
+        )
+
     def pointer(self, state, rect, dx, hold_ms=0, dy=0, button="left", escape_after=False,
                 release_before_move=False, key_only=None, hover_only=False, frames=False,
                 escape_during=False):
@@ -417,7 +427,14 @@ def run(output):
             album = first.until(lambda s: s['items'] == 6 and s['subtitle'].startswith('Fixture Artist'))
             album = first.until(lambda s: s['page_cover_rect'])
             display.pointer(album, album['page_cover_rect'], 0)
-            first.until(lambda s: (s.get('cover_viewer') or {}).get('image') and s['reader_inline'])
+            cover = first.until(lambda s: (s.get('cover_viewer') or {}).get('image') and s['reader_inline'])
+            assert not cover['reader']['expanded'] and cover['reader']['bounds'][2] < cover['width'] * .75
+            captures.append(first.screenshot('cover-modal'))
+            first.rpc('fixture_click_settings', widget='reader-expand')
+            cover = first.until(lambda s: s['reader']['expanded'] and s['reader']['bounds'][2] >= s['width'] - 4)
+            assert not cover['reader']['fullscreen']
+            display.pointer(cover, cover['reader']['bounds'], 0, key_only='Escape')
+            first.until(lambda s: s['reader_inline'] and not s['reader']['expanded'])
             first.rpc('fixture_click_settings', widget='cover-rotate-right')
             first.until(lambda s: abs((s.get('cover_viewer') or {}).get('angle', 0) - 1.5708) < .01)
             first.rpc('fixture_click_settings', widget='cover-zoom-in')
@@ -808,7 +825,9 @@ def run(output):
                 '[00:00.00]Lyrics by: Fixture Credits\n'
                 '[00:00.00]<00:00.00>Saved <00:01.00>fixture <00:02.00>lyrics<00:03.00>\n'
                 '[00:13.00]Second offline line\n[00:15.00]Third line\n'
-                '[00:19.00]Fourth line\n[00:22.00]Fifth line\n')
+                '[00:19.00]Fourth line\n[00:22.00]Fifth line\n'
+                '[00:24.00]Sixth line\n[00:27.00]Seventh line\n'
+                '[00:31.00]Eighth line\n[00:36.00]Ninth line\n')
             second.rpc('play', index=0)
             second.until(lambda s: s['playing'] and s['duration'] >= 4
                          and s['player_live_lyrics_visible'])
@@ -825,15 +844,22 @@ def run(output):
             (folders[0]/'lyrics.lrc').unlink()
             second.rpc('details_index',index=0)
             second.until(lambda s:s['reader_inline'] and s.get('lyrics') and s['lyrics']['synced']
-                         and s['lyrics']['line_count'] == 5 and s['lyrics'].get('label_alignment') == .5)
+                         and s['lyrics']['line_count'] == 9 and s['lyrics'].get('label_alignment') == .5)
             second.until(lambda s: s['lyrics'].get('active_index') == 0
                          and s['lyrics'].get('max_blur', 0) > 1 and s['player_live_lyrics_visible']
                          and 0 < s['lyrics'].get('highlight_glyph', 0) < len('Saved '))
-            assert not second.rpc()['lyrics']['follow']
+            assert second.rpc()['lyrics']['sync_visible']
             second.rpc('fixture_click_settings', widget='lyrics-sync')
-            second.until(lambda s: s['lyrics']['follow'])
-            second.rpc('fixture_click_settings', widget='lyrics-sync')
-            second.until(lambda s: not s['lyrics']['follow'])
+            following = second.until(lambda s: s['lyrics']['follow'] and not s['lyrics']['sync_visible'])
+            if isinstance(display, NativeDisplay):
+                display.wheel(following, following['lyrics']['viewport_rect'], down=True)
+                second.until(lambda s: not s['lyrics']['follow'] and s['lyrics']['sync_visible'] and s['lyrics']['scroll'] > 0)
+                checks.append('real_wheel_smooths_lyrics_and_restores_follow_icon')
+            second.rpc('fixture_click_settings', widget='reader-expand')
+            expanded_lyrics = second.until(lambda s: s['reader']['expanded']
+                                           and s['lyrics']['viewport_width'] <= 780)
+            assert not expanded_lyrics['reader']['fullscreen']
+            captures.append(second.screenshot('expanded-lyrics'))
             second.rpc('seek', position=1.65)
             second.until(lambda s: s['lyrics'].get('highlight_glyph', 0) > len('Saved '))
             second.rpc('close_dialogs')
@@ -849,8 +875,12 @@ def run(output):
             second.rpc('clear_fixture_playback')
             second.rpc('navigate',page='likes')
             second.until(lambda s:s['items']==6)
+            fixture.delays['/api/wave/start'] = .6
             second.rpc('toggle_play')
+            second.until(lambda s: s['page'] == 'wave' and s['page_loader_visible'])
+            checks.append('material_loading_indicator_is_shown_on_wave_page')
             wave = second.until(lambda s:s['wave_id'] and s['queue'] >= 20 and s['playing'])
+            fixture.delays.pop('/api/wave/start', None)
             assert len(wave['queue_refs']) == len(set(wave['queue_refs'])), wave
             second.rpc('pause')
             second.rpc('seek',position=12)
@@ -908,6 +938,11 @@ def run(output):
             first.rpc('fixture_select_settings', widget='pref-palette_variant', index=3)
             first.until(lambda s: s['primary'] != changed['primary'])
             first.rpc('fixture_select_settings', widget='pref-progress_style', index=2)
+            first.rpc('fixture_select_settings', widget='pref-interface_font', index=1)
+            first.until(lambda s: s['interface_font'].startswith('Roboto'))
+            first.rpc('fixture_select_settings', widget='pref-interface_font', index=0)
+            first.until(lambda s: s['interface_font'].startswith('Google Sans'))
+            checks.append('bundled_google_fonts_switch_live')
             first.rpc('fixture_select_settings', widget='pref-cover_style', index=1)
             first.until(lambda s: {'progress-wave', 'rounded-artwork'} <= set(s.get('window_css_classes', [])))
             prefs = json.loads((first.root/'settings.json').read_text())
@@ -1027,6 +1062,18 @@ def run(output):
             display.pointer(settled, [x + 12 + (w - 24) * .75 - 2, y, 4, h], 0)
             position = first.until(lambda s: abs(s['volume'] - 75) < 2.0)
             assert (position.get('ripple') or {}).get('serial', 0) == ripple_serial
+            if isinstance(display, NativeDisplay):
+                display.wheel(position, position['volume_rect'], down=False)
+                first.until(lambda s: abs(s['volume'] - position['volume'] - 5) < 0.1)
+                first.rpc('preferences')
+                first.rpc('fixture_select_settings', widget='settings-sections', index=1)
+                first.rpc('fixture_value_setting', widget='pref-volume_wheel_step', value=8)
+                first.rpc('history_back')
+                wheel_before = first.until(lambda s: s['page'] == 'downloads')
+                display.wheel(wheel_before, wheel_before['volume_rect'], down=True)
+                position = first.until(lambda s: abs(s['volume'] - wheel_before['volume'] + 8) < 0.1)
+                ripple_serial = (position.get('ripple') or {}).get('serial', 0)
+                checks.append('real_volume_wheel_uses_default_and_saved_steps')
             display.pointer(position, position['timeline_rect'], 0)
             assert (first.rpc().get('ripple') or {}).get('serial', 0) == ripple_serial
             checks.append('volume_pointer_matches_visual_scale_and_audio_bars_suppress_ripple')

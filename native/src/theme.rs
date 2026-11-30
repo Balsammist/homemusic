@@ -183,7 +183,14 @@ pub fn reload(provider: &gtk::CssProvider) {
         ("on_tertiary_container", "#39292f"),
         ("error", "#ba1a1a"),
     ];
-    let mut css = scaled_stylesheet(prefs["text_size"].as_u64().unwrap_or(1));
+    let family = match prefs["interface_font"].as_u64().unwrap_or(0) {
+        1 => r#""Roboto", "Noto Sans", sans-serif"#,
+        2 => r#""Noto Sans", sans-serif"#,
+        3 => "sans-serif",
+        _ => r#""Google Sans", "Roboto", "Noto Sans", sans-serif"#,
+    };
+    let mut css = scaled_stylesheet(prefs["text_size"].as_u64().unwrap_or(1))
+        .replacen("font-family: sans-serif", &format!("font-family: {family}"), 1);
     let source = if light { light_pairs } else { pairs };
     let variant = prefs["palette_variant"].as_u64().unwrap_or(0);
     let custom = match prefs["palette_source"].as_str() {
@@ -397,6 +404,19 @@ fn luminance(color: &str) -> f64 {
 
 fn contrast(first: f64, second: f64) -> f64 {
     (first.max(second) + 0.05) / (first.min(second) + 0.05)
+}
+
+pub fn install_fonts(widget: &impl IsA<gtk::Widget>) {
+    use pango::prelude::*;
+    let Some(map) = widget.as_ref().pango_context().font_map() else {
+        return;
+    };
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+    for face in ["GoogleSans.ttf", "Roboto.ttf"] {
+        if let Err(error) = map.add_font_file(assets.join(face)) {
+            eprintln!("HomeMusic interface font {face}: {error}");
+        }
+    }
 }
 
 fn scaled_stylesheet(size: u64) -> String {

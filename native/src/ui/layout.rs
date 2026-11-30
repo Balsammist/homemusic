@@ -200,6 +200,8 @@ impl Ui {
             _ => "Сейчас играет",
         };
         let open = self.panel_revealer.reveals_child();
+        self.right_panel_face.set_open(open, self.motion_mode.get());
+        self.left_panel_face.set_open(self.sidebar_revealer.reveals_child(), self.motion_mode.get());
         let tip = format!(
             "{}: {name}",
             if open {

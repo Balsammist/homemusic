@@ -81,7 +81,7 @@ enum Item {
 }
 #[derive(Default)]
 struct CollectionCache {
-    value: Option<Value>,
+    value: Option<Arc<Value>>,
     received: Option<Instant>,
     fetching: bool,
     revision: u64,
@@ -131,7 +131,8 @@ struct Ui {
     images: Network,
     tx: async_channel::Sender<Event>,
     model: gio::ListStore,
-    items: RefCell<Vec<Item>>,
+    items: Rc<RefCell<Vec<Item>>>,
+    list_revision: Rc<Cell<u64>>,
     source_items: RefCell<Vec<Item>>,
     list_filter: gtk::SearchEntry,
     collection_view: gtk::DropDown,
@@ -149,6 +150,8 @@ struct Ui {
     panel_revealer: gtk::Revealer,
     show_details: Cell<Option<bool>>,
     panel_button: gtk::Button,
+    left_panel_face: material::PanelFace,
+    right_panel_face: material::PanelFace,
     sidebar_widget: gtk::Box,
     right_widget: gtk::Box,
     sidebar_width: Cell<i32>,
@@ -165,6 +168,7 @@ struct Ui {
     more_offset: Cell<Option<u64>>,
     subtitle: gtk::Label,
     status: gtk::Label,
+    status_loader: gtk::DrawingArea,
     hero: gtk::Box,
     empty: gtk::Box,
     search: gtk::SearchEntry,
@@ -209,6 +213,7 @@ struct Ui {
     now_title: gtk::Label,
     now_artist: gtk::Label,
     now_album: gtk::Label,
+    now_separator: gtk::Label,
     source_label: gtk::Label,
     personal_sidebar: gtk::Box,
     mix_pictures: Vec<gtk::Picture>,
@@ -305,6 +310,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         .default_width(1260)
         .default_height(820)
         .build();
+    theme::install_fonts(&window);
     window.set_size_request(800, 620);
     window.set_decorated(false);
     let root = vbox(0);
@@ -318,7 +324,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     handle.set_child(Some(&bar));
     root.append(&handle);
     let library_toggle = gtk::ToggleButton::new();
-    library_toggle.set_child(Some(&symbol("left-panel-symbolic")));
+    let left_panel_face = material::PanelFace::new(&library_toggle, true);
     library_toggle.add_css_class("panel-toggle");
     library_toggle.add_css_class("library-toggle");
     library_toggle.set_widget_name("library-toggle");
@@ -339,8 +345,8 @@ pub fn build(app: &gtk::Application, present: bool) {
     body_overlay.set_child(Some(&body));
     let artwork_layer = motion::ArtworkLayer::new();
     body_overlay.add_overlay(&artwork_layer);
-    root.append(&viewer::stage(&body_overlay));
-    window.set_child(Some(&ripple::wrap(&root)));
+    root.append(&body_overlay);
+    window.set_child(Some(&viewer::stage(&ripple::wrap(&root), &body_overlay)));
     let sidebar = vbox(6);
     sidebar.add_css_class("sidebar");
     let sidebar_width = read_pref("sidebar_width")
@@ -433,6 +439,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     let refresh = icon_button("view-refresh-symbolic", "Обновить", "flat");
     refresh.set_visible(false);
     let panel_button = icon_button("right-panel-symbolic", "Сейчас играет", "flat panel-toggle");
+    let right_panel_face = material::PanelFace::new(&panel_button, false);
     panel_button.set_widget_name("right-panel-toggle");
     right_controls.append(&panel_button);
     right_controls.append(&preferences);
@@ -630,7 +637,15 @@ pub fn build(app: &gtk::Application, present: bool) {
     center.append(&more_button);
     let status = label("Подключаемся к вашему серверу…", "status");
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    center.append(&status);
+    let status_row = hbox(8);
+    let status_loader = material::loading_indicator(20);
+    status_loader.set_widget_name("page-loading-indicator");
+    status_loader.add_css_class("page-loading-indicator");
+    status_loader.set_visible(false);
+    status_row.append(&status_loader);
+    status_row.append(&status);
+    status.bind_property("visible", &status_row, "visible").sync_create().build();
+    center.insert_child_after(&status_row, Some(&page_header));
     let panel = vbox(15);
     panel.add_css_class("now-panel");
     let panel_revealer = gtk::Revealer::new();
@@ -735,27 +750,38 @@ pub fn build(app: &gtk::Application, present: bool) {
     track_details.append(&now_byline);
     let now_artist = label("", "muted");
     now_artist.set_visible(false);
-    now_artist.set_wrap(true);
-    now_artist.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    now_artist.set_max_width_chars(18);
+    now_artist.set_single_line_mode(true);
+    now_artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    now_artist.set_max_width_chars(26);
+    now_artist.set_valign(gtk::Align::BaselineCenter);
     now_byline.append(&now_artist);
+    let now_separator = label("·", "muted now-metadata-divider");
+    now_separator.set_visible(false);
+    now_separator.set_valign(gtk::Align::BaselineCenter);
+    now_byline.append(&now_separator);
     let now_album = label("", "small muted");
     now_album.set_widget_name("now-track-album");
     now_album.set_visible(false);
-    now_album.set_wrap(true);
-    now_album.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    now_album.set_max_width_chars(24);
+    now_album.set_single_line_mode(true);
+    now_album.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    now_album.set_max_width_chars(18);
+    now_album.set_valign(gtk::Align::BaselineCenter);
     now_byline.append(&now_album);
     let now_lyrics = lyric_display::NowLyrics::new();
     details_panel.append(now_lyrics.widget());
     let source_label = label("", "small muted now-source");
-    source_label.set_wrap(true);
+    source_label.set_single_line_mode(true);
+    source_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    source_label.set_max_width_chars(15);
+    source_label.set_valign(gtk::Align::BaselineCenter);
     source_label.set_visible(false);
     let source_button = button("Источник аудио", None, "now-action");
     let source_row = hbox(12);
     source_row.append(&symbol("audio-volume-high-symbolic"));
-    let source_text = vbox(4);
-    source_text.append(&label("Источник аудио", ""));
+    let source_text = hbox(6);
+    let source_title = label("Источник аудио", "");
+    source_title.set_valign(gtk::Align::BaselineCenter);
+    source_text.append(&source_title);
     source_text.append(&source_label);
     source_row.append(&source_text);
     source_button.set_child(Some(&source_row));
@@ -950,7 +976,8 @@ pub fn build(app: &gtk::Application, present: bool) {
         images: Network::new(2),
         tx,
         model,
-        items: RefCell::new(vec![]),
+        items: Rc::new(RefCell::new(vec![])),
+        list_revision: Rc::new(Cell::new(0)),
         source_items: RefCell::new(vec![]),
         list_filter: list_filter.clone(),
         collection_view: collection_view.clone(),
@@ -967,6 +994,8 @@ pub fn build(app: &gtk::Application, present: bool) {
         panel_revealer,
         show_details: Cell::new(settings::right_panel_startup()),
         panel_button: panel_button.clone(),
+        left_panel_face,
+        right_panel_face,
         sidebar_widget: sidebar.clone(),
         right_widget: panel.clone(),
         sidebar_width: Cell::new(sidebar_width),
@@ -983,6 +1012,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         more_offset: Cell::new(None),
         subtitle,
         status,
+        status_loader,
         hero,
         empty,
         search,
@@ -1027,6 +1057,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         now_title,
         now_artist,
         now_album,
+        now_separator,
         source_label,
         personal_sidebar: vbox(2),
         mix_pictures: (0..4)
@@ -1532,7 +1563,13 @@ pub fn build(app: &gtk::Application, present: bool) {
     let keys = gtk::EventControllerKey::new();
     {
         let u = ui.clone();
-        keys.connect_key_pressed(move |_, key, _, mods| u.handle_shortcut(key, mods));
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            if viewer::inline_active() {
+                glib::Propagation::Proceed
+            } else {
+                u.handle_shortcut(key, mods)
+            }
+        });
     }
     ui.window.add_controller(keys);
     autoscroll::install(&ui.window);
@@ -1626,6 +1663,7 @@ impl Ui {
     fn notice(&self, text: &str, error: bool) {
         self.status.set_text(text);
         self.status.set_visible(!text.is_empty());
+        self.status_loader.set_visible(!error && text.starts_with("Загружаем"));
         if error {
             self.status.add_css_class("error");
         } else {
@@ -1663,7 +1701,7 @@ impl Ui {
         let mut cache = self.collection_cache.borrow_mut();
         for route in ["likes", "downloads"] {
             if let Some(value) = collection_disk::path(&self.api, route).and_then(|path| collection_disk::load(&path)) {
-                cache.entry(route).or_default().value = Some(value);
+                cache.entry(route).or_default().value = Some(Arc::new(value));
             }
         }
     }
@@ -1671,9 +1709,19 @@ impl Ui {
     fn open_cached_collection(self: &Rc<Self>, route: &'static str, refresh: bool) {
         let cached = self.collection_cache.borrow().get(route).and_then(|entry| entry.value.clone());
         if let Some(value) = cached {
-            self.render_cached_page(self.request.get(), route.to_owned(), value);
+            let generation = self.request.get();
+            let ui = Rc::downgrade(self);
+            self.navigation_stage.after_paint(move || {
+                if let Some(ui) = ui.upgrade()
+                    && ui.request.get() == generation
+                    && ui.page_loading.get()
+                {
+                    ui.handle(Event::Page(generation, route.to_owned(), Ok((*value).clone())));
+                }
+            });
         } else {
-            self.subtitle.set_text("Загружаем…");
+            self.subtitle.set_text("");
+            self.notice("Загружаем…", false);
         }
         self.load_collection(route, refresh);
     }
@@ -1815,7 +1863,7 @@ impl Ui {
         let source = ripple::take_source(&self.window);
         let movement = self.history_move.get();
         let origin = self.navigation_origin.borrow_mut().take().or_else(|| {
-            if movement != 0 || key.starts_with("search:") || !motion::enabled(self.motion_mode.get()) {
+            if movement != 0 || key == "home" || key.starts_with("search:") || !motion::enabled(self.motion_mode.get()) {
                 return None;
             }
             source.as_ref().and_then(|widget| self.navigation_stage.origin(widget))
@@ -2115,7 +2163,7 @@ impl Ui {
     fn set_items(&self, mut items: Vec<Item>) {
         for item in &mut items {
             if let Item::Track(t) = item {
-                *t = self.pinned(t.clone());
+                *t = self.pinned(std::mem::take(t));
             }
         }
         *self.source_items.borrow_mut() = items;
@@ -2178,23 +2226,55 @@ impl Ui {
             });
         }
         let page = self.page.borrow();
-        self.empty.set_visible(items.is_empty() && page.as_str() != "home");
+        self.empty.set_visible(items.is_empty() && !self.page_loading.get() && page.as_str() != "home");
         if let Some(empty) = self.empty.first_child().and_downcast::<gtk::Label>() {
             empty.set_text(match page.as_str() {
+                _ if self.page_loading.get() => "",
                 "downloads" => "Нет скачанных треков",
                 "download_jobs" => "Нет задач загрузки",
-                _ if self.page_loading.get() => "Загружаем…",
                 _ => "Нет треков",
             });
         }
 
-        let objects: Vec<_> = items
-            .iter()
-            .cloned()
-            .map(glib::BoxedAnyObject::new)
-            .collect();
-        self.model.splice(0, self.model.n_items(), &objects);
+        let revision = self.list_revision.get().wrapping_add(1);
+        self.list_revision.set(revision);
+        let stage_favorites = page.as_str() == "likes"
+            && items.len() > 80
+            && self.list_anchors.borrow().get("likes").is_none_or(|value| *value < 300.);
+        let first = if stage_favorites { 20 } else { items.len() };
+        let objects = list_objects(&items[..first]);
+        let total = items.len();
         *self.items.borrow_mut() = items;
+        self.model.splice(0, self.model.n_items(), &objects);
+        if first < total {
+            let model = self.model.clone();
+            let items = self.items.clone();
+            let clock = self.list_revision.clone();
+            let stage = self.navigation_stage.downgrade();
+            let adjustment = self.list_adjustment.clone();
+            let end = Cell::new(first);
+            self.list.add_tick_callback(move |_, _| {
+                if clock.get() != revision {
+                    return glib::ControlFlow::Break;
+                }
+                if stage.upgrade().and_then(|stage| stage.progress()).is_some_and(|p| p < 0.70)
+                    && adjustment.value() < adjustment.page_size() / 2.
+                {
+                    return glib::ControlFlow::Continue;
+                }
+                let offset = end.get();
+                let stride = if offset < 128 { 16 } else { 96 };
+                let limit = (offset + stride).min(total);
+                let objects = list_objects(&items.borrow()[offset..limit]);
+                model.splice(offset as u32, 0, &objects);
+                end.set(limit);
+                if limit < total {
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Break
+                }
+            });
+        }
         self.row_state.borrow_mut().clear();
         self.refresh_track_rows();
         self.list_update_ms
@@ -2444,6 +2524,7 @@ impl Ui {
         self.now_album.set_text(album);
         self.now_album.set_visible(!album.is_empty());
         self.now_artist.set_visible(!t.artist.trim().is_empty());
+        self.now_separator.set_visible(!album.is_empty() && self.now_artist.is_visible());
         self.source_label.set_text("");
         self.mini_title.set_text(&t.title);
         self.mini_artist.set_text(&t.artist);
@@ -2565,6 +2646,7 @@ impl Ui {
             self.player.toggle();
         }
         self.update_play_control();
+        self.show_timeline();
     }
 
     fn update_play_control(&self) {
@@ -2741,9 +2823,9 @@ impl Ui {
                 let changed = match &result {
                     Ok(value) => {
                         entry.received = Some(Instant::now());
-                        let changed = entry.value.as_ref() != Some(value);
+                        let changed = entry.value.as_deref() != Some(value);
                         if changed {
-                            entry.value = Some(value.clone());
+                            entry.value = Some(Arc::new(value.clone()));
                         }
                         changed
                     }
@@ -2758,9 +2840,13 @@ impl Ui {
                 }
                 if active && changed {
                     if had_value { self.remember_list_anchor(); }
-                    self.handle(Event::Page(self.request.get(), route.to_owned(), result));
+                    if let Ok(value) = result {
+                        self.render_cached_page(self.request.get(), route.to_owned(), value);
+                    } else {
+                        self.handle(Event::Page(self.request.get(), route.to_owned(), result));
+                    }
                 } else if route == "likes" && changed && let Ok(value) = result {
-                    self.refresh_home_field("daily", json!(api::tracks(&value["songs"]).into_iter().take(8).collect::<Vec<_>>()));
+                    self.refresh_home_field("daily", favorite_previews(&value));
                 }
             }
             Event::EnrichedPage(generation, route, local, value) => {
@@ -2927,11 +3013,13 @@ impl Ui {
                             if let Item::Track(track) = item {
                                 if track.reference == reference {
                                     track.liked = liked;
-                                    self.model.splice(
-                                        index as u32,
-                                        1,
-                                        &[glib::BoxedAnyObject::new(Item::Track(track.clone()))],
-                                    );
+                                    if (index as u32) < self.model.n_items() {
+                                        self.model.splice(
+                                            index as u32,
+                                            1,
+                                            &[glib::BoxedAnyObject::new(Item::Track(track.clone()))],
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2984,7 +3072,7 @@ impl Ui {
                     Ok(mut v) => {
                         if kind == "home" {
                             if let Some(likes) = self.collection_cache.borrow().get("likes").and_then(|entry| entry.value.as_ref()) {
-                                v["daily"] = json!(api::tracks(&likes["songs"]).into_iter().take(8).collect::<Vec<_>>());
+                                v["daily"] = favorite_previews(likes);
                             }
                             if v["mix_art"].is_null() {
                                 v["mix_art"] = self.home_mix_art.borrow().clone();
@@ -3422,12 +3510,12 @@ impl Ui {
                                 );
                                 self.source_label.set_visible(true);
                                 self.source_label.set_text(&format!(
-                                    "{}{}",
-                                    v["provider"].as_str().unwrap_or(if v["kind"] == "library" {
-                                        "Локальная библиотека"
+                                    "· {}{}",
+                                    if v["kind"] == "library" {
+                                        "Локально"
                                     } else {
-                                        "HomeMusic"
-                                    }),
+                                        v["provider"].as_str().unwrap_or("HomeMusic")
+                                    },
                                     v["bitrate_kbps"]
                                         .as_u64()
                                         .map(|n| format!(" · {n} кбит/с"))
@@ -3479,6 +3567,7 @@ impl Ui {
                     if let Some(title) = metadata.album_title.filter(|title| !title.trim().is_empty()) {
                         self.now_album.set_text(&title);
                         self.now_album.set_visible(true);
+                        self.now_separator.set_visible(self.now_artist.is_visible());
                         self.mini_album.set_text(&title);
                         track.album_title = Some(title);
                     }
@@ -3939,6 +4028,7 @@ impl Ui {
             let download = child(&row, 5);
             match &*data {
                 Item::Track(t) => {
+                    cover_placeholder(&picture, false);
                     let active = u
                         .current
                         .borrow()
@@ -3991,10 +4081,11 @@ impl Ui {
                 Item::Card {
                     title: t,
                     sub: s,
+                    path,
                     cover,
-                    ..
                 } => {
                     title.set_text(t);
+                    cover_placeholder(&picture, path == "likes");
                     set_metadata_line(&sub, s, "");
                     duration.set_text("");
                     like.set_visible(false);
@@ -4101,6 +4192,15 @@ impl Ui {
         let d = dialog.clone();
         start.connect_clicked(move|_|{let api=u.api.clone();let tx=u.tx.clone();let id=v["id"].as_u64().unwrap_or(0);let ids:Vec<_>=collections.iter().filter_map(|c|c["id"].as_u64()).collect();u.net.run(move||{let r=api.post(&format!("/api/imports/{id}/start"),json!({"collection_ids":ids,"mode":"economy","download_albums":false,"keep_token":false}));let _=tx.send_blocking(Event::Notice(r,"Перенос запущен. Ваши лайки и плейлисты появятся после сопоставления треков.".into()));});d.close();});
     }
+}
+
+fn favorite_previews(snapshot: &Value) -> Value {
+    let rows = snapshot["songs"].as_array().into_iter().flatten();
+    Value::Array(rows.take(8).cloned().collect())
+}
+
+fn list_objects(items: &[Item]) -> Vec<glib::BoxedAnyObject> {
+    items.iter().cloned().map(glib::BoxedAnyObject::new).collect()
 }
 
 fn label(text: &str, classes: &str) -> gtk::Label {
@@ -4440,10 +4540,12 @@ fn install_test_control(ui: &Rc<Ui>) {
                     }
                 }
                 "fixture_value_setting" => {
-                    if let Some(widget) = settings::test_widget(cmd["widget"].as_str().unwrap_or_default())
-                        .and_downcast::<gtk::Scale>()
-                    {
-                        widget.set_value(cmd["value"].as_f64().unwrap_or_default());
+                    let widget = settings::test_widget(cmd["widget"].as_str().unwrap_or_default());
+                    let value = cmd["value"].as_f64().unwrap_or_default();
+                    if let Some(spin) = widget.as_ref().and_then(|w| w.downcast_ref::<gtk::SpinButton>()) {
+                        spin.set_value(value);
+                    } else if let Some(scale) = widget.and_downcast::<gtk::Scale>() {
+                        scale.set_value(value);
                     }
                 }
                 "fixture_search_settings" => {
@@ -4536,6 +4638,10 @@ fn install_test_control(ui: &Rc<Ui>) {
             value["navigation_motion"] = u.navigation_stage.probe();
             value["shared_artwork_progress"] = json!(u.artwork_layer.progress());
             value["reader_inline"] = json!(viewer::inline_active());
+            value["reader"] = viewer::test_state();
+            value["page_loader_visible"] = json!(u.status_loader.is_mapped());
+            value["interface_font"] = json!(u.title.pango_context().font_description()
+                .and_then(|description| description.family()).map(|family| family.to_string()));
             value["renderer"] = json!(u.window.renderer().map(|renderer| renderer.type_().name().to_string()));
             value["panel_motion"] = u.panel_stage.probe();
             value["settings_container"] = settings::test_widget("settings-motion-stage")
@@ -4750,6 +4856,8 @@ fn glyph(name: &str) -> &'static str {
         "zoom-in-symbolic" => "\u{e8ff}",
         "zoom-fit-best-symbolic" => "\u{e56b}",
         "view-fullscreen-symbolic" => "\u{e5d0}",
+        "window-new-symbolic" => "\u{e89e}",
+        "lyrics-follow-symbolic" => "\u{e55c}",
         "view-restore-symbolic" => "\u{e5d1}",
         "preferences-desktop-locale-symbolic" => "\u{e894}",
         "audio-volume-high-symbolic" => "\u{e050}",
@@ -4828,6 +4936,23 @@ fn cover_frame(picture: &gtk::Picture, size: i32) -> gtk::Overlay {
     frame.set_overflow(gtk::Overflow::Hidden);
     frame
 }
+fn cover_placeholder(picture: &gtk::Picture, favorites: bool) {
+    if let Some(frame) = picture.parent().and_downcast::<gtk::Overlay>()
+        && let Some(icon) = frame.child().and_downcast::<gtk::Label>()
+    {
+        icon.set_text(glyph(if favorites {
+            "emblem-favorite-symbolic"
+        } else {
+            "folder-music-symbolic"
+        }));
+        if favorites {
+            frame.add_css_class("favorites-cover");
+        } else {
+            frame.remove_css_class("favorites-cover");
+        }
+    }
+}
+
 fn set_like_icon(button: &gtk::Button, liked: bool) {
     set_md_icon(button, "emblem-favorite-symbolic");
     if let Some(label) = button.child().and_downcast::<gtk::Label>() {

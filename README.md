@@ -97,7 +97,7 @@ uv run --no-sync uvicorn app.main:app --env-file ../.env --host 127.0.0.1 --port
 
 ## Desktop-клиент на Linux
 
-Для сборки нужны Rust 1.92 или новее (проверено на Rust 1.100), C-линкер и `pkg-config`, development-пакеты GTK 4.16+ и GStreamer 1.x. Для запуска нужны плагины GStreamer для `playbin3`, HTTP(S), декодирования аудио и системного аудиовыхода. Обычно это наборы `base`, `good` и `libav`. `uconv` из ICU используется для нормализации текста.
+Для сборки нужны Rust 1.92 или новее (проверено на Rust 1.100), C-линкер и `pkg-config`, development-пакеты GTK 4.16+, Pango 1.56+ и GStreamer 1.x. Для запуска нужны плагины GStreamer для `playbin3`, HTTP(S), декодирования аудио и системного аудиовыхода. Обычно это наборы `base`, `good` и `libav`. `uconv` из ICU используется для нормализации текста.
 
 ```sh
 cargo build --release --locked --manifest-path native/Cargo.toml

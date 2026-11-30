@@ -14,6 +14,7 @@ const SECTIONS: [(&str, &str); 8] = [
 const APPEARANCE: &[&str] = &[
     "theme_mode",
     "text_size",
+    "interface_font",
     "compact",
     "motion_mode",
     "shape",
@@ -512,7 +513,7 @@ impl Ui {
         );
         let palette = [
             "palette_source", "palette_variant", "theme_seed", "theme_mode",
-            "accent", "deep_dark", "text_size",
+            "accent", "deep_dark", "text_size", "interface_font",
         ].into_iter().map(|key| settings[key].clone()).collect::<Vec<_>>();
         if self.settings.palette_preferences.replace(palette.clone()) != palette {
             if settings["palette_source"].as_str() == Some("cover") {
@@ -562,6 +563,16 @@ impl Ui {
             pref_index("queue_layout", 0, 2),
             |index| json!(index),
             |u| u.fill_queue_panel(),
+        );
+        self.choice(
+            &interface,
+            "Шрифт интерфейса",
+            "Google Sans и Roboto поставляются с HomeMusic.",
+            "interface_font",
+            &["Google Sans", "Roboto", "Noto Sans", "Системный"],
+            pref_index("interface_font", 0, 4),
+            |index| json!(index),
+            changes,
         );
         self.choice(
             &interface,
@@ -1356,6 +1367,16 @@ impl Ui {
             |index| json!(index),
             Self::apply_volume_limit,
         );
+        let wheel = gtk::SpinButton::with_range(1., 15., 1.);
+        wheel.set_widget_name("pref-volume_wheel_step");
+        wheel.set_value(f64::from(material::volume_wheel_step()));
+        let ui = Rc::downgrade(self);
+        wheel.connect_value_changed(move |wheel| {
+            if let Some(ui) = ui.upgrade() {
+                ui.save_preferences(&[("volume_wheel_step", json!(wheel.value_as_int()))], &[]);
+            }
+        });
+        sound.append(&row("Шаг колеса громкости", "В процентных пунктах за деление колеса.", &wheel));
         let stream = group(page, "Потоковое аудио");
         self.choice(
             &stream,
@@ -1387,6 +1408,7 @@ impl Ui {
                 "volume_curve_v2",
                 "volume",
                 "volume_limit",
+                "volume_wheel_step",
                 "audio_quality",
                 "audio_buffer",
                 "keep_paused_on_skip",

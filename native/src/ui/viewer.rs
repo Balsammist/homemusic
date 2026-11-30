@@ -1,4 +1,4 @@
-//! Hosts readers in the main window, and moves the live widget tree when detached.
+//! Hosts modal readers in the main window and moves the live widget tree when detached.
 use gtk::{gdk, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -6,7 +6,7 @@ use std::{
 };
 
 thread_local! {
-    static STAGE: glib::WeakRef<gtk::Stack> = glib::WeakRef::new();
+    static STAGE: glib::WeakRef<gtk::Overlay> = glib::WeakRef::new();
     static INLINE: RefCell<Weak<Reader>> = const { RefCell::new(Weak::new()) };
 }
 
@@ -24,26 +24,75 @@ pub(super) fn close_inline() -> bool {
     }
 }
 
-pub(super) fn stage(body: &impl IsA<gtk::Widget>) -> gtk::Stack {
-    let stack = gtk::Stack::new();
-    stack.set_vexpand(true);
-    stack.set_hhomogeneous(false);
-    stack.set_vhomogeneous(false);
-    stack.add_named(body, Some("workspace"));
-    STAGE.with(|stage| stage.set(Some(&stack)));
-    stack
+pub(super) fn stage(
+    application: &impl IsA<gtk::Widget>,
+    workspace: &impl IsA<gtk::Widget>,
+) -> gtk::Overlay {
+    let stage = gtk::Overlay::new();
+    stage.set_child(Some(application));
+    let workspace = workspace.as_ref().downgrade();
+    stage.connect_get_child_position(move |stage, child| {
+        let reader = INLINE.with(|active| active.borrow().upgrade())?;
+        if reader.content.upgrade().as_ref() != Some(child) {
+            return None;
+        }
+        if reader.expanded.get()
+            && let Some(bounds) = workspace.upgrade().and_then(|w| w.compute_bounds(stage))
+        {
+            return Some(gdk::Rectangle::new(
+                bounds.x().round() as i32,
+                bounds.y().round() as i32,
+                bounds.width().round() as i32,
+                bounds.height().round() as i32,
+            ));
+        }
+        let width = stage.width();
+        let height = stage.height();
+        let panel_width = reader.size.0.min((width - 32).max(1));
+        let panel_height = reader.size.1.min((height - 32).max(1));
+        Some(gdk::Rectangle::new(
+            (width - panel_width) / 2,
+            (height - panel_height) / 2,
+            panel_width,
+            panel_height,
+        ))
+    });
+    STAGE.with(|saved| saved.set(Some(&stage)));
+    // Keep the window's autoscroll indicator above both the workspace and the reader.
+    let window_layer = gtk::Overlay::new();
+    window_layer.set_child(Some(&stage));
+    window_layer
+}
+
+pub(super) fn test_state() -> serde_json::Value {
+    let reader = INLINE.with(|active| active.borrow().upgrade());
+    let Some(reader) = reader else {
+        return serde_json::Value::Null;
+    };
+    let Some((parent, content)) = reader.parent.upgrade().zip(reader.content.upgrade()) else {
+        return serde_json::Value::Null;
+    };
+    serde_json::json!({
+        "expanded": reader.expanded.get(),
+        "bounds": content.compute_bounds(&parent).map(|b| (b.x(), b.y(), b.width(), b.height())),
+        "fullscreen": gtk::prelude::GtkWindowExt::is_fullscreen(&parent),
+    })
 }
 
 pub(super) struct Reader {
     parent: glib::WeakRef<gtk::ApplicationWindow>,
     content: glib::WeakRef<gtk::Widget>,
+    backdrop: glib::WeakRef<gtk::Widget>,
     detached: glib::WeakRef<gtk::Window>,
     previous_focus: glib::WeakRef<gtk::Widget>,
+    detach_button: glib::WeakRef<gtk::Button>,
+    expand_button: glib::WeakRef<gtk::Button>,
+    close_button: glib::WeakRef<gtk::Button>,
     title: String,
     size: (i32, i32),
-    fullscreen_requested: Cell<bool>,
+    expanded: Cell<bool>,
     on_close: RefCell<Option<Box<dyn FnOnce()>>>,
-    on_fullscreen: RefCell<Option<Box<dyn Fn(bool)>>>,
+    on_expand: RefCell<Option<Box<dyn Fn(bool)>>>,
 }
 
 impl Reader {
@@ -55,31 +104,41 @@ impl Reader {
         Rc::new(Self {
             parent: parent.downgrade(),
             content: glib::WeakRef::new(),
+            backdrop: glib::WeakRef::new(),
             detached: glib::WeakRef::new(),
             previous_focus: glib::WeakRef::new(),
+            detach_button: glib::WeakRef::new(),
+            expand_button: glib::WeakRef::new(),
+            close_button: glib::WeakRef::new(),
             title: title.into(),
             size,
-            fullscreen_requested: Cell::new(false),
+            expanded: Cell::new(false),
             on_close: RefCell::new(None),
-            on_fullscreen: RefCell::new(None),
+            on_expand: RefCell::new(None),
         })
     }
 
     pub(super) fn controls(self: &Rc<Self>, header: &gtk::Box) -> gtk::Button {
-        let detach = super::button("В отдельном окне", None, "flat");
+        let expand = super::icon_button("view-fullscreen-symbolic", "Развернуть", "flat");
+        expand.set_widget_name("reader-expand");
+        let reader = self.clone();
+        expand.connect_clicked(move |_| reader.set_expanded(!reader.expanded.get()));
+        header.append(&expand);
+        self.expand_button.set(Some(&expand));
+
+        let detach = super::icon_button("window-new-symbolic", "В отдельном окне", "flat");
         detach.set_widget_name("reader-detach");
         let reader = self.clone();
-        detach.connect_clicked(move |button| {
-            if reader.detach() {
-                button.set_visible(false);
-            }
-        });
+        detach.connect_clicked(move |_| reader.detach());
         header.append(&detach);
+        self.detach_button.set(Some(&detach));
+
         let close = super::icon_button("window-close-symbolic", "Закрыть", "flat");
         close.set_widget_name("reader-close");
         let reader = self.clone();
         close.connect_clicked(move |_| reader.close());
         header.append(&close);
+        self.close_button.set(Some(&close));
         close
     }
 
@@ -93,6 +152,7 @@ impl Reader {
         header.add_css_class("dialog-bar");
         let title = super::label(&self.title, "section-title");
         title.set_hexpand(true);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         header.append(&title);
         let close = self.controls(&header);
         root.append(&header);
@@ -112,45 +172,73 @@ impl Reader {
             on_close();
             return;
         };
-        let previous = INLINE.with(|active| active.borrow().upgrade());
-        if let Some(previous) = previous {
-            previous.close();
-        }
+        close_inline();
         self.previous_focus
             .set(gtk::prelude::GtkWindowExt::focus(&parent).as_ref());
         let content = super::ripple::wrap(body);
+        content.set_widget_name("reader-surface");
+        content.add_css_class("reader-surface");
+        content.set_overflow(gtk::Overflow::Hidden);
+        content.set_accessible_role(gtk::AccessibleRole::Dialog);
+        content.update_property(&[
+            gtk::accessible::Property::Label(&self.title),
+            gtk::accessible::Property::Modal(true),
+        ]);
         self.content.set(Some(content.upcast_ref()));
         self.on_close.replace(Some(Box::new(on_close)));
         let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let reader = self.clone();
         keys.connect_key_pressed(move |_, key, _, _| {
             if key != gdk::Key::Escape {
                 return glib::Propagation::Proceed;
             }
-            if reader.fullscreen_requested.get() {
-                reader.toggle_fullscreen();
+            if reader.expanded.get() {
+                reader.set_expanded(false);
             } else {
                 reader.close();
             }
             glib::Propagation::Stop
         });
         content.add_controller(keys);
-        stage.add_child(&content);
-        stage.set_visible_child(&content);
+        let backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        backdrop.add_css_class("reader-backdrop");
+        backdrop.set_accessible_role(gtk::AccessibleRole::Presentation);
+        let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_PRIMARY);
+        let reader = Rc::downgrade(self);
+        click.connect_released(move |_, _, _, _| {
+            if let Some(reader) = reader.upgrade() {
+                reader.close();
+            }
+        });
+        backdrop.add_controller(click);
+        self.backdrop.set(Some(backdrop.upcast_ref()));
         INLINE.with(|active| *active.borrow_mut() = Rc::downgrade(self));
-        focus.grab_focus();
+        stage.add_overlay(&backdrop);
+        stage.add_overlay(&content);
+        if let Some(application) = stage.child() {
+            application.set_can_target(false);
+            application.set_can_focus(false);
+        }
+        if !focus.grab_focus()
+            && let Some(close) = self.close_button.upgrade()
+        {
+            close.grab_focus();
+        }
     }
 
     fn remove_inline(&self, content: &gtk::Widget) {
-        if let Some(stage) = content.parent().and_downcast::<gtk::Stack>() {
-            stage.set_visible_child_name("workspace");
-            stage.remove(content);
+        if let Some(stage) = content.parent().and_downcast::<gtk::Overlay>() {
+            self.set_expanded(false);
+            stage.remove_overlay(content);
+            if let Some(backdrop) = self.backdrop.upgrade() {
+                stage.remove_overlay(&backdrop);
+            }
             INLINE.with(|active| active.replace(Weak::new()));
-            if self.fullscreen_requested.replace(false)
-                && let Some(parent) = self.parent.upgrade()
-            {
-                parent.unfullscreen();
-                self.fullscreen_changed(false);
+            if let Some(application) = stage.child() {
+                application.set_can_target(true);
+                application.set_can_focus(true);
             }
             if let Some(focus) = self.previous_focus.upgrade() {
                 focus.grab_focus();
@@ -158,12 +246,12 @@ impl Reader {
         }
     }
 
-    fn detach(self: &Rc<Self>) -> bool {
+    fn detach(self: &Rc<Self>) {
         let Some((parent, content)) = self.parent.upgrade().zip(self.content.upgrade()) else {
-            return false;
+            return;
         };
         if self.detached.upgrade().is_some() {
-            return false;
+            return;
         }
         let detached = gtk::Window::builder()
             .title(&self.title)
@@ -175,6 +263,13 @@ impl Reader {
             focus == &content || focus.is_ancestor(&content)
         });
         self.remove_inline(&content);
+        for control in [&self.detach_button, &self.expand_button] {
+            if let Some(button) = control.upgrade() {
+                button.set_visible(false);
+            }
+        }
+        content.add_css_class("reader-detached");
+        content.update_property(&[gtk::accessible::Property::Modal(false)]);
         detached.set_child(Some(&content));
         self.detached.set(Some(&detached));
         super::autoscroll::install(&detached);
@@ -186,10 +281,11 @@ impl Reader {
             glib::Propagation::Proceed
         });
         detached.present();
-        if let Some(focused) = focused {
-            focused.grab_focus();
+        if !focused.is_some_and(|widget| widget.is_visible() && widget.grab_focus())
+            && let Some(close) = self.close_button.upgrade()
+        {
+            close.grab_focus();
         }
-        true
     }
 
     pub(super) fn close(&self) {
@@ -207,30 +303,35 @@ impl Reader {
         }
     }
 
-    pub(super) fn connect_fullscreen(&self, callback: impl Fn(bool) + 'static) {
-        self.on_fullscreen.replace(Some(Box::new(callback)));
+    pub(super) fn connect_expand(&self, callback: impl Fn(bool) + 'static) {
+        self.on_expand.replace(Some(Box::new(callback)));
     }
 
-    fn fullscreen_changed(&self, active: bool) {
-        if let Some(callback) = self.on_fullscreen.borrow().as_ref() {
-            callback(active);
+    fn set_expanded(&self, expanded: bool) {
+        if self.expanded.replace(expanded) == expanded {
+            return;
         }
-    }
-
-    pub(super) fn toggle_fullscreen(&self) {
-        let window = self
-            .detached
-            .upgrade()
-            .or_else(|| self.parent.upgrade().map(gtk::ApplicationWindow::upcast));
-        if let Some(window) = window {
-            let active = !self.fullscreen_requested.get() && !window.is_fullscreen();
-            self.fullscreen_requested.set(active);
-            if active {
-                window.fullscreen();
+        if let Some(content) = self.content.upgrade() {
+            if expanded {
+                content.add_css_class("reader-expanded");
             } else {
-                window.unfullscreen();
+                content.remove_css_class("reader-expanded");
             }
-            self.fullscreen_changed(active);
+            if let Some(stage) = content.parent() {
+                stage.queue_allocate();
+            }
+        }
+        if let Some(button) = self.expand_button.upgrade() {
+            let (icon, label) = if expanded {
+                ("view-restore-symbolic", "Восстановить размер")
+            } else {
+                ("view-fullscreen-symbolic", "Развернуть")
+            };
+            super::set_md_icon(&button, icon);
+            super::set_action_label(&button, label);
+        }
+        if let Some(callback) = self.on_expand.borrow().as_ref() {
+            callback(expanded);
         }
     }
 }

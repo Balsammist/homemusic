@@ -261,11 +261,6 @@ pub fn show(
     header_title.set_selectable(false);
     header_title.set_hexpand(true);
     header.append(&header_title);
-    let fullscreen = super::icon_button("view-fullscreen-symbolic", "Полноэкранный текст", "flat");
-    fullscreen.set_visible(!artist_only && !album_only);
-    header.append(&fullscreen);
-    let reader_for_fullscreen = reader.clone();
-    fullscreen.connect_clicked(move |_| reader_for_fullscreen.toggle_fullscreen());
     let close = reader.controls(&header);
     root.append(&header);
     let heading = text(if artist_only {
@@ -345,14 +340,17 @@ pub fn show(
     switcher.set_stack(Some(&stack));
     switcher.add_css_class("panel-tabs");
     switcher.set_halign(gtk::Align::Start);
-    let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    tabs.append(&switcher);
-    let sync = gtk::ToggleButton::with_label("Синхронизация");
+    let sync = gtk::ToggleButton::new();
+    sync.set_child(Some(&super::symbol("lyrics-follow-symbolic")));
+    sync.add_css_class("tonal");
     sync.set_widget_name("lyrics-sync");
     sync.set_tooltip_text(Some("Следить за текущей строкой"));
+    sync.update_property(&[gtk::accessible::Property::Label("Следить за текущей строкой")]);
+    sync.set_halign(gtk::Align::Center);
+    sync.set_valign(gtk::Align::End);
+    sync.set_margin_bottom(14);
     sync.set_visible(false);
-    tabs.append(&sync);
-    root.append(&tabs);
+    root.append(&switcher);
     root.append(&stack);
 
     let lyrics = text("Ищем текст песни…");
@@ -361,6 +359,10 @@ pub fn show(
     sync.set_active(appearance.follow);
     let offset = appearance.offset_seconds;
     let lyrics_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    lyrics_box.set_margin_top(24);
+    lyrics_box.set_margin_bottom(62);
+    lyrics_box.set_margin_start(10);
+    lyrics_box.set_margin_end(10);
     appearance.decorate(&lyrics_box);
     lyrics_box.append(&lyrics);
     let plain_lyrics = text("");
@@ -376,19 +378,9 @@ pub fn show(
     let source = gtk::LinkButton::with_label("", "");
     source.set_visible(false);
     let status = lyrics.downgrade();
-    let fullscreen_control = fullscreen.downgrade();
-    reader.connect_fullscreen(move |active| {
+    reader.connect_expand(move |active| {
         if let Some(status) = status.upgrade() {
             status.set_visible(!(appearance.hide_status && active));
-        }
-        if let Some(button) = fullscreen_control.upgrade() {
-            let (icon, title) = if active {
-                ("view-restore-symbolic", "Выйти из полноэкранного режима")
-            } else {
-                ("view-fullscreen-symbolic", "Полноэкранный текст")
-            };
-            super::set_md_icon(&button, icon);
-            super::set_action_label(&button, title);
         }
     });
     source.set_halign(gtk::Align::Start);
@@ -396,19 +388,43 @@ pub fn show(
     let lines_box = gtk::Box::new(gtk::Orientation::Vertical, appearance.spacing());
     lyrics_box.insert_child_after(&lines_box, Some(&lyrics));
     let lyrics_scroll = scroll(&lyrics_box);
+    lyrics_scroll.set_focusable(true);
+    lyrics_scroll.set_widget_name("lyrics-viewport");
+    lyrics_scroll.set_overflow(gtk::Overflow::Hidden);
+    let column = gtk::Overlay::new();
+    column.set_overflow(gtk::Overflow::Hidden);
+    column.set_child(Some(&lyrics_scroll));
+    for (edge, align, height) in [
+        ("lyrics-fade-top", gtk::Align::Start, 24),
+        ("lyrics-fade-bottom", gtk::Align::End, 48),
+    ] {
+        let fade = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        fade.add_css_class(edge);
+        fade.set_valign(align);
+        fade.set_height_request(height);
+        fade.set_can_target(false);
+        fade.set_accessible_role(gtk::AccessibleRole::Presentation);
+        column.add_overlay(&fade);
+    }
+    column.add_overlay(&sync);
+    let lyrics_page = gtk::Overlay::new();
+    lyrics_page.set_overflow(gtk::Overflow::Hidden);
+    lyrics_page.add_overlay(&column);
+    lyrics_page.connect_get_child_position(|page, _| {
+        let width = page.width().min(780);
+        Some(gtk::gdk::Rectangle::new(
+            (page.width() - width) / 2,
+            0,
+            width,
+            page.height(),
+        ))
+    });
     if !album_only && !artist_only {
-        stack.add_titled(&lyrics_scroll, Some("lyrics"), "Текст песни");
+        stack.add_titled(&lyrics_page, Some("lyrics"), "Текст песни");
     }
     let synced: Rc<RefCell<Vec<LyricRow>>> = Rc::default();
     let active = Rc::new(Cell::new(None::<usize>));
     let timed = Rc::new(Cell::new(false));
-    let timed_for_tab = timed.clone();
-    let sync_for_tab = sync.clone();
-    stack.connect_visible_child_name_notify(move |stack| {
-        sync_for_tab.set_visible(
-            timed_for_tab.get() && stack.visible_child_name().as_deref() == Some("lyrics"),
-        );
-    });
     let sync_for_input = sync.clone();
     let scroll_input = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     scroll_input.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -477,7 +493,17 @@ pub fn show(
                 state["active_index"] = serde_json::json!(current);
                 state["position"] = serde_json::json!(seconds.is_finite().then_some(seconds));
                 state["follow"] = serde_json::json!(timer_sync.is_active());
+                state["sync_visible"] = serde_json::json!(timer_sync.is_mapped());
                 state["scroll"] = serde_json::json!(timer_scroll.vadjustment().value());
+                state["viewport_width"] = serde_json::json!(timer_scroll.width());
+                if let Some(window) = timer_scroll.root().and_downcast::<gtk::Window>() {
+                    let rect = |widget: &gtk::Widget| {
+                        widget.compute_bounds(&window).map(|b| (b.x(), b.y(), b.width(), b.height()))
+                    };
+                    state["viewport_rect"] = serde_json::json!(rect(timer_scroll.upcast_ref()));
+                    state["sync_rect"] = serde_json::json!(timer_sync.is_mapped()
+                        .then(|| rect(timer_sync.upcast_ref())).flatten());
+                }
             });
         }
         if changed {
@@ -576,7 +602,14 @@ pub fn show(
         let scroll = lyrics_scroll.downgrade();
         let box_widget = lines_box.downgrade();
         let container_widget = lyrics_box.downgrade();
+        let timed = timed.clone();
         sync.connect_toggled(move |sync| {
+            if sync.is_active() && sync.has_focus()
+                && let Some(scroll) = scroll.upgrade()
+            {
+                scroll.grab_focus();
+            }
+            sync.set_visible(timed.get() && !sync.is_active());
             let Some(i) = active.get().filter(|_| sync.is_active()) else { return };
             let (Some(scroll), Some(box_widget), Some(container_widget)) =
                 (scroll.upgrade(), box_widget.upgrade(), container_widget.upgrade())
@@ -661,7 +694,6 @@ pub fn show(
     });
     let translate = translate_button.clone();
     let focus_control = sync.downgrade();
-    let tabs_stack = stack.downgrade();
     let close_rx = rx.clone();
     let seek: Rc<dyn Fn(f64)> = Rc::new(seek);
     glib::MainContext::default().spawn_local(async move {
@@ -683,8 +715,7 @@ pub fn show(
                     let has_timing = matches!(&result, Ok(found) if matches!(&found.lyrics, Lyrics::Synced(lines) if !lines.is_empty()));
                     timed.set(has_timing);
                     if let Some(button) = focus_control.upgrade() {
-                        button.set_visible(has_timing && tabs_stack.upgrade()
-                            .and_then(|stack| stack.visible_child_name()).as_deref() == Some("lyrics"));
+                        button.set_visible(has_timing && !button.is_active());
                     }
                     source.set_visible(false);
                     let result = result.map(|found| {

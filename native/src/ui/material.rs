@@ -3,6 +3,103 @@ use super::*;
 pub(super) const SEEK_INSET: f64 = 12.;
 pub(super) const SLIDER_HEIGHT: i32 = 44;
 
+pub(super) struct PanelFace {
+    canvas: gtk::DrawingArea,
+    angle: Rc<Cell<f64>>,
+    open: Cell<bool>,
+    revision: Rc<Cell<u32>>,
+}
+
+impl PanelFace {
+    pub(super) fn new(button: &impl IsA<gtk::Button>, leading: bool) -> Self {
+        let canvas = gtk::DrawingArea::new();
+        canvas.set_content_width(24);
+        canvas.set_content_height(24);
+        canvas.set_can_target(false);
+        canvas.add_css_class("theme-painted");
+        canvas.set_accessible_role(gtk::AccessibleRole::Presentation);
+        let angle = Rc::new(Cell::new(0.));
+        let position = angle.clone();
+        canvas.set_draw_func(move |widget, cr, width, height| {
+            let color = widget.color();
+            cr.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(), color.alpha().into());
+            cr.set_line_width(1.7);
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            cr.set_line_join(gtk::cairo::LineJoin::Round);
+            cr.translate(f64::from(width) / 2., f64::from(height) / 2.);
+            if !leading {
+                cr.scale(-1., 1.);
+            }
+            let at = position.get();
+            let pi = std::f64::consts::PI;
+            let turn = pi * at;
+            let bounce = (turn * 0.5).sin();
+            track_segment_outline(cr, -8., -7., 8., 7.);
+            let _ = cr.stroke();
+            let divider = -2.7 + 1.8 * bounce;
+            cr.move_to(divider, -6.6);
+            cr.line_to(divider, 6.6);
+            let _ = cr.stroke();
+            cr.translate(3.2 + 0.9 * bounce, 0.);
+            cr.rotate(turn);
+            cr.move_to(-1.5, -2.6);
+            cr.line_to(1.1, 0.);
+            cr.line_to(-1.5, 2.6);
+            let _ = cr.stroke();
+        });
+        button.as_ref().set_child(Some(&canvas));
+        Self { canvas, angle, open: Cell::new(false), revision: Rc::new(Cell::new(0)) }
+    }
+
+    pub(super) fn set_open(&self, open: bool, mode: u32) {
+        if self.open.replace(open) == open {
+            return;
+        }
+        let revision = self.revision.get().wrapping_add(1);
+        self.revision.set(revision);
+        let target = if open { 1. } else { 0. };
+        if !self.canvas.is_mapped() || !motion::enabled(mode) {
+            self.angle.set(target);
+            self.canvas.queue_draw();
+            return;
+        }
+        let angle = self.angle.clone();
+        let latest = self.revision.clone();
+        let initial = self.angle.get();
+        let start = glib::monotonic_time();
+        self.canvas.add_tick_callback(move |widget, clock| {
+            if latest.get() != revision {
+                return glib::ControlFlow::Break;
+            }
+            let t = ((clock.frame_time() - start) as f64 / 385_000.).clamp(0., 1.);
+            let curve = if t >= 1. || !motion::enabled(mode) {
+                1.
+            } else {
+                let overshoot = if mode == 2 { 1.8 } else { 0.9 };
+                1. + (t - 1.).powi(2) * ((overshoot + 1.) * (t - 1.) + overshoot)
+            };
+            angle.set(initial + (target - initial) * curve);
+            widget.queue_draw();
+            if t < 1. && motion::enabled(mode) {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+    }
+}
+
+fn track_segment_outline(cr: &gtk::cairo::Context, left: f64, top: f64, right: f64, bottom: f64) {
+    let pi = std::f64::consts::FRAC_PI_2;
+    let r = 1.6;
+    cr.new_sub_path();
+    cr.arc(right - r, top + r, r, -pi, 0.);
+    cr.arc(right - r, bottom - r, r, 0., pi);
+    cr.arc(left + r, bottom - r, r, pi, 2. * pi);
+    cr.arc(left + r, top + r, r, 2. * pi, 3. * pi);
+    cr.close_path();
+}
+
 pub(super) struct TransportFace {
     stack: gtk::Stack,
 }
@@ -15,43 +112,7 @@ impl TransportFace {
         stack.set_can_target(false);
         stack.add_named(&symbol("media-playback-start-symbolic"), Some("play"));
         stack.add_named(&symbol("media-playback-pause-symbolic"), Some("pause"));
-        let indicator = gtk::DrawingArea::new();
-        indicator.set_content_width(24);
-        indicator.set_content_height(24);
-        indicator.add_css_class("theme-painted");
-        indicator.set_accessible_role(gtk::AccessibleRole::Presentation);
-        let elapsed = Rc::new(Cell::new(0.));
-        let painted = elapsed.clone();
-        indicator.set_draw_func(move |widget, cr, width, height| {
-            let seconds = if widget.settings().is_gtk_enable_animations() {
-                painted.get()
-            } else {
-                0.
-            };
-            draw_loading_indicator(
-                cr,
-                widget.color(),
-                f64::from(width),
-                f64::from(height),
-                seconds,
-            );
-        });
-        indicator.connect_map(move |widget| {
-            let elapsed = elapsed.clone();
-            elapsed.set(0.);
-            let origin = Cell::new(None);
-            widget.add_tick_callback(move |widget, clock| {
-                if !widget.is_mapped() || !widget.settings().is_gtk_enable_animations() {
-                    return glib::ControlFlow::Break;
-                }
-                let now = clock.frame_time();
-                let start = origin.get().unwrap_or(now);
-                origin.set(Some(start));
-                elapsed.set((now - start) as f64 / 1_000_000.);
-                widget.queue_draw();
-                glib::ControlFlow::Continue
-            });
-        });
+        let indicator = loading_indicator(24);
         stack.add_named(&indicator, Some("loading"));
         stack.set_visible_child_name("play");
         button.set_child(Some(&stack));
@@ -71,6 +132,47 @@ impl TransportFace {
         }
     }
 }
+pub(super) fn loading_indicator(size: i32) -> gtk::DrawingArea {
+    let indicator = gtk::DrawingArea::new();
+    indicator.set_content_width(size);
+    indicator.set_content_height(size);
+    indicator.add_css_class("theme-painted");
+    indicator.set_accessible_role(gtk::AccessibleRole::Presentation);
+    let elapsed = Rc::new(Cell::new(0.));
+    let painted = elapsed.clone();
+    indicator.set_draw_func(move |widget, cr, width, height| {
+        let seconds = if widget.settings().is_gtk_enable_animations() {
+            painted.get()
+        } else {
+            0.
+        };
+        draw_loading_indicator(
+            cr,
+            widget.color(),
+            f64::from(width),
+            f64::from(height),
+            seconds,
+        );
+    });
+    indicator.connect_map(move |widget| {
+        let elapsed = elapsed.clone();
+        elapsed.set(0.);
+        let origin = Cell::new(None);
+        widget.add_tick_callback(move |widget, clock| {
+            if !widget.is_mapped() || !widget.settings().is_gtk_enable_animations() {
+                return glib::ControlFlow::Break;
+            }
+            let now = clock.frame_time();
+            let start = origin.get().unwrap_or(now);
+            origin.set(Some(start));
+            elapsed.set((now - start) as f64 / 1_000_000.);
+            widget.queue_draw();
+            glib::ControlFlow::Continue
+        });
+    });
+    indicator
+}
+
 #[derive(serde::Deserialize)]
 struct LoadingShapes {
     scale: f64,
@@ -122,7 +224,8 @@ fn draw_loading_indicator(
     }
     cr.translate(width / 2., height / 2.);
     cr.rotate(TAU * ((step.floor() + spring) / 4. + elapsed / 4.666));
-    cr.scale(shapes.scale * 0.85, shapes.scale * 0.85);
+    let scale = shapes.scale * 0.85 * width.min(height) / 24.;
+    cr.scale(scale, scale);
     cr.translate(-(bounds[0] + bounds[2]) / 2., -(bounds[1] + bounds[3]) / 2.);
     if let Some(pair) = curves.first() {
         cr.move_to(interpolate(pair, 0), interpolate(pair, 1));
@@ -233,44 +336,43 @@ thread_local! {
         progress: 0, volume: 1, amplitude: 4., wavelength: 32., wave_speed: 28.,
     });
     static PHASE: Cell<f64> = const { Cell::new(0.) };
+    static WAVE_TWEEN: Cell<(bool, i64, f64)> = const { Cell::new((false, 0, 0.)) };
     static WAVE_LEVEL: Cell<f64> = const { Cell::new(0.) };
 }
 
 pub(super) fn repaint_wave(ui: &Ui, moving: bool, frame: i64) -> bool {
     let options = BARS.get();
     let animate = motion::enabled(ui.motion_mode.get());
-    let target = if moving && animate && options.progress == 2 {
-        1.
-    } else {
-        0.
-    };
-    let phase_moves = moving
-        && animate
-        && options.wave_speed > 0.
-        && (options.progress == 2 || options.volume == 2);
+    let uses_wave = options.progress == 2 || options.volume == 2;
+    let active = moving && animate && uses_wave;
+    let target = if active { 1. } else { 0. };
     let current = WAVE_LEVEL.get();
-    if !phase_moves && current == target {
-        ui.wave_frame.set(None);
-        return false;
+    let (previous_active, mut start, mut from) = WAVE_TWEEN.get();
+    if active != previous_active {
+        start = frame;
+        from = current;
+        WAVE_TWEEN.set((active, start, from));
     }
-    let delta = ui.wave_frame.replace(Some(frame)).map_or(0., |previous| {
-        ((frame - previous) as f64 / 1_000_000.).clamp(0., 0.05)
-    });
-    let remaining = target - current;
-    let level = if animate {
-        current + remaining.signum() * remaining.abs().min(delta / 0.18)
-    } else {
+    let progress = ((frame - start) as f64 / if active { 320_000. } else { 360_000. }).clamp(0., 1.);
+    let level = if !animate || progress == 1. {
         target
+    } else {
+        let eased = if active { 1. - (1. - progress).powi(3) } else { progress * progress * (3. - 2. * progress) };
+        from + (target - from) * eased
     };
     WAVE_LEVEL.set(level);
+    let phase_moves = animate && uses_wave && options.wave_speed > 0. && level > 0.;
+    let delta = ui.wave_frame.replace(phase_moves.then_some(frame)).map_or(0., |previous| {
+        ((frame - previous) as f64 / 1_000_000.).clamp(0., 0.05)
+    });
     if phase_moves {
-        PHASE.set((PHASE.get() + options.wave_speed * delta) % options.wavelength);
+        PHASE.set((PHASE.get() + options.wave_speed * delta * level) % options.wavelength);
     }
-    if options.progress == 2 {
+    let changed = phase_moves || level != current;
+    if changed && options.progress == 2 {
         ui.timeline.canvas.queue_draw();
     }
-    if options.volume == 2
-        && phase_moves
+    if changed && options.volume == 2
         && let Some(canvas) = ui
             .volume_control
             .parent()
@@ -387,20 +489,18 @@ fn draw_progress(
         )
     };
     let thickness: f64 = match style {
-        1 if matches!(bar, Bar::Volume) => 2.,
         1 | 2 => 4.,
         3 => 24.,
         _ => 16.,
     };
-    let thin_volume = style == 1 && matches!(bar, Bar::Volume);
-    let gap = if thin_volume { 0. } else { 8. };
+    let gap = 8.;
     let track_start = 2.;
     let track_end = width - track_start;
     let left_end = x - gap;
     let right_start = x + gap;
     if ratio > 0. && left_end > track_start {
         tint(active);
-        if style == 2 {
+        if matches!(style, 1 | 2) {
             cr.set_line_width(thickness);
             cr.set_line_cap(gtk::cairo::LineCap::Round);
             let length = (left_end - track_start - thickness).max(0.);
@@ -414,12 +514,13 @@ fn draw_progress(
             } else {
                 PHASE.get()
             };
-            let amplitude =
-                if matches!(bar, Bar::Progress) && !canvas.has_css_class("slider-preview") {
-                    options.amplitude * WAVE_LEVEL.get()
-                } else {
-                    options.amplitude
-                };
+            let amplitude = if style == 1 {
+                0.
+            } else if canvas.has_css_class("slider-preview") {
+                options.amplitude
+            } else {
+                options.amplitude * WAVE_LEVEL.get()
+            };
             let steps = if amplitude == 0. {
                 1
             } else {
@@ -443,7 +544,7 @@ fn draw_progress(
     if ratio < 1. && right_start < track_end {
         tint(inactive);
         track_segment(cr, right_start, track_end, y, thickness, 2., 8.);
-        if !thin_volume && end - right_start >= 4. {
+        if end - right_start >= 4. {
             tint(active);
             cr.arc(end, y, 2., 0., std::f64::consts::TAU);
             let _ = cr.fill();
@@ -459,11 +560,6 @@ fn draw_progress(
         track_segment(cr, x - 7., x + 7., y, h as f64, 6., 6.);
     }
     tint(active);
-    if thin_volume {
-        cr.arc(x, y, 4., 0., std::f64::consts::TAU);
-        let _ = cr.fill();
-        return;
-    }
     let handle_height = if style == 1 || style == 2 {
         24.
     } else {
@@ -497,6 +593,10 @@ fn track_segment(
     let _ = cr.fill();
 }
 
+pub(super) fn volume_wheel_step() -> u32 {
+    read_pref("volume_wheel_step").as_u64().unwrap_or(5).clamp(1, 15) as u32
+}
+
 pub(super) fn volume(scale: &gtk::Scale) -> gtk::Overlay {
     let root = gtk::Overlay::new();
     root.add_css_class("audio-control");
@@ -522,9 +622,10 @@ pub(super) fn volume(scale: &gtk::Scale) -> gtk::Overlay {
     let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
     let input = scale.downgrade();
-    wheel.connect_scroll(move |_, _, dy| {
+    wheel.connect_scroll(move |wheel, _, dy| {
         if let Some(scale) = input.upgrade() {
-            scale.set_value(scale.value() - dy * 2.);
+            let steps = if wheel.unit() == gdk::ScrollUnit::Surface { dy / 40. } else { dy };
+            scale.set_value(scale.value() - steps * f64::from(volume_wheel_step()));
         }
         glib::Propagation::Stop
     });

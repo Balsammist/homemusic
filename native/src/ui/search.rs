@@ -104,6 +104,9 @@ impl Ui {
         picture.set_content_fit(gtk::ContentFit::Cover);
         picture.set_can_shrink(true);
         let frame = cover_frame(&picture, 144);
+        if path == "likes" {
+            cover_placeholder(&picture, true);
+        }
         if artist {
             frame.add_css_class("artist-portrait");
             frame.set_overflow(gtk::Overflow::Hidden);

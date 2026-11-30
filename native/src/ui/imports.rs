@@ -93,12 +93,7 @@ fn load_reports(api: &Api) -> Result<Vec<Report>, String> {
 
 impl Ui {
     pub(super) fn import_status(self: &Rc<Self>) {
-        let window = gtk::Window::builder()
-            .transient_for(&self.window)
-            .title("Импорт музыки")
-            .default_width(640)
-            .default_height(580)
-            .build();
+        let window = viewer::Reader::new(&self.window, "Импорт музыки", (640, 580));
         let content = import_box();
         let state = label("Загружаем состояние импортов…", "muted");
         content.append(&state);
@@ -107,13 +102,13 @@ impl Ui {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&content)
             .build();
-        mount_dialog(&window, &scroll);
+        window.panel(&scroll, None);
         let (tx, rx) = async_channel::bounded(1);
         let api = self.api.clone();
         self.net.run(move || {
             let _ = tx.send_blocking(load_reports(&api));
         });
-        let weak_window = window.downgrade();
+        let weak_window = Rc::downgrade(&window);
         let weak_ui = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let Ok(result) = rx.recv().await else {
@@ -212,10 +207,10 @@ impl Ui {
                             let status_window = weak_window.clone();
                             unmatched.connect_clicked(move |_| {
                                 if let Some(ui) = weak_ui.upgrade() {
-                                    ui.import_unmatched(id);
                                     if let Some(window) = status_window.upgrade() {
                                         window.close();
                                     }
+                                    ui.import_unmatched(id);
                                 }
                             });
                             content.append(&unmatched);
@@ -225,16 +220,10 @@ impl Ui {
                 }
             }
         });
-        window.present();
     }
 
     fn import_unmatched(self: &Rc<Self>, id: u64) {
-        let window = gtk::Window::builder()
-            .transient_for(&self.window)
-            .title(format!("Ненайденные · импорт #{id}"))
-            .default_width(620)
-            .default_height(560)
-            .build();
+        let window = viewer::Reader::new(&self.window, &format!("Ненайденные · импорт #{id}"), (620, 560));
         let content = import_box();
         let state = label("Загружаем ненайденные треки…", "muted");
         content.append(&state);
@@ -243,7 +232,7 @@ impl Ui {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&content)
             .build();
-        mount_dialog(&window, &scroll);
+        window.panel(&scroll, None);
         let api = self.api.clone();
         let (tx, rx) = async_channel::bounded(1);
         self.net.run(move || {
@@ -272,7 +261,7 @@ impl Ui {
             })();
             let _ = tx.send_blocking(result);
         });
-        let weak_window = window.downgrade();
+        let weak_window = Rc::downgrade(&window);
         let weak_ui = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let Ok(result) = rx.recv().await else {
@@ -314,7 +303,6 @@ impl Ui {
                 }
             }
         });
-        window.present();
     }
 }
 

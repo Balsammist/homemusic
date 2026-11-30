@@ -24,16 +24,8 @@ impl Ui {
         pop.popup();
     }
     fn edit_playlist(self: &Rc<Self>, path: &str, name: &str, delete: bool) {
-        let dialog = gtk::Window::builder()
-            .transient_for(&self.window)
-            .modal(true)
-            .title(if delete {
-                "Удалить плейлист"
-            } else {
-                "Переименовать плейлист"
-            })
-            .default_width(400)
-            .build();
+        let title = if delete { "Удалить плейлист" } else { "Переименовать плейлист" };
+        let dialog = viewer::Reader::new(&self.window, title, (400, 220));
         let content = vbox(16);
         content.set_margin_top(20);
         content.set_margin_bottom(20);
@@ -67,7 +59,7 @@ impl Ui {
         );
         actions.append(&apply);
         content.append(&actions);
-        mount_dialog(&dialog, &content);
+        dialog.panel(&content, Some(if delete { cancel.upcast_ref() } else { entry.upcast_ref() }));
         let u = self.clone();
         let path = path.to_string();
         let d = dialog.clone();
@@ -82,7 +74,6 @@ impl Ui {
             });
             d.close();
         });
-        dialog.present();
     }
     pub(super) fn reorder_playlist(self: &Rc<Self>, from: usize, to: usize) -> bool {
         let path = self.page.borrow().clone();
@@ -117,29 +108,21 @@ impl Ui {
             self.notice("Сначала скачайте трек в библиотеку", true);
             return;
         };
-        let window = gtk::Window::builder()
-            .transient_for(&self.window)
-            .title(if remove.is_some() {
-                "Переместить в плейлист"
-            } else {
-                "Добавить в плейлист"
-            })
-            .default_width(400)
-            .default_height(360)
-            .build();
+        let title = if remove.is_some() { "Переместить в плейлист" } else { "Добавить в плейлист" };
+        let window = viewer::Reader::new(&self.window, title, (400, 360));
         let list = vbox(6);
         let scroll = gtk::ScrolledWindow::builder()
             .vexpand(true)
             .child(&list)
             .build();
-        mount_dialog(&window, &scroll);
+        window.panel(&scroll, None);
         let (tx, rx) = async_channel::bounded(1);
         let api = self.api.clone();
         self.net.run(move || {
             let _ = tx.send_blocking(api.get("/api/playlists"));
         });
         let u = self.clone();
-        let weak = window.downgrade();
+        let weak = Rc::downgrade(&window);
         glib::spawn_future_local(async move {
             if let Ok(Ok(v)) = rx.recv().await {
                 for p in v.as_array().unwrap_or(&vec![]) {
@@ -191,6 +174,5 @@ impl Ui {
                 }
             }
         });
-        window.present();
     }
 }

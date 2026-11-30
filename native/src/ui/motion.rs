@@ -177,6 +177,8 @@ pub(super) enum Transition {
     Section,
     Container(Origin, bool),
     History(isize),
+    Lateral(isize),
+    Home,
     Content,
 }
 
@@ -195,6 +197,7 @@ mod stage {
         pub(super) active: RefCell<Option<Passage>>,
         pub(super) frame_gaps: RefCell<Vec<i64>>,
         pub(super) bounds: Cell<Option<graphene::Rect>>,
+        pub(super) running: Cell<bool>,
         pub(super) origin: Cell<Option<graphene::Rect>>,
     }
 
@@ -208,6 +211,12 @@ mod stage {
     impl ObjectImpl for Stage {}
     impl BoxImpl for Stage {}
     impl WidgetImpl for Stage {
+        fn unmap(&self) {
+            self.active.take();
+            self.last.take();
+            self.parent_unmap();
+        }
+
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let current = gtk::Snapshot::new();
             self.parent_snapshot(&current);
@@ -232,6 +241,24 @@ mod stage {
             let stage = self.obj();
             let area = stage.visible_area();
             snapshot.push_clip(&area);
+            if let Transition::Lateral(direction) = passage.pattern {
+                let distance = area.width() * if direction < 0 { -1. } else { 1. };
+                let incoming_x = distance * (1. - spatial);
+                for (offset, content) in [
+                    (incoming_x - distance, &passage.previous),
+                    (incoming_x, &node),
+                ] {
+                    snapshot.save();
+                    snapshot.translate(&graphene::Point::new(offset, 0.));
+                    snapshot.push_clip(&area);
+                    snapshot.append_color(&stage.surface_color(), &area);
+                    snapshot.append_node(content);
+                    snapshot.pop();
+                    snapshot.restore();
+                }
+                snapshot.pop();
+                return;
+            }
             if let Transition::Container(origin, reverse) = &passage.pattern {
                 let amount = if *reverse { 1. - spatial } else { spatial };
                 let mix = |start: f32, end: f32| start + (end - start) * amount;
@@ -287,7 +314,8 @@ mod stage {
                     (-distance * spatial, distance * (1. - spatial), 0.)
                 }
                 Transition::Content => (0., 0., 4. * (1. - spatial)),
-                Transition::Container(..) => unreachable!(),
+                Transition::Home => (0., 0., -16. * (1. - spatial)),
+                Transition::Container(..) | Transition::Lateral(_) => unreachable!(),
             };
             // A fade-through uses one translucent render layer per frame.
             // Two full-size opacity layers would require two Cairo surfaces.
@@ -413,13 +441,6 @@ impl Stage {
             && self.imp().bounds.get().is_none()
     }
 
-    pub(super) fn expand_from(&self, widget: &impl IsA<gtk::Widget>, mode: u32) {
-        let transition = self.origin(widget).map_or(Transition::Section, |origin| {
-            Transition::Container(origin, false)
-        });
-        self.transition(transition, mode);
-    }
-
     pub(super) fn transition(&self, pattern: Transition, mode: u32) {
         let imp = self.imp();
         if matches!(pattern, Transition::Content) && imp.active.borrow().is_some() {
@@ -444,18 +465,15 @@ impl Stage {
             Transition::Container(origin, _) => Some(origin.bounds),
             _ => None,
         });
-        let running = imp
-            .active
-            .replace(Some(Passage {
-                previous,
-                pattern,
-                progress: 0.,
-            }))
-            .is_some();
+        imp.active.replace(Some(Passage {
+            previous,
+            pattern,
+            progress: 0.,
+        }));
         imp.frame_gaps.borrow_mut().clear();
         imp.bounds.set(None);
         self.queue_draw();
-        if running {
+        if imp.running.replace(true) {
             return;
         }
         let last = Cell::new(None);
@@ -467,10 +485,13 @@ impl Stage {
                 .map_or(0, |last| (now - last).max(0));
             let mut active = imp.active.borrow_mut();
             let Some(passage) = active.as_mut() else {
+                imp.running.set(false);
                 return glib::ControlFlow::Break;
             };
             let duration = match passage.pattern {
                 Transition::Content => 170_000.,
+                Transition::Lateral(_) => 240_000.,
+                Transition::Home => 250_000.,
                 Transition::Container(_, true) => 280_000.,
                 Transition::Container(..) => 360_000.,
                 _ if mode == 2 => 300_000.,
@@ -483,6 +504,7 @@ impl Stage {
             stage.queue_draw();
             if passage.progress >= 1. || !enabled(mode) || !stage.is_mapped() {
                 *active = None;
+                imp.running.set(false);
                 glib::ControlFlow::Break
             } else {
                 glib::ControlFlow::Continue
@@ -518,6 +540,7 @@ impl Stage {
             "frame_gaps_us": *imp.frame_gaps.borrow(),
             "container": imp.bounds.get().map(|r| [r.x(), r.y(), r.width(), r.height()]),
             "origin": imp.origin.get().map(|r| [r.x(), r.y(), r.width(), r.height()]),
+            "lateral": imp.active.borrow().as_ref().is_some_and(|p| matches!(p.pattern, Transition::Lateral(_))),
         })
     }
 }
@@ -538,4 +561,141 @@ pub(super) fn reveal(revealer: &gtk::Revealer, visible: bool, mode: u32) {
         180
     });
     revealer.set_reveal_child(visible);
+}
+
+struct ArtworkFlight {
+    paintable: gtk::gdk::Paintable,
+    source: graphene::Rect,
+    destination: graphene::Rect,
+    target: glib::WeakRef<gtk::Picture>,
+    progress: f32,
+}
+
+mod art {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Layer {
+        pub(super) flight: RefCell<Option<ArtworkFlight>>,
+        pub(super) revision: Cell<u64>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Layer {
+        const NAME: &'static str = "HomeMusicSharedArtwork";
+        type Type = super::ArtworkLayer;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Layer {}
+    impl WidgetImpl for Layer {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let flight = self.flight.borrow();
+            let Some(flight) = flight.as_ref() else {
+                return;
+            };
+            let t = 1. - (1. - flight.progress).powi(3);
+            let mix = |a: f32, b: f32| a + (b - a) * t;
+            let area = graphene::Rect::new(
+                mix(flight.source.x(), flight.destination.x()),
+                mix(flight.source.y(), flight.destination.y()),
+                mix(flight.source.width(), flight.destination.width()),
+                mix(flight.source.height(), flight.destination.height()),
+            );
+            snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(area, 14.));
+            snapshot.translate(&graphene::Point::new(area.x(), area.y()));
+            flight
+                .paintable
+                .snapshot(snapshot, area.width().into(), area.height().into());
+            snapshot.pop();
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct ArtworkLayer(ObjectSubclass<art::Layer>) @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl ArtworkLayer {
+    pub(super) fn new() -> Self {
+        let layer: Self = glib::Object::new();
+        layer.set_can_target(false);
+        layer.set_accessible_role(gtk::AccessibleRole::Presentation);
+        layer
+    }
+
+    pub(super) fn cancel(&self) {
+        let imp = self.imp();
+        imp.revision.set(imp.revision.get().wrapping_add(1));
+        if let Some(flight) = imp.flight.take() {
+            if let Some(target) = flight.target.upgrade() {
+                target.set_opacity(1.);
+            }
+            self.queue_draw();
+        }
+    }
+
+    pub(super) fn progress(&self) -> Option<f32> {
+        self.imp().flight.borrow().as_ref().map(|flight| flight.progress)
+    }
+
+    pub(super) fn fly(&self, picture: &gtk::Picture, target: &gtk::Picture, mode: u32) {
+        if !enabled(mode) || !picture.is_mapped() {
+            return;
+        }
+        let (Some(paintable), Some(source)) = (picture.paintable(), picture.compute_bounds(self))
+        else {
+            return;
+        };
+        let revision = self.imp().revision.get();
+        let target = target.downgrade();
+        let start = Cell::new(None);
+        let pending = RefCell::new(Some(paintable));
+        let asked = glib::monotonic_time();
+        self.add_tick_callback(move |layer, clock| {
+            if revision != layer.imp().revision.get() {
+                return glib::ControlFlow::Break;
+            }
+            if !layer.is_mapped() || !enabled(mode) {
+                layer.cancel();
+                return glib::ControlFlow::Break;
+            }
+            let now = clock.frame_time();
+            if pending.borrow().is_some() {
+                let Some(target) = target.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                let bounds = target
+                    .compute_bounds(layer)
+                    .filter(|bounds| bounds.width() >= 100. && bounds.height() >= 100.);
+                if let Some(destination) = bounds {
+                    let paintable = pending.take().unwrap();
+                    target.set_opacity(0.);
+                    layer.imp().flight.replace(Some(ArtworkFlight {
+                        paintable,
+                        source,
+                        destination,
+                        target: target.downgrade(),
+                        progress: 0.,
+                    }));
+                    start.set(Some(now));
+                } else if glib::monotonic_time() - asked > 180_000 {
+                    return glib::ControlFlow::Break;
+                }
+            }
+            let mut active = layer.imp().flight.borrow_mut();
+            if let Some(flight) = active.as_mut() {
+                flight.progress =
+                    ((now - start.get().unwrap_or(now)) as f32 / 350_000.).clamp(0., 1.);
+                layer.queue_draw();
+                if flight.progress == 1. {
+                    drop(active);
+                    layer.cancel();
+                    return glib::ControlFlow::Break;
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
 }

@@ -55,8 +55,14 @@ impl Ui {
     }
     pub(super) fn select_panel(self: &Rc<Self>, name: &str) {
         let changed = self.panel_stack.visible_child_name().as_deref() != Some(name);
-        if changed && let Some((tab, _)) = self.panel_tabs.iter().find(|(_, key)| key == name) {
-            self.panel_stage.expand_from(tab, self.motion_mode.get());
+        if changed {
+            let order = ["now", "queue", "history"];
+            let index_of = |name: &str| order.iter().position(|item| *item == name).unwrap_or(0) as isize;
+            let previous = self.panel_stack.visible_child_name();
+            self.panel_stage.transition(
+                motion::Transition::Lateral(index_of(name) - index_of(previous.as_deref().unwrap_or("now"))),
+                self.motion_mode.get(),
+            );
         }
         self.panel_stack.set_visible_child_name(name);
         self.show_details.set(Some(true));

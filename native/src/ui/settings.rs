@@ -301,9 +301,9 @@ impl Ui {
         let results = vbox(18);
         results.set_widget_name("settings-results");
         pages.add_named(&results, Some("results"));
-        content.append(&pages);
-        let stage = motion::Stage::wrap(&content);
+        let stage = motion::Stage::wrap(&pages);
         stage.set_widget_name("settings-motion-stage");
+        content.append(&stage);
         let mut first = None;
         for (index, (title, icon)) in SECTIONS.iter().enumerate() {
             let tab = gtk::ToggleButton::new();
@@ -338,7 +338,7 @@ impl Ui {
                 search.set_text("");
                 if previous != index as u32 || searching {
                     if let Some(stage) = stage.upgrade() {
-                        stage.expand_from(tab, u.motion_mode.get());
+                        stage.transition(motion::Transition::Lateral(index as isize - previous as isize), u.motion_mode.get());
                     }
                     u.render_settings_section(index, &body);
                     u.settings_view.vadjustment().set_value(0.);
@@ -375,7 +375,7 @@ impl Ui {
             }
         });
         self.render_settings_section(self.settings.section.get() as usize, &pages);
-        self.settings_view.set_child(Some(&stage));
+        self.settings_view.set_child(Some(&content));
         self.settings_view.vadjustment().set_value(0.);
         if crate::config::read_settings().is_err() {
             self.notice(
@@ -1437,7 +1437,7 @@ impl Ui {
             "Разрешить статьи на английском",
             "Если русскоязычная статья недоступна, HomeMusic может открыть английскую.",
             "wiki_english",
-            false,
+            true,
             |_, _| {},
         );
         let history = group(page, "История прослушиваний");
@@ -1779,6 +1779,41 @@ impl Ui {
         });
         page.append(&save);
         self.reset_section(page, "Сбросить адрес прокси", &["proxy"], |_| {});
+        let metadata = group(page, "Last.fm");
+        let fields = hbox(8);
+        let entry = gtk::PasswordEntry::new();
+        entry.set_widget_name("pref-lastfm_api_key");
+        entry.set_hexpand(true);
+        entry.update_property(&[gtk::accessible::Property::Label("Ключ Last.fm API")]);
+        entry.set_placeholder_text(Some(if read_pref("lastfm_api_key").as_str().is_some_and(|key| !key.is_empty()) {
+            "Ключ сохранён"
+        } else {
+            "Введите ключ"
+        }));
+        fields.append(&entry);
+        let save = button("Сохранить ключ", None, "tonal");
+        let u = Rc::downgrade(self);
+        save.connect_clicked(move |_| {
+            let Some(u) = u.upgrade() else { return };
+            let input = entry.text();
+            let key = input.trim();
+            if !key.is_empty() && (key.len() > 128 || !key.bytes().all(|byte| byte.is_ascii_alphanumeric())) {
+                u.notice("Проверьте формат ключа Last.fm", true);
+                return;
+            }
+            let saved = if key.is_empty() {
+                u.save_preferences(&[], &["lastfm_api_key"])
+            } else {
+                u.save_preferences(&[("lastfm_api_key", json!(key))], &[])
+            };
+            if saved {
+                entry.set_text("");
+                entry.set_placeholder_text(Some(if key.is_empty() { "Введите ключ" } else { "Ключ сохранён" }));
+            }
+        });
+        fields.append(&save);
+        metadata.append(&row("Ключ API", "Для биографий и числа слушателей. Пустое поле при сохранении удаляет ключ.", &fields));
+
     }
 
     pub(super) fn remember_startup_page(&self, page: &str) {

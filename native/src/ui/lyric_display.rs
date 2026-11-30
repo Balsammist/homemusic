@@ -60,7 +60,9 @@ pub(super) struct NowLyrics {
     stack: gtk::Stack,
     labels: [gtk::Label; 2],
     waveform: gtk::DrawingArea,
-    wave_phase: Rc<Cell<f64>>,
+    wave_levels: Rc<Cell<[f64; 7]>>,
+    wave_targets: Rc<Cell<[f64; 7]>>,
+    duration: Cell<f64>,
     wave_running: Rc<Cell<bool>>,
     enabled: Cell<bool>,
     generation: Arc<AtomicU64>,
@@ -98,19 +100,22 @@ impl NowLyrics {
             label
         });
         let stack = gtk::Stack::new();
+        stack.set_vhomogeneous(false);
+        stack.set_overflow(gtk::Overflow::Hidden);
+        button.set_overflow(gtk::Overflow::Hidden);
         stack.set_transition_type(gtk::StackTransitionType::None);
         stack.set_transition_duration(0);
         stack.add_named(&labels[0], Some("line-a"));
         stack.add_named(&labels[1], Some("line-b"));
         let waveform = gtk::DrawingArea::new();
-        waveform.set_content_height(38);
+        waveform.set_content_height(20);
         waveform.set_content_width(96);
         waveform.set_halign(gtk::Align::Center);
-        let wave_phase = Rc::new(Cell::new(0.));
-        let draw_phase = wave_phase.clone();
+        let wave_levels = Rc::new(Cell::new([0.; 7]));
+        let draw_levels = wave_levels.clone();
         waveform.add_css_class("now-lyric-wave");
         waveform.set_draw_func(move |widget, cr, width, height| {
-            let phase = draw_phase.get();
+            let levels = draw_levels.get();
             let mid = f64::from(height) / 2.;
             let gap = 5.;
             let bar_width = 4.;
@@ -124,12 +129,14 @@ impl NowLyrics {
                 color.blue().into(),
                 0.90,
             );
-            for index in 0..count {
-                let wave = ((phase + f64::from(index) * 0.78).sin() + 1.) / 2.;
-                let bar_height = 5. + wave * (mid - 4.).max(0.);
-                let x = left + f64::from(index) * (bar_width + gap);
-                cr.rectangle(x, mid - bar_height, bar_width, bar_height * 2.);
-                let _ = cr.fill();
+            for (index, level) in levels.into_iter().enumerate() {
+                let bar_height = 1.5 + level * (mid - 1.5).max(0.);
+                let x = left + index as f64 * (bar_width + gap) + bar_width / 2.;
+                cr.set_line_width(bar_width);
+                cr.set_line_cap(gtk::cairo::LineCap::Round);
+                cr.move_to(x, mid - bar_height + 1.);
+                cr.line_to(x, mid + bar_height - 1.);
+                let _ = cr.stroke();
             }
         });
         stack.add_named(&waveform, Some("waveform"));
@@ -144,7 +151,9 @@ impl NowLyrics {
             stack,
             labels,
             waveform,
-            wave_phase,
+            wave_levels,
+            wave_targets: Rc::new(Cell::new([0.; 7])),
+            duration: Cell::new(0.),
             wave_running: Rc::new(Cell::new(false)),
             enabled: Cell::new(false),
             generation: Arc::new(AtomicU64::new(0)),
@@ -258,7 +267,8 @@ impl NowLyrics {
         let playing = self.playing.clone();
         let gap = self.in_gap.clone();
         let motion = self.motion_allowed.clone();
-        let phase = self.wave_phase.clone();
+        let levels = self.wave_levels.clone();
+        let targets = self.wave_targets.clone();
         let running = self.wave_running.clone();
         let last = Cell::new(None);
         self.waveform.add_tick_callback(move |widget, clock| {
@@ -273,14 +283,29 @@ impl NowLyrics {
             }
             let now = clock.frame_time();
             if let Some(previous) = last.replace(Some(now)) {
-                phase.set(
-                    (phase.get() + (now - previous) as f64 / 300_000.)
-                        .rem_euclid(std::f64::consts::TAU),
-                );
+                let delta = (now - previous) as f64 / 1_000_000.;
+                let old = levels.get();
+                let desired = targets.get();
+                levels.set(std::array::from_fn(|i| {
+                    let time = if desired[i] > old[i] { 0.045 } else { 0.14 };
+                    old[i] + (desired[i] - old[i]) * (1. - (-delta / time).exp())
+                }));
             }
             widget.queue_draw();
             glib::ControlFlow::Continue
         });
+    }
+
+    pub(super) fn visualizing(&self) -> bool {
+        self.in_gap.get()
+            && self.playing.get()
+            && self.motion_allowed.get()
+            && self.waveform.is_mapped()
+    }
+
+    pub(super) fn set_spectrum(&self, levels: [f64; 7], duration: f64) {
+        self.wave_targets.set(levels);
+        self.duration.set(duration);
     }
 
     pub(super) fn probe(&self) -> NowLyricsProbe {
@@ -307,7 +332,7 @@ impl NowLyrics {
         self.update_motion_policy();
         let lines = self.lines.borrow();
         let position = position + self.offset.get();
-        let Some(state) = preview_state(&lines, position) else {
+        let Some(state) = preview_state(&lines, position, self.duration.get()) else {
             self.visible_line.set(None);
             self.in_gap.set(false);
             self.display_state.set(DisplayState::Unknown);
@@ -315,6 +340,10 @@ impl NowLyrics {
             return;
         };
         let PreviewState::Line(i) = state else {
+            if !self.in_gap.get() {
+                self.stack
+                    .set_height_request(self.labels[self.active_label.get()].height().max(20));
+            }
             self.visible_line.set(None);
             self.in_gap.set(true);
             self.display_state.set(DisplayState::Gap);
@@ -324,6 +353,7 @@ impl NowLyrics {
             return;
         };
         self.in_gap.set(false);
+        self.stack.set_height_request(-1);
         self.display_state.set(DisplayState::Line);
         let line = &lines[i];
         if self.visible_line.replace(Some(i)) != Some(i) {
@@ -403,55 +433,46 @@ enum PreviewState {
     Instrumental,
 }
 
-fn preview_state(lines: &[details::LyricLine], position: f64) -> Option<PreviewState> {
+fn preview_state(
+    lines: &[details::LyricLine],
+    position: f64,
+    duration: f64,
+) -> Option<PreviewState> {
+    let spoken =
+        |line: &details::LyricLine| !line.words.trim().is_empty() && !is_instrumental_marker(line);
     let split = lines.partition_point(|line| line.seconds <= position);
-    let has_words = |line: &details::LyricLine| !line.words.trim().is_empty();
-    let current = split.checked_sub(1);
-    if current.is_none()
-        && position >= 0.
-        && lines
-            .first()
-            .is_some_and(|line| line.seconds.is_finite() && line.seconds > position)
-    {
-        return Some(PreviewState::Instrumental);
-    }
-    if let Some(i) = current
-        && is_instrumental_marker(&lines[i])
-    {
-        return Some(PreviewState::Instrumental);
-    }
-    if let Some(i) = current
-        && has_words(&lines[i])
-        && lines[i].end.is_some_and(|end| {
-            end.is_finite()
-                && end >= lines[i].seconds
-                && position >= end
-                && lines.get(i + 1).is_none_or(|next| {
-                    next.seconds.is_finite() && next.seconds > end && position < next.seconds
-                })
-        })
-    {
-        return Some(PreviewState::Instrumental);
-    }
-    if let Some(i) = current
-        && !has_words(&lines[i])
-        && lines[i].seconds.is_finite()
-        && lines.get(i + 1).is_some_and(has_words)
-    {
-        // An explicit timestamped empty lyric row marks a known gap. Ordinary missing
-        // timing remains continuous and holds the last known lyric below.
-        return Some(PreviewState::Instrumental);
-    }
-    lines[..split]
+    let next = lines[split..].iter().position(spoken).map(|i| split + i);
+    let previous = lines[..split].iter().rposition(spoken);
+    let Some(index) = previous else {
+        return if position >= 0.
+            && (next.is_some() || lines[..split].iter().any(is_instrumental_marker))
+        {
+            Some(PreviewState::Instrumental)
+        } else {
+            next.map(PreviewState::Line)
+        };
+    };
+    let line = &lines[index];
+    let later = next.map(|i| lines[i].seconds).unwrap_or(duration);
+    let marker = lines[index + 1..split]
         .iter()
-        .rposition(has_words)
-        .map(PreviewState::Line)
-        .or_else(|| {
-            lines[split..]
-                .iter()
-                .position(has_words)
-                .map(|i| PreviewState::Line(split + i))
-        })
+        .find(|line| is_instrumental_marker(line) || line.words.trim().is_empty())
+        .map(|line| line.seconds);
+    let end = match (
+        line.end
+            .filter(|end| end.is_finite() && *end > line.seconds),
+        marker,
+    ) {
+        (Some(end), Some(marker)) => Some(end.max(marker)),
+        (Some(end), None) => Some(end),
+        (None, Some(marker)) => Some(marker),
+        _ => None,
+    };
+    if end.is_some_and(|end| later.is_finite() && later - end >= 8. && position >= end + 2.) {
+        Some(PreviewState::Instrumental)
+    } else {
+        Some(PreviewState::Line(index))
+    }
 }
 
 fn is_instrumental_marker(line: &details::LyricLine) -> bool {
@@ -467,42 +488,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn now_playing_lyric_preview_holds_the_last_nonempty_line_in_gaps() {
-        let lines = details::parse_lrc("[00:01]\n[00:05]<00:05>First<00:06>\n[00:09]\n[00:12]Next");
-        assert_eq!(preview_state(&lines, 0.), Some(PreviewState::Instrumental));
-        assert_eq!(preview_state(&lines, 8.), Some(PreviewState::Instrumental));
-        assert_eq!(preview_state(&lines, 10.), Some(PreviewState::Instrumental));
-        assert_eq!(preview_state(&lines, 12.), Some(PreviewState::Line(3)));
-        assert_eq!(preview_state(&lines, 20.), Some(PreviewState::Line(3)));
-        assert_eq!(preview_state(&lines[..1], 20.), None);
-    }
-
-    #[test]
-    fn unknown_timing_holds_last_lyric_and_markers_define_gaps() {
-        let untimed = details::parse_lrc("[00:01]First\n[00:09]Next");
-        assert_eq!(preview_state(&untimed, 5.), Some(PreviewState::Line(0)));
-        let marker = details::parse_lrc("[00:01]First\n[00:05][Instrumental]\n[00:09]Next");
-        assert_eq!(preview_state(&marker, 7.), Some(PreviewState::Instrumental));
-    }
-
-    #[test]
-    fn a_trustworthy_line_end_exposes_only_the_interval_before_the_next_line() {
-        let lines = vec![
-            details::LyricLine {
-                seconds: 1.,
-                words: "First".into(),
-                end: Some(3.),
-                ..Default::default()
-            },
-            details::LyricLine {
-                seconds: 5.,
-                words: "Next".into(),
-                ..Default::default()
-            },
-        ];
-        assert_eq!(preview_state(&lines, 2.), Some(PreviewState::Line(0)));
-        assert_eq!(preview_state(&lines, 3.), Some(PreviewState::Instrumental));
-        assert_eq!(preview_state(&lines, 4.9), Some(PreviewState::Instrumental));
-        assert_eq!(preview_state(&lines, 5.), Some(PreviewState::Line(1)));
+    fn only_long_confirmed_gaps_show_a_visualizer_after_the_hold() {
+        let lines = details::parse_lrc("[00:01]<00:01>First<00:03>\n[00:13]Next");
+        assert_eq!(
+            preview_state(&lines, 0., 20.),
+            Some(PreviewState::Instrumental)
+        );
+        assert_eq!(preview_state(&lines, 4.9, 20.), Some(PreviewState::Line(0)));
+        assert_eq!(
+            preview_state(&lines, 5., 20.),
+            Some(PreviewState::Instrumental)
+        );
+        assert_eq!(preview_state(&lines, 13., 20.), Some(PreviewState::Line(1)));
+        let short = details::parse_lrc("[00:01]<00:01>First<00:03>\n[00:09]Next");
+        assert_eq!(preview_state(&short, 6., 20.), Some(PreviewState::Line(0)));
+        let untimed = details::parse_lrc("[00:01]First\n[00:20]Next");
+        assert_eq!(
+            preview_state(&untimed, 12., 40.),
+            Some(PreviewState::Line(0))
+        );
     }
 }

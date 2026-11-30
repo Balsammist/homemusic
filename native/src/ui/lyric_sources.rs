@@ -14,7 +14,28 @@ pub(super) const PROVIDERS: &[(&str, &str, &str)] = &[
 #[derive(Clone)]
 pub(super) struct Match {
     pub(super) lyrics: Lyrics,
-    pub(super) source: Option<usize>,
+    pub(super) source: Option<Source>,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub(super) struct Source {
+    pub(super) provider: usize,
+    track_url: Option<String>,
+}
+
+impl Source {
+    pub(super) fn link(&self) -> Option<(&'static str, &str)> {
+        let &(name, homepage, _) = PROVIDERS.get(self.provider)?;
+        let origin = if self.provider == 3 {
+            "https://api-lyrics.simpmusic.org"
+        } else {
+            homepage
+        };
+        let track_url = self.track_url.as_deref().filter(|url| {
+            url.strip_prefix(origin).is_some_and(|path| path.starts_with('/'))
+        });
+        Some((name, track_url.unwrap_or(homepage)))
+    }
 }
 
 impl Match {
@@ -22,6 +43,13 @@ impl Match {
         Self {
             lyrics,
             source: None,
+        }
+    }
+
+    fn online(lyrics: Lyrics, provider: usize, track_url: Option<String>) -> Self {
+        Self {
+            lyrics,
+            source: Some(Source { provider, track_url }),
         }
     }
 }
@@ -43,44 +71,40 @@ pub(super) fn lookup(agent: &ureq::Agent, track: &Track, prefs: &Value) -> Resul
         std::thread::scope(|scope| {
             order
                 .iter()
-                .map(|&i| (i, scope.spawn(move || from_provider(agent, track, i))))
+                .map(|&i| scope.spawn(move || from_provider(agent, track, i)))
                 .collect::<Vec<_>>()
                 .into_iter()
-                .map(|(i, task)| (i, task.join().unwrap_or(Err(()))))
+                .map(|task| task.join().unwrap_or(Err(())))
                 .collect()
         })
     } else {
         let mut results = Vec::new();
         for i in order {
             let result = from_provider(agent, track, i);
-            if matches!(result, Ok(Some(Lyrics::Synced(_)))) {
-                return Ok(Match {
-                    lyrics: result.unwrap().unwrap(),
-                    source: Some(i),
-                });
+            if let Ok(Some(found)) = &result
+                && matches!(found.lyrics, Lyrics::Synced(_))
+            {
+                return Ok(found.clone());
             }
-            results.push((i, result));
+            results.push(result);
         }
         results
     };
     let mut best = None;
     let mut quality = 0;
     let mut succeeded = false;
-    for (i, result) in results {
+    for result in results {
         if let Ok(result) = result {
             succeeded = true;
-            if let Some(lyrics) = result {
-                let rank = match &lyrics {
+            if let Some(found) = result {
+                let rank = match &found.lyrics {
                     Lyrics::Synced(lines) if lines.iter().any(|line| !line.timing.is_empty()) => 3,
                     Lyrics::Synced(_) => 2,
                     Lyrics::Plain(_) => 1,
                     Lyrics::Notice(_) => 0,
                 };
                 if rank > quality {
-                    best = Some(Match {
-                        lyrics,
-                        source: Some(i),
-                    });
+                    best = Some(found);
                     quality = rank;
                 }
             }
@@ -101,7 +125,7 @@ fn from_provider(
     agent: &ureq::Agent,
     track: &Track,
     provider: usize,
-) -> Result<Option<Lyrics>, ()> {
+) -> Result<Option<Match>, ()> {
     match provider {
         0 => lrclib(agent, track),
         1 => lrcred(agent, track),
@@ -110,9 +134,10 @@ fn from_provider(
     }
 }
 
-fn lrclib(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
+fn lrclib(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
     let mut request = agent
         .get("https://lrclib.net/api/get")
+        .header("User-Agent", super::details::CLIENT)
         .query("artist_name", &track.artist)
         .query("track_name", &track.title);
     if let Some(album) = track.album_title.as_deref().filter(|s| !s.is_empty()) {
@@ -121,12 +146,16 @@ fn lrclib(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
     if let Some(duration) = track.duration_s.filter(|d| *d > 0. && *d <= 3600.) {
         request = request.query("duration", duration.round().to_string());
     }
-    if let Some(exact) = json(request)?.as_ref().and_then(from_json_lrc) {
+    if let Some(exact) = json(request)?.as_ref()
+        .filter(|item| same_track(item, "trackName", "artistName", track))
+        .and_then(lrclib_entry)
+    {
         return Ok(Some(exact));
     }
     let matches = json(
         agent
             .get("https://lrclib.net/api/search")
+            .header("User-Agent", super::details::CLIENT)
             .query("artist_name", &track.artist)
             .query("track_name", &track.title),
     )?;
@@ -136,7 +165,13 @@ fn lrclib(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
         .into_iter()
         .flatten()
         .filter(|item| same_track(item, "trackName", "artistName", track))
-        .find_map(from_json_lrc))
+        .find_map(lrclib_entry))
+}
+
+fn lrclib_entry(value: &Value) -> Option<Match> {
+    let lyrics = from_json_lrc(value)?;
+    let location = value["id"].as_u64().map(|id| format!("https://lrclib.net/tracks/{id}"));
+    Some(Match::online(lyrics, 0, location))
 }
 
 fn from_json_lrc(value: &Value) -> Option<Lyrics> {
@@ -145,13 +180,14 @@ fn from_json_lrc(value: &Value) -> Option<Lyrics> {
             return Some(text);
         }
     }
-    value["plainLyrics"]
-        .as_str()
-        .filter(|text| !text.trim().is_empty())
+    ["plainLyrics", "plainLyric"]
+        .into_iter()
+        .filter_map(|field| value[field].as_str())
+        .find(|text| !text.trim().is_empty())
         .map(|text| Lyrics::Plain(text.into()))
 }
 
-fn lrcred(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
+fn lrcred(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
     let value = json(
         agent
             .get("https://lrc.red/api/v1")
@@ -168,9 +204,8 @@ fn lrcred(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
                 .as_str()
                 .is_some_and(|v| v.contains("word"))
         });
-    let Some(url) = best.and_then(|v| v["lyricsUrl"].as_str()) else {
-        return Ok(None);
-    };
+    let Some(best) = best else { return Ok(None); };
+    let Some(url) = best["lyricsUrl"].as_str() else { return Ok(None); };
     let url = if url.starts_with('/') && !url.starts_with("//") {
         format!("https://lrc.red{url}")
     } else if url.starts_with("https://lrc.red/") {
@@ -182,7 +217,14 @@ fn lrcred(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
         return Ok(None);
     };
     let lines = parse_ttml(&text);
-    Ok((!lines.is_empty()).then_some(Lyrics::Synced(lines)))
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let location = best["isrc"].as_str()
+        .filter(|id| id.len() == 12 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+        .map(|id| format!("https://lrc.red/s/{id}"))
+        .unwrap_or(url);
+    Ok(Some(Match::online(Lyrics::Synced(lines), 1, Some(location))))
 }
 
 fn same_track(item: &Value, title: &str, artist: &str, track: &Track) -> bool {
@@ -208,7 +250,7 @@ fn same_track(item: &Value, title: &str, artist: &str, track: &Track) -> bool {
             })
 }
 
-fn kugou(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
+fn kugou(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
     let mut request = agent
         .get("https://lyrics.kugou.com/search")
         .query("ver", "1")
@@ -251,10 +293,11 @@ fn kugou(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
     };
     let bytes = gtk::glib::base64_decode(encoded);
     let text = std::str::from_utf8(bytes.as_ref()).map_err(|_| ())?;
-    Ok(synced(text.strip_prefix('\u{feff}').unwrap_or(text)))
+    Ok(synced(text.strip_prefix('\u{feff}').unwrap_or(text))
+        .map(|lyrics| Match::online(lyrics, 2, None)))
 }
 
-fn simpmusic(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
+fn simpmusic(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
     let Some(id) = track
         .playback_ref
         .iter()
@@ -273,9 +316,10 @@ fn simpmusic(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
     else {
         return Ok(None);
     };
+    let url = format!("https://api-lyrics.simpmusic.org/v1/{id}");
     let value = json(
         agent
-            .get(&format!("https://api-lyrics.simpmusic.org/v1/{id}"))
+            .get(&url)
             .header("User-Agent", "SimpMusicLyrics/1.0")
             .header("Accept", "application/json"),
     )?;
@@ -290,7 +334,8 @@ fn simpmusic(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
                 .zip(item["durationSeconds"].as_f64())
                 .is_none_or(|(a, b)| (a - b).abs() <= 10.)
         })
-        .find_map(from_json_lrc))
+        .find_map(from_json_lrc)
+        .map(|lyrics| Match::online(lyrics, 3, Some(url))))
 }
 
 fn synced(text: &str) -> Option<Lyrics> {
@@ -430,7 +475,7 @@ mod tests {
         };
         let agent = super::super::details::external_agent();
         for index in 0..PROVIDERS.len() {
-            let lyrics = from_provider(&agent, &track, index);
+            let lyrics = from_provider(&agent, &track, index).map(|found| found.map(|found| found.lyrics));
             assert!(
                 matches!(lyrics, Ok(Some(Lyrics::Synced(_) | Lyrics::Plain(_)))),
                 "provider {}",

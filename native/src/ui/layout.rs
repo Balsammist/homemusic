@@ -194,10 +194,10 @@ impl Ui {
             .panel_stack
             .visible_child_name()
             .unwrap_or_else(|| "now".into());
-        let (icon, name) = match tab.as_str() {
-            "queue" => ("view-list-symbolic", "Очередь"),
-            "history" => ("document-open-recent-symbolic", "История"),
-            _ => ("view-reveal-symbolic", "Сейчас играет"),
+        let name = match tab.as_str() {
+            "queue" => "Очередь",
+            "history" => "История",
+            _ => "Сейчас играет",
         };
         let open = self.panel_revealer.reveals_child();
         let tip = format!(
@@ -209,8 +209,7 @@ impl Ui {
             }
         );
         if self.panel_button.tooltip_text().as_deref() != Some(tip.as_str()) {
-            set_md_icon(&self.panel_button, icon);
-            self.panel_button.set_tooltip_text(Some(&tip));
+            set_action_label(&self.panel_button, &tip);
         }
         if open {
             self.panel_button.add_css_class("selected");

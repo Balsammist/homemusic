@@ -24,6 +24,7 @@ mod tray;
 mod sources;
 mod ux_probe;
 mod workspace;
+mod viewer;
 use crate::{
     api::{self, Api, Track},
     audio::Player,
@@ -98,7 +99,8 @@ enum Event {
     Notice(Result<Value, String>, String),
     Cover(String, Result<Option<gdk::Texture>, String>),
     Collection(u64, Result<Value, String>),
-    AlbumMetadata(u64, Result<Value, String>),
+    AlbumMetadata(u64, Option<String>, Result<Value, String>),
+    NowMetadata(u64, Option<Track>),
     ArtistMetadata(u64, Result<String, String>),
     Import(Result<Value, String>),
     Sidebar(Result<Value, String>),
@@ -112,6 +114,7 @@ enum Event {
 struct Ui {
     window: gtk::ApplicationWindow,
     navigation_stage: motion::Stage,
+    artwork_layer: motion::ArtworkLayer,
     navigation_origin: RefCell<Option<motion::Origin>>,
     history_origins: RefCell<VecDeque<(String, String, motion::Origin)>>,
     panel_stage: motion::Stage,
@@ -315,7 +318,8 @@ pub fn build(app: &gtk::Application, present: bool) {
     handle.set_child(Some(&bar));
     root.append(&handle);
     let library_toggle = gtk::ToggleButton::new();
-    library_toggle.set_child(Some(&symbol("view-list-symbolic")));
+    library_toggle.set_child(Some(&symbol("left-panel-symbolic")));
+    library_toggle.add_css_class("panel-toggle");
     library_toggle.add_css_class("library-toggle");
     library_toggle.set_widget_name("library-toggle");
     library_toggle.update_property(&[gtk::accessible::Property::Label("Медиатека")]);
@@ -330,7 +334,12 @@ pub fn build(app: &gtk::Application, present: bool) {
     home.set_widget_name("home-button");
     let body = hbox(0);
     body.set_vexpand(true);
-    root.append(&body);
+    let body_overlay = gtk::Overlay::new();
+    body_overlay.set_vexpand(true);
+    body_overlay.set_child(Some(&body));
+    let artwork_layer = motion::ArtworkLayer::new();
+    body_overlay.add_overlay(&artwork_layer);
+    root.append(&viewer::stage(&body_overlay));
     window.set_child(Some(&ripple::wrap(&root)));
     let sidebar = vbox(6);
     sidebar.add_css_class("sidebar");
@@ -391,7 +400,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         .build();
     sidebar.append(&sidebar_scroll);
 
-    let preferences = button("Настройки", Some("emblem-system-symbolic"), "flat");
+    let preferences = icon_button("emblem-system-symbolic", "Настройки", "flat");
 
     let spacer = vbox(0);
     spacer.set_vexpand(false);
@@ -423,9 +432,9 @@ pub fn build(app: &gtk::Application, present: bool) {
     bar.set_end_widget(Some(&right_controls));
     let refresh = icon_button("view-refresh-symbolic", "Обновить", "flat");
     refresh.set_visible(false);
-    let details_toggle = icon_button("view-reveal-symbolic", "Сейчас играет", "flat");
-    let _ = &details_toggle;
-    set_md_icon(&details_toggle, "window-close-symbolic");
+    let panel_button = icon_button("right-panel-symbolic", "Сейчас играет", "flat panel-toggle");
+    panel_button.set_widget_name("right-panel-toggle");
+    right_controls.append(&panel_button);
     right_controls.append(&preferences);
     let minimize = icon_button("window-minimize-symbolic", "Свернуть", "flat");
     minimize.set_widget_name("window-minimize");
@@ -628,10 +637,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     // Horizontal collapse must be configured even when initially hidden. The GTK
     // default vertical transition retains the child's full width when closed.
     panel_revealer.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
-    let panel_stage = motion::Stage::wrap(&panel);
-    panel_stage.add_css_class("panel-motion-stage");
-    panel_stage.set_vexpand(true);
-    let (right_surface, right_handle, right_drag) = layout::resizable(panel_stage.upcast_ref(), false);
+    let (right_surface, right_handle, right_drag) = layout::resizable(&panel, false);
     panel_revealer.set_child(Some(&right_surface));
     let right_width = read_pref("right_panel_width")
         .as_i64()
@@ -674,8 +680,6 @@ pub fn build(app: &gtk::Application, present: bool) {
     panel_head.set_margin_start(20);
     panel_head.set_margin_end(20);
     panel_head.append(&tabs);
-    details_toggle.set_visible(false);
-    panel_head.append(&details_toggle);
     panel.append(&panel_head);
     let details_panel = vbox(14);
     details_panel.set_margin_start(20);
@@ -692,7 +696,10 @@ pub fn build(app: &gtk::Application, present: bool) {
     panel_stack.add_titled(&queue_panel, Some("queue"), "Очередь");
     let history_panel = vbox(8);
     panel_stack.add_titled(&history_panel, Some("history"), "История");
-    panel.append(&panel_stack);
+    let panel_stage = motion::Stage::wrap(&panel_stack);
+    panel_stage.add_css_class("panel-motion-stage");
+    panel_stage.set_vexpand(true);
+    panel.append(&panel_stage);
     let art = gtk::Overlay::new();
     art.add_css_class("art-panel");
     art.set_overflow(gtk::Overflow::Hidden);
@@ -710,6 +717,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     art_frame.set_child(Some(&art));
     details_panel.append(&art_frame);
     let now_title = label("Ничего не играет", "now-title");
+    now_title.set_widget_name("now-track-title");
     now_title.set_wrap(true);
     now_title.set_max_width_chars(19);
     let title_line = hbox(8);
@@ -719,23 +727,38 @@ pub fn build(app: &gtk::Application, present: bool) {
     like_button.set_valign(gtk::Align::Center);
     title_line.append(&now_title);
     title_line.append(&like_button);
-    details_panel.append(&title_line);
+    let track_details = vbox(6);
+    track_details.add_css_class("now-track-details");
+    track_details.append(&title_line);
+    details_panel.append(&track_details);
+    let now_byline = hbox(8);
+    track_details.append(&now_byline);
     let now_artist = label("", "muted");
     now_artist.set_visible(false);
     now_artist.set_wrap(true);
-    now_artist.set_max_width_chars(24);
-    details_panel.append(&now_artist);
+    now_artist.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    now_artist.set_max_width_chars(18);
+    now_byline.append(&now_artist);
     let now_album = label("", "small muted");
+    now_album.set_widget_name("now-track-album");
     now_album.set_visible(false);
     now_album.set_wrap(true);
+    now_album.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     now_album.set_max_width_chars(24);
-    details_panel.append(&now_album);
+    now_byline.append(&now_album);
     let now_lyrics = lyric_display::NowLyrics::new();
     details_panel.append(now_lyrics.widget());
     let source_label = label("", "small muted now-source");
     source_label.set_wrap(true);
     source_label.set_visible(false);
-    let source_button = button("Источник аудио", Some("audio-volume-high-symbolic"), "now-action");
+    let source_button = button("Источник аудио", None, "now-action");
+    let source_row = hbox(12);
+    source_row.append(&symbol("audio-volume-high-symbolic"));
+    let source_text = vbox(4);
+    source_text.append(&label("Источник аудио", ""));
+    source_text.append(&source_label);
+    source_row.append(&source_text);
+    source_button.set_child(Some(&source_row));
     let about_track = button("О треке", Some("text-x-generic-symbolic"), "now-action");
     let about_artist = button("Об исполнителе", Some("avatar-default-symbolic"), "now-action");
     for button in [&source_button, &about_track, &about_artist] {
@@ -745,7 +768,6 @@ pub fn build(app: &gtk::Application, present: bool) {
     }
     let now_actions = vbox(2);
     now_actions.add_css_class("now-actions");
-    details_panel.append(&source_label);
     now_actions.append(&source_button);
     now_actions.append(&about_track);
     now_actions.append(&about_artist);
@@ -845,13 +867,12 @@ pub fn build(app: &gtk::Application, present: bool) {
     volume_row.set_hexpand(false);
     volume_row.set_halign(gtk::Align::End);
     volume_row.set_valign(gtk::Align::Center);
-    let panel_button = icon_button("view-reveal-symbolic", "Сейчас играет", "flat panel-toggle");
-    volume_row.append(&panel_button);
     volume_row.append(&lyrics);
     let volume_button = icon_button("audio-volume-high-symbolic", "Отключить звук", "flat");
     volume_button.set_widget_name("volume-mute");
     volume_row.append(&volume_button);
     let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 100., 1.);
+    volume.set_increments(1., 3.);
     volume.set_draw_value(false);
     volume.set_widget_name("volume-control");
     // Older preferences stored linear gain; preserve their audible level.
@@ -912,6 +933,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     let ui = Rc::new(Ui {
         window,
         navigation_stage,
+        artwork_layer,
         navigation_origin: RefCell::new(None),
         history_origins: RefCell::new(VecDeque::new()),
         panel_stage,
@@ -1098,14 +1120,6 @@ pub fn build(app: &gtk::Application, present: bool) {
     cover_viewer::install(&ui);
     layout::install(&ui, &sidebar_handle, &sidebar_drag, true);
     layout::install(&ui, &right_handle, &right_drag, false);
-    {
-        let u = ui.clone();
-        details_toggle.connect_clicked(move |_| {
-            let show = false;
-            u.show_details.set(Some(show));
-            u.update_panels();
-        });
-    }
     {
         let u = ui.clone();
         ui.more_button.connect_clicked(move |_| u.load_more());
@@ -1795,6 +1809,8 @@ impl Ui {
     }
 
     fn navigate(self: &Rc<Self>, key: &str, refresh: bool) {
+        viewer::close_inline();
+        self.artwork_layer.cancel();
         let previous = self.page.borrow().clone();
         let source = ripple::take_source(&self.window);
         let movement = self.history_move.get();
@@ -1812,6 +1828,8 @@ impl Ui {
                 history_origin().map_or(motion::Transition::History(movement), |origin| {
                     motion::Transition::Container(origin, movement < 0)
                 })
+            } else if key == "home" {
+                motion::Transition::Home
             } else if let Some(origin) = origin {
                 let mut origins = self.history_origins.borrow_mut();
                 origins.retain(|(from, to, _)| from != &previous || to != key);
@@ -2327,6 +2345,26 @@ impl Ui {
         self.notice("Находим лучший файл…", false);
         let generation = self.resolve.get() + 1;
         self.resolve.set(generation);
+        if track.album_title.as_deref().is_none_or(|title| title.trim().is_empty()) {
+            let api = self.api.clone();
+            let tx = self.tx.clone();
+            let track = track.clone();
+            self.enrichment.run(move || {
+                let local = track.nd_album_id.as_deref().filter(|id| !id.is_empty()).and_then(|id| {
+                    api.get_with_timeout(&format!("/api/nd/albums/{id}"), Duration::from_secs(4)).ok()
+                }).and_then(|value| value["title"].as_str().filter(|title| !title.trim().is_empty()).map(str::to_owned));
+                let metadata = if let Some(title) = local {
+                    Some(Track { album_title: Some(title), ..Track::default() })
+                } else if !track.reference.is_empty() {
+                    api.get_with_timeout(&format!("/api/catalog/track/{}", track.reference), Duration::from_secs(6))
+                        .ok().and_then(|value| api::tracks(&json!([value])).pop())
+                        .filter(|found| found.reference == track.reference)
+                } else {
+                    None
+                };
+                let _ = tx.send_blocking(Event::NowMetadata(generation, metadata));
+            });
+        }
         let api = self.api.clone();
         let tx = self.tx.clone();
         if !self.net.run(move || {
@@ -3027,7 +3065,7 @@ impl Ui {
                                     title: text(x, if artist { "name" } else { "title" }),
                                     sub: if artist {
                                         x["album_count"].as_u64().map_or_else(String::new, |count| {
-                                            artist::count_label(count as usize, ["альбом", "альбома", "альбомов"])
+                                            format!("{} в медиатеке", artist::count_label(count as usize, ["альбом", "альбома", "альбомов"]))
                                         })
                                     } else {
                                         text(x, "artist")
@@ -3433,7 +3471,33 @@ impl Ui {
                     Err(message) => self.notice(&message, true),
                 }
             }
-            Event::AlbumMetadata(generation, result) => {
+            Event::NowMetadata(generation, metadata) => {
+                if generation == self.resolve.get()
+                    && let Some(metadata) = metadata
+                    && let Some(track) = self.current.borrow_mut().as_mut()
+                {
+                    if let Some(title) = metadata.album_title.filter(|title| !title.trim().is_empty()) {
+                        self.now_album.set_text(&title);
+                        self.now_album.set_visible(true);
+                        self.mini_album.set_text(&title);
+                        track.album_title = Some(title);
+                    }
+                    if track.album_ref.is_none() {
+                        track.album_ref = metadata.album_ref;
+                    }
+                    if track.nd_album_id.is_none() {
+                        track.nd_album_id = metadata.nd_album_id;
+                    }
+                    if let Some(entry) = self.queue.borrow_mut().get_mut(self.index.get())
+                        && entry.reference == track.reference
+                    {
+                        entry.album_title = track.album_title.clone();
+                        entry.album_ref = track.album_ref.clone();
+                        entry.nd_album_id = track.nd_album_id.clone();
+                    }
+                }
+            }
+            Event::AlbumMetadata(generation, from_now, result) => {
                 if generation != self.request.get() {
                     return;
                 }
@@ -3446,7 +3510,11 @@ impl Ui {
                         if track.nd_album_id.as_deref().is_some_and(|s| !s.is_empty())
                             || track.album_ref.as_deref().is_some_and(|s| !s.is_empty())
                         {
-                            self.open_album(&track);
+                            let share = from_now.as_deref().is_some_and(|reference| {
+                                track.reference == reference && self.current.borrow().as_ref()
+                                    .is_some_and(|current| current.reference == reference)
+                            });
+                            self.open_album_from(&track, share);
                         } else {
                             self.notice("Альбом этого трека пока неизвестен", false);
                         }
@@ -3989,12 +4057,7 @@ impl Ui {
         });
     }
     fn preview_import(self: &Rc<Self>, v: Value) {
-        let dialog = gtk::Window::builder()
-            .title("Перенос из Spotify")
-            .transient_for(&self.window)
-            .modal(true)
-            .default_width(480)
-            .build();
+        let dialog = viewer::Reader::new(&self.window, "Перенос из Spotify", (480, 420));
         let content = vbox(16);
         content.set_margin_top(24);
         content.set_margin_bottom(24);
@@ -4033,11 +4096,10 @@ impl Ui {
             "primary",
         );
         content.append(&start);
-        dialog.set_child(Some(&ripple::wrap(&content)));
+        dialog.panel(&content, Some(start.upcast_ref()));
         let u = self.clone();
         let d = dialog.clone();
         start.connect_clicked(move|_|{let api=u.api.clone();let tx=u.tx.clone();let id=v["id"].as_u64().unwrap_or(0);let ids:Vec<_>=collections.iter().filter_map(|c|c["id"].as_u64()).collect();u.net.run(move||{let r=api.post(&format!("/api/imports/{id}/start"),json!({"collection_ids":ids,"mode":"economy","download_albums":false,"keep_token":false}));let _=tx.send_blocking(Event::Notice(r,"Перенос запущен. Ваши лайки и плейлисты появятся после сопоставления треков.".into()));});d.close();});
-        dialog.present();
     }
 }
 
@@ -4208,6 +4270,7 @@ fn install_test_control(ui: &Rc<Ui>) {
                 "save_playback" => u.save_playback(),
                 "restore_playback" => u.restore_playback(),
                 "close_dialogs" => {
+                    viewer::close_inline();
                     for widget in gtk::Window::list_toplevels() {
                         if let Ok(window) = widget.downcast::<gtk::Window>() {
                             if window != u.window.clone().upcast::<gtk::Window>() {
@@ -4471,6 +4534,8 @@ fn install_test_control(ui: &Rc<Ui>) {
             value["page_cover_rect"] = json!(named_test_bounds(&u.window.clone().upcast(), &u.window, "page-cover-preview"));
             value["settings_motion"] = json!(settings::test_widget("settings-pages").as_ref().map(motion::state));
             value["navigation_motion"] = u.navigation_stage.probe();
+            value["shared_artwork_progress"] = json!(u.artwork_layer.progress());
+            value["reader_inline"] = json!(viewer::inline_active());
             value["renderer"] = json!(u.window.renderer().map(|renderer| renderer.type_().name().to_string()));
             value["panel_motion"] = u.panel_stage.probe();
             value["settings_container"] = settings::test_widget("settings-motion-stage")
@@ -4479,6 +4544,9 @@ fn install_test_control(ui: &Rc<Ui>) {
             value["now_lyrics"] = json!({"state": preview.state, "label": preview.label,
                  "animation_running": preview.animation_running});
             value["now_album"] = json!({"text": u.now_album.text().as_str(), "visible": u.now_album.is_visible()});
+            value["now_title_rect"] = json!(u.now_title.compute_bounds(&u.window)
+                .map(|b| (b.x(), b.y(), b.width(), b.height())));
+            value["now_has_cover"] = json!(u.now_picture.paintable().is_some());
             value["transport_face"] = json!({
                 "loading": u.play_button.has_css_class("buffering"),
                 "playing_shape": u.play_button.has_css_class("transport-playing"),
@@ -4674,6 +4742,8 @@ fn glyph(name: &str) -> &'static str {
         "window-close-symbolic" => "\u{e5cd}",
         "view-refresh-symbolic" => "\u{e5d5}",
         "view-reveal-symbolic" => "\u{e8f4}",
+        "left-panel-symbolic" => "\u{f716}",
+        "right-panel-symbolic" => "\u{f704}",
         "object-rotate-left-symbolic" => "\u{e419}",
         "object-rotate-right-symbolic" => "\u{e41a}",
         "zoom-out-symbolic" => "\u{e900}",
@@ -4743,31 +4813,6 @@ fn complete_album(api: &Api, local: Value) -> Value {
         }
     }
     local
-}
-
-fn mount_dialog(window: &gtk::Window, content: &impl IsA<gtk::Widget>) {
-    window.set_decorated(false);
-    let root = vbox(0);
-    let bar = hbox(8);
-    bar.add_css_class("dialog-bar");
-    let title = label(window.title().as_deref().unwrap_or(""), "section-title");
-    title.set_hexpand(true);
-    bar.append(&title);
-    let close = icon_button("window-close-symbolic", "Закрыть", "flat");
-    let weak = window.downgrade();
-    close.connect_clicked(move |_| {
-        if let Some(w) = weak.upgrade() {
-            w.close();
-        }
-    });
-    bar.append(&close);
-    let handle = gtk::WindowHandle::new();
-    handle.set_child(Some(&bar));
-    root.append(&handle);
-    content.as_ref().set_vexpand(true);
-    root.append(content);
-    window.set_child(Some(&ripple::wrap(&root)));
-    autoscroll::install(window);
 }
 
 fn cover_frame(picture: &gtk::Picture, size: i32) -> gtk::Overlay {

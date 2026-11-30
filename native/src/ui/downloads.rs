@@ -71,12 +71,7 @@ fn failed(item: &Value) -> bool {
 
 impl Ui {
     pub(super) fn open_download(self: &Rc<Self>, id: u64) {
-        let window = gtk::Window::builder()
-            .transient_for(&self.window)
-            .modal(true)
-            .title("Загрузка")
-            .default_width(440)
-            .build();
+        let window = viewer::Reader::new(&self.window, "Загрузка", (440, 260));
         let content = vbox(14);
         content.set_margin_top(24);
         content.set_margin_bottom(24);
@@ -97,23 +92,11 @@ impl Ui {
         content.append(&title);
         content.append(&state);
         content.append(&actions);
-        mount_dialog(&window, &content);
-        let keys = gtk::EventControllerKey::new();
-        let weak = window.downgrade();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key == gdk::Key::Escape
-                && let Some(window) = weak.upgrade()
-            {
-                window.close();
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        window.add_controller(keys);
+        window.panel(&content, None);
 
         let run = {
             let u = Rc::downgrade(self);
-            let window = window.downgrade();
+            let window = Rc::downgrade(&window);
             let title = title.downgrade();
             let state = state.downgrade();
             let refresh = refresh.downgrade();
@@ -186,6 +169,5 @@ impl Ui {
         let load = run.clone();
         refresh.connect_clicked(move |_| load(false));
         retry.connect_clicked(move |_| run(true));
-        window.present();
     }
 }

@@ -227,33 +227,58 @@ impl Ui {
             );
         }
     }
-    pub(super) fn open_album(self: &Rc<Self>, t: &Track) {
-        if let Some(id) = t.nd_album_id.as_deref().filter(|s| !s.is_empty()) {
-            self.navigate(&format!("/api/nd/albums/{id}"), false)
-        } else if let Some(reference) = t.album_ref.as_deref().filter(|s| !s.is_empty()) {
-            let path = if let Some(id) = reference.strip_prefix("nd:") {
-                format!("/api/nd/albums/{id}")
-            } else {
-                format!("/api/catalog/album/{reference}")
-            };
-            self.navigate(&path, false)
-        } else if !t.reference.is_empty() {
+    pub(super) fn open_album(self: &Rc<Self>, track: &Track) {
+        self.open_album_from(track, false);
+    }
+
+    pub(super) fn open_album_from(self: &Rc<Self>, track: &Track, from_now: bool) {
+        let route = if let Some(id) = track.nd_album_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(format!("/api/nd/albums/{id}"))
+        } else {
+            track.album_ref.as_deref().filter(|s| !s.is_empty()).map(|reference| {
+                if let Some(id) = reference.strip_prefix("nd:") {
+                    format!("/api/nd/albums/{id}")
+                } else {
+                    format!("/api/catalog/album/{reference}")
+                }
+            })
+        };
+        if let Some(route) = route {
+            let canonical_art = from_now && (route.starts_with("/api/nd/albums/") || {
+                let art = self.current.borrow().as_ref().map(Track::cover).unwrap_or_default();
+                !art.is_empty() && self.cache.borrow().iter().any(|(key, album)| {
+                    key == &route && album["cover_url"].as_str().is_some_and(|cover| {
+                        cover.split('?').next() == art.split('?').next()
+                    })
+                })
+            });
+            self.navigate(&route, false);
+            if canonical_art && let Some(paintable) = self.now_picture.paintable() {
+                if self.page_loading.get() {
+                    if let Some(title) = track.album_title.as_deref().filter(|title| !title.trim().is_empty()) {
+                        self.title.set_text(title);
+                    }
+                    self.page_cover.set_paintable(Some(&paintable));
+                    self.page_cover.set_visible(true);
+                }
+                self.artwork_layer.fly(&self.now_picture, &self.page_cover, self.motion_mode.get());
+            }
+        } else if !track.reference.is_empty() {
             self.notice("Ищем альбом этой записи…", false);
             let api = self.api.clone();
             let tx = self.tx.clone();
-            let reference = t.reference.clone();
+            let reference = track.reference.clone();
             self.request.set(self.request.get() + 1);
             let generation = self.request.get();
             self.net.run(move || {
-                let _ = tx.send_blocking(Event::AlbumMetadata(
-                    generation,
-                    api.get(&format!("/api/catalog/track/{reference}")),
-                ));
+                let result = api.get(&format!("/api/catalog/track/{reference}"));
+                let _ = tx.send_blocking(Event::AlbumMetadata(generation, from_now.then_some(reference), result));
             });
         } else {
             self.notice("Альбом этого трека пока неизвестен", false);
         }
     }
+
     pub(super) fn open_artist(self: &Rc<Self>, t: &Track) {
         if let Some(reference) = t.artist_ref.as_deref().filter(|s| !s.is_empty()) {
             let route = if let Some(id) = reference.strip_prefix("nd:") {

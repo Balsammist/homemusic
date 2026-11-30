@@ -88,14 +88,8 @@ pub(super) fn install(ui: &Rc<Ui>) {
 }
 
 pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk::Texture>) {
-    let window = gtk::Window::builder()
-        .transient_for(&ui.window)
-        .modal(true)
-        .title(format!("Обложка · {title}"))
-        .default_width(720)
-        .default_height(700)
-        .build();
-    window.add_css_class("cover-viewer");
+    let title = format!("Обложка · {title}");
+    let reader = viewer::Reader::new(&ui.window, &title, (720, 700));
     let view = Rc::new(View {
         zoom: Cell::new(1.),
         ..Default::default()
@@ -118,6 +112,15 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
         )
     });
     let body = vbox(8);
+    body.add_css_class("cover-viewer");
+    let header = hbox(8);
+    header.add_css_class("dialog-bar");
+    let heading = label(&title, "overline");
+    heading.set_hexpand(true);
+    heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    header.append(&heading);
+    let close = reader.controls(&header);
+    body.append(&header);
     let art = gtk::DrawingArea::new();
     art.set_widget_name("cover-viewer-canvas");
     art.set_hexpand(true);
@@ -179,7 +182,7 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
         button.set_widget_name(key);
         let painter = art.clone();
         let view = view.clone();
-        let weak = window.downgrade();
+        let reader = reader.clone();
         button.connect_clicked(move |_| match action {
             0 => rotate(&painter, &view, -std::f64::consts::FRAC_PI_2),
             1 => rotate(&painter, &view, std::f64::consts::FRAC_PI_2),
@@ -192,15 +195,7 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
                 view.offset.set((0., 0.));
                 painter.queue_draw();
             }
-            _ => {
-                if let Some(window) = weak.upgrade() {
-                    if window.is_fullscreen() {
-                        window.unfullscreen();
-                    } else {
-                        window.fullscreen();
-                    }
-                }
-            }
+            _ => reader.toggle_fullscreen(),
         });
         tools.append(&button);
     }
@@ -240,20 +235,10 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
     });
     art.add_controller(drag);
     let keys = gtk::EventControllerKey::new();
-    let weak = window.downgrade();
     let painter = art.clone();
     let state = view.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
         match key {
-            gdk::Key::Escape => {
-                if let Some(window) = weak.upgrade() {
-                    if window.is_fullscreen() {
-                        window.unfullscreen();
-                    } else {
-                        window.close();
-                    }
-                }
-            }
             gdk::Key::Left => rotate(&painter, &state, -std::f64::consts::FRAC_PI_2),
             gdk::Key::Right => rotate(&painter, &state, std::f64::consts::FRAC_PI_2),
             gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => zoom(&painter, &state, 1.25),
@@ -262,9 +247,8 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
         }
         glib::Propagation::Stop
     });
-    window.add_controller(keys);
-    mount_dialog(&window, &body);
-    window.present();
+    body.add_controller(keys);
+    reader.mount(&body, &close, || {});
 
     if !source.is_empty() {
         let source = original_size(source);

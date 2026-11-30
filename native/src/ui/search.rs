@@ -18,6 +18,7 @@ impl Ui {
         label.set_cursor_from_name(Some("pointer"));
         label.set_focusable(true);
         label.set_can_target(true);
+        let from_now = label == &self.now_title || label == &self.now_album;
         let action: Rc<dyn Fn()> = {
             let u = self.clone();
             Rc::new(move || {
@@ -25,7 +26,7 @@ impl Ui {
                     if artist {
                         u.open_artist(&t)
                     } else {
-                        u.open_album(&t)
+                        u.open_album_from(&t, from_now)
                     }
                 }
             })

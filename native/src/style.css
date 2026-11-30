@@ -300,12 +300,14 @@ dropdown > button { color: @hm_on_surface; }
   box-shadow: none;
 }
 
-.topbar button.library-toggle { color: @hm_on_surface_variant; background: transparent; }
-.topbar button.library-toggle:not(:checked):hover { background: alpha(@hm_on_surface, 0.08); }
-.topbar button.library-toggle:checked { background: @hm_primary; color: @hm_on_primary; }
-.topbar button.library-toggle:checked:hover { background: mix(@hm_primary, @hm_on_primary, 0.08); }
-.topbar button.library-toggle:checked:active { background: mix(@hm_primary, @hm_on_primary, 0.12); }
-.topbar button.library-toggle .md-icon { color: inherit; }
+.topbar button.panel-toggle { min-width: 24px; min-height: 24px; padding: 8px; color: @hm_on_surface_variant; background: transparent; }
+.topbar button.panel-toggle:hover { background: alpha(@hm_on_surface, 0.08); }
+.topbar button.panel-toggle:checked, .topbar button.panel-toggle.selected { background: @hm_secondary_container; color: @hm_on_secondary_container; }
+.topbar button.panel-toggle:checked:hover, .topbar button.panel-toggle.selected:hover { background: mix(@hm_secondary_container, @hm_on_secondary_container, 0.08); }
+.topbar button.panel-toggle .md-icon { color: inherit; }
+.now-track-details { margin-top: 4px; }
+.now-source { font-size: 12px; }
+
 .sidebar > button.nav { padding-left: 16px; }
 
 .now-actions button.now-action {
@@ -321,7 +323,6 @@ dropdown > button { color: @hm_on_surface; }
 }
 .now-actions button.now-action:hover { color: @hm_primary; }
 .now-actions button.now-action:active { background-color: @hm_secondary_container; color: @hm_on_secondary_container; }
-.now-source { margin: 0 8px; }
 .player button#volume-mute { min-width: 40px; min-height: 40px; }
 
 .playlist-heading { background-color: @hm_surface_container; padding: 18px; border-radius: 24px; }

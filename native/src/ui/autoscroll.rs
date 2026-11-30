@@ -94,6 +94,7 @@ pub(super) fn install(window: &impl IsA<gtk::Widget>) {
             if let Ok(scroll) = widget.clone().downcast::<gtk::ScrolledWindow>() {
                 let a = scroll.vadjustment();
                 if a.upper() - a.lower() > a.page_size() {
+                        let _ = scroll.activate_action("lyrics.stop-follow", None);
                     *state.borrow_mut() = Some(Session {
                         scroll,
                         origin: (x, y),

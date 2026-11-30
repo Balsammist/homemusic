@@ -122,7 +122,7 @@ fn draw_loading_indicator(
     }
     cr.translate(width / 2., height / 2.);
     cr.rotate(TAU * ((step.floor() + spring) / 4. + elapsed / 4.666));
-    cr.scale(shapes.scale, shapes.scale);
+    cr.scale(shapes.scale * 0.85, shapes.scale * 0.85);
     cr.translate(-(bounds[0] + bounds[2]) / 2., -(bounds[1] + bounds[3]) / 2.);
     if let Some(pair) = curves.first() {
         cr.move_to(interpolate(pair, 0), interpolate(pair, 1));
@@ -233,30 +233,44 @@ thread_local! {
         progress: 0, volume: 1, amplitude: 4., wavelength: 32., wave_speed: 28.,
     });
     static PHASE: Cell<f64> = const { Cell::new(0.) };
+    static WAVE_LEVEL: Cell<f64> = const { Cell::new(0.) };
 }
 
-pub(super) fn repaint_wave(ui: &Ui, moving: bool, frame: i64) {
+pub(super) fn repaint_wave(ui: &Ui, moving: bool, frame: i64) -> bool {
     let options = BARS.get();
-    if !moving
-        || !motion::enabled(ui.motion_mode.get())
-        || options.wave_speed == 0.
-        || (options.progress != 2 && options.volume != 2)
-    {
-        ui.wave_frame.set(None);
-        return;
-    }
-    let Some(previous) = ui.wave_frame.replace(Some(frame)) else {
-        return;
+    let animate = motion::enabled(ui.motion_mode.get());
+    let target = if moving && animate && options.progress == 2 {
+        1.
+    } else {
+        0.
     };
-    PHASE.set(
-        (PHASE.get()
-            + options.wave_speed * ((frame - previous) as f64 / 1_000_000.).clamp(0., 0.05))
-            % options.wavelength,
-    );
+    let phase_moves = moving
+        && animate
+        && options.wave_speed > 0.
+        && (options.progress == 2 || options.volume == 2);
+    let current = WAVE_LEVEL.get();
+    if !phase_moves && current == target {
+        ui.wave_frame.set(None);
+        return false;
+    }
+    let delta = ui.wave_frame.replace(Some(frame)).map_or(0., |previous| {
+        ((frame - previous) as f64 / 1_000_000.).clamp(0., 0.05)
+    });
+    let remaining = target - current;
+    let level = if animate {
+        current + remaining.signum() * remaining.abs().min(delta / 0.18)
+    } else {
+        target
+    };
+    WAVE_LEVEL.set(level);
+    if phase_moves {
+        PHASE.set((PHASE.get() + options.wave_speed * delta) % options.wavelength);
+    }
     if options.progress == 2 {
         ui.timeline.canvas.queue_draw();
     }
     if options.volume == 2
+        && phase_moves
         && let Some(canvas) = ui
             .volume_control
             .parent()
@@ -265,6 +279,7 @@ pub(super) fn repaint_wave(ui: &Ui, moving: bool, frame: i64) {
     {
         canvas.queue_draw();
     }
+    phase_moves || level != target
 }
 
 pub(super) fn progress_preview(bar: Bar) -> gtk::DrawingArea {
@@ -312,7 +327,7 @@ fn preview_animated(widget: &gtk::DrawingArea, bar: Bar) -> bool {
 
 pub(super) fn test_state() -> Value {
     let bars = BARS.get();
-    json!({"progress":bars.progress, "volume":bars.volume, "phase":PHASE.get()})
+    json!({"progress":bars.progress, "volume":bars.volume, "phase":PHASE.get(), "wave_level": WAVE_LEVEL.get()})
 }
 
 pub(super) fn fraction(painter: &gtk::DrawingArea, input: &gtk::Scale, x: f64) -> f64 {
@@ -372,7 +387,7 @@ fn draw_progress(
         )
     };
     let thickness: f64 = match style {
-        1 if matches!(bar, Bar::Volume) => 6.,
+        1 if matches!(bar, Bar::Volume) => 2.,
         1 | 2 => 4.,
         3 => 24.,
         _ => 16.,
@@ -399,13 +414,23 @@ fn draw_progress(
             } else {
                 PHASE.get()
             };
-            let steps = (length / 2.5).ceil().clamp(1., 800.) as u32;
+            let amplitude =
+                if matches!(bar, Bar::Progress) && !canvas.has_css_class("slider-preview") {
+                    options.amplitude * WAVE_LEVEL.get()
+                } else {
+                    options.amplitude
+                };
+            let steps = if amplitude == 0. {
+                1
+            } else {
+                (length / 2.5).ceil().clamp(1., 800.) as u32
+            };
             for step in 1..=steps {
                 let d = length * f64::from(step) / f64::from(steps);
                 let envelope = (d.min(length - d) / 6.).clamp(0., 1.);
                 cr.line_to(
                     track_start + thickness / 2. + d,
-                    y + options.amplitude
+                    y + amplitude
                         * envelope
                         * ((d - phase) * std::f64::consts::TAU / options.wavelength).sin(),
                 );
@@ -434,9 +459,12 @@ fn draw_progress(
         track_segment(cr, x - 7., x + 7., y, h as f64, 6., 6.);
     }
     tint(active);
-    let handle_height = if thin_volume {
-        12.
-    } else if style == 1 || style == 2 {
+    if thin_volume {
+        cr.arc(x, y, 4., 0., std::f64::consts::TAU);
+        let _ = cr.fill();
+        return;
+    }
+    let handle_height = if style == 1 || style == 2 {
         24.
     } else {
         f64::from(h.min(SLIDER_HEIGHT))
@@ -491,6 +519,16 @@ pub(super) fn volume(scale: &gtk::Scale) -> gtk::Overlay {
     let drag = gtk::GestureDrag::new();
     drag.set_button(1);
     drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let input = scale.downgrade();
+    wheel.connect_scroll(move |_, _, dy| {
+        if let Some(scale) = input.upgrade() {
+            scale.set_value(scale.value() - dy * 2.);
+        }
+        glib::Propagation::Stop
+    });
+    root.add_controller(wheel);
     let weak = scale.downgrade();
     let painter = canvas.downgrade();
     drag.connect_drag_begin(move |g, x, _| {

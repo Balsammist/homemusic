@@ -1,6 +1,9 @@
 use super::*;
 impl Ui {
     pub(super) fn history_step(self: &Rc<Self>, direction: isize) {
+        if direction < 0 && viewer::close_inline() {
+            return;
+        }
         let target = self.history_index.get() as isize + direction;
         if target < 0 {
             return;
@@ -335,12 +338,7 @@ impl Ui {
         }
     }
     pub(super) fn create_playlist(self: &Rc<Self>) {
-        let dialog = gtk::Window::builder()
-            .transient_for(&self.window)
-            .modal(true)
-            .title("Новый плейлист")
-            .default_width(360)
-            .build();
+        let dialog = viewer::Reader::new(&self.window, "Новый плейлист", (360, 220));
         let content = vbox(16);
         content.set_margin_top(20);
         content.set_margin_bottom(20);
@@ -352,7 +350,7 @@ impl Ui {
         content.append(&entry);
         let create = button("Создать", None, "primary");
         content.append(&create);
-        mount_dialog(&dialog, &content);
+        dialog.panel(&content, Some(entry.upcast_ref()));
         let u = self.clone();
         let d = dialog.clone();
         create.connect_clicked(move |_| {
@@ -368,7 +366,6 @@ impl Ui {
                 d.close();
             }
         });
-        dialog.present();
     }
     pub(super) fn context_menu(
         self: &Rc<Self>,

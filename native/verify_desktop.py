@@ -417,16 +417,18 @@ def run(output):
             album = first.until(lambda s: s['items'] == 6 and s['subtitle'].startswith('Fixture Artist'))
             album = first.until(lambda s: s['page_cover_rect'])
             display.pointer(album, album['page_cover_rect'], 0)
-            first.until(lambda s: (s.get('cover_viewer') or {}).get('image'))
+            first.until(lambda s: (s.get('cover_viewer') or {}).get('image') and s['reader_inline'])
             first.rpc('fixture_click_settings', widget='cover-rotate-right')
             first.until(lambda s: abs((s.get('cover_viewer') or {}).get('angle', 0) - 1.5708) < .01)
             first.rpc('fixture_click_settings', widget='cover-zoom-in')
             first.until(lambda s: s['cover_viewer']['zoom'] == 1.25)
             first.rpc('fixture_click_settings', widget='cover-reset')
             first.until(lambda s: s['cover_viewer']['angle'] == 0 and s['cover_viewer']['zoom'] == 1)
+            first.rpc('fixture_click_settings', widget='reader-detach')
+            first.until(lambda s: not s['reader_inline'] and s['cover_viewer']['image'])
             first.rpc('close_dialogs')
             first.until(lambda s: not s['cover_viewer'])
-            checks.append('album_cover_pointer_opens_viewer_with_rotation_zoom_and_reset')
+            checks.append('album_cover_pointer_opens_inline_viewer_with_rotation_zoom_reset_and_detach')
             display.pointer(album, album['subtitle_rect'], 0)
             artist = first.until(lambda s: s['artist_visible'] and s['artist_more_rect'])
             expanded = first.until(lambda s: s['navigation_motion']['progress'] is None)['navigation_motion']
@@ -677,7 +679,7 @@ def run(output):
             first.until(lambda state: not state['details'] and not state['chrome']['panel_button_active'])
             display.click_panel(first.rpc())
             first.until(lambda state: state['details'] and state['panel_tab'] == 'history')
-            checks.append('physical_footer_click_still_activates_outside_resize_edges')
+            checks.append('physical_header_click_still_activates_outside_resize_edges')
             checks.append('single_panel_button_tracks_tab_and_toggles_last_section')
             first.until(lambda state: state['chrome']['panel_opacity'] >= .99)
             compact = first.rpc()['chrome']
@@ -805,8 +807,8 @@ def run(output):
             (folders[0]/'lyrics.lrc').write_text(
                 '[00:00.00]Lyrics by: Fixture Credits\n'
                 '[00:00.00]<00:00.00>Saved <00:01.00>fixture <00:02.00>lyrics<00:03.00>\n'
-                '[00:04.00]Second offline line\n[00:06.00]Third line\n'
-                '[00:09.00]Fourth line\n[00:12.00]Fifth line\n')
+                '[00:13.00]Second offline line\n[00:15.00]Third line\n'
+                '[00:19.00]Fourth line\n[00:22.00]Fifth line\n')
             second.rpc('play', index=0)
             second.until(lambda s: s['playing'] and s['duration'] >= 4
                          and s['player_live_lyrics_visible'])
@@ -814,17 +816,24 @@ def run(output):
             second.rpc('seek', position=3.5)
             second.until(lambda s: s['paused'] and abs(s['position'] - 3.5) < .15)
             assert second.rpc()['player_live_lyrics_visible'], 'preview disappeared between phrases'
+            assert second.rpc()['now_lyrics']['state'] == 'line'
+            second.rpc('seek', position=6.)
             gap = second.until(lambda s: s['now_lyrics']['state'] == 'gap')
             assert not gap['now_lyrics']['animation_running'], gap['now_lyrics']
             second.rpc('seek', position=.55)
             second.until(lambda s: s['paused'] and abs(s['position'] - .55) < .15)
             (folders[0]/'lyrics.lrc').unlink()
             second.rpc('details_index',index=0)
-            second.until(lambda s:s.get('lyrics') and s['lyrics']['synced']
+            second.until(lambda s:s['reader_inline'] and s.get('lyrics') and s['lyrics']['synced']
                          and s['lyrics']['line_count'] == 5 and s['lyrics'].get('label_alignment') == .5)
             second.until(lambda s: s['lyrics'].get('active_index') == 0
                          and s['lyrics'].get('max_blur', 0) > 1 and s['player_live_lyrics_visible']
                          and 0 < s['lyrics'].get('highlight_glyph', 0) < len('Saved '))
+            assert not second.rpc()['lyrics']['follow']
+            second.rpc('fixture_click_settings', widget='lyrics-sync')
+            second.until(lambda s: s['lyrics']['follow'])
+            second.rpc('fixture_click_settings', widget='lyrics-sync')
+            second.until(lambda s: not s['lyrics']['follow'])
             second.rpc('seek', position=1.65)
             second.until(lambda s: s['lyrics'].get('highlight_glyph', 0) > len('Saved '))
             second.rpc('close_dialogs')
@@ -878,9 +887,9 @@ def run(output):
             assert moving['preview_motion'][0] < .8 and moving['preview_motion'][1] > 16, moving['preview_motion']
             first.until(lambda s: s['preview_motion'] == [1., 0.])
             moving = first.rpc('fixture_select_settings', widget='settings-sections', index=1)
-            assert moving['settings_container']['progress'] is not None, moving['settings_container']
+            assert moving['settings_container']['lateral'], moving['settings_container']
             completed = first.until(lambda s: s['settings_container']['progress'] is None)['settings_container']
-            assert completed['container'][2] > completed['origin'][2] * 1.5, completed
+            assert completed['frame_gaps_us'], completed
             first.rpc('fixture_select_settings', widget='settings-sections', index=0)
             first.rpc('fixture_select_settings', widget='pref-motion_mode', index=0)
             stationary = first.rpc('fixture_click_settings', widget='motion-preview-replay')
@@ -944,6 +953,7 @@ def run(output):
             assert first.rpc()['bars']['phase'] == frozen
             if was_paused:
                 first.rpc('pause')
+                first.until(lambda s: s['bars']['wave_level'] == 0.)
             checks.append('both_wave_bars_use_live_custom_shape_and_configurable_motion')
             first.rpc('fixture_select_settings', widget='pref-palette_source', index=2)
             art_theme = first.until(lambda s: s['primary'] != original_primary and s['primary'] != changed['primary'])
@@ -1072,6 +1082,7 @@ def run(output):
             stationary = first.rpc('navigate', page=route, cached=True)
             assert stationary['navigation_motion']['progress'] is None, stationary['navigation_motion']
             checks.append('full_hd_navigation_frames_section_detail_and_reduced_motion')
+            first.rpc('motion', mode=2)
             first.rpc('preferences')
             first.rpc('fixture_select_settings', widget='settings-sections', index=0)
             first.rpc('fixture_select_settings', widget='pref-queue_layout', index=1)
@@ -1089,13 +1100,23 @@ def run(output):
             display.pointer(groups, groups['queue_clear_rect'], 0)
             first.until(lambda s: s['queue'] == 6 and s['user_queue_end'] == 0)
             checks.append('grouped_queue_separates_source_and_clears_manual_via_pointer')
-            first.rpc('motion', mode=2)
-            first.rpc('panel_tab', tab='now')
+            moving = first.rpc('panel_tab', tab='now')
+            assert moving['panel_motion']['lateral'], moving['panel_motion']
             panel = first.until(lambda s: s['panel_motion']['progress'] is None)['panel_motion']
-            assert panel['origin'] and panel['container'][2] > panel['origin'][2] * 1.5, panel
+            assert panel['frame_gaps_us'], panel
+            first.rpc('play_track', track={**TRACKS[0], 'album_title': None})
+            first.until(lambda s: s['now_album'] == {'text': 'Fixture Album', 'visible': True})
             first.rpc('play_track', track={**TRACKS[0], 'album_title': TRACKS[0]['title']})
             assert first.rpc()['now_album'] == {'text': TRACKS[0]['title'], 'visible': True}
-            checks.append('right_panel_container_and_equal_album_track_title')
+            checks.append('right_panel_lateral_and_equal_album_track_title')
+            if os.environ.get('HOMEMUSIC_VERIFY_SHARED_ART'):
+                first.rpc('play_track', track={**TRACKS[0], 'cover_url': '/fixture/cover.png?id=9001'})
+                ready = first.until(lambda s: s['now_has_cover'] and s['now_title_rect'] and s['now_title_rect'][2] > 0)
+                display.pointer(ready, ready['now_title_rect'], 0)
+                first.until(lambda s: s['shared_artwork_progress'] is not None)
+                captures.append(first.screenshot('shared-artwork-flight'))
+                first.until(lambda s: s['shared_artwork_progress'] is None and s['page'] == '/api/nd/albums/fixture-album')
+                checks.append('now_title_transfers_shared_album_artwork')
             first.close()
             snapshots = list((first.root/'collections').glob('*.json'))
             assert len(snapshots) == 2 and all(path.stat().st_mode & 0o077 == 0 for path in snapshots)

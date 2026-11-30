@@ -14,6 +14,9 @@ pub struct Player {
     failed: Cell<bool>,
     preroll: Cell<bool>,
     buffering: Cell<bool>,
+    spectrum: Option<gst::Element>,
+    band_levels: Cell<[f64; 7]>,
+    analysis_enabled: Cell<bool>,
 }
 impl Player {
     pub fn new() -> Result<Self, String> {
@@ -49,6 +52,16 @@ impl Player {
             }
             None
         });
+        let spectrum = gst::ElementFactory::make("spectrum")
+            .property("bands", 128u32)
+            .property("interval", 50_000_000u64)
+            .property("threshold", -80i32)
+            .property("post-messages", false)
+            .build()
+            .ok();
+        if let Some(spectrum) = spectrum.as_ref() {
+            pipeline.set_property("audio-filter", spectrum);
+        }
         let bus = pipeline.bus().ok_or("Нет шины GStreamer")?;
         Ok(Self {
             pipeline,
@@ -60,6 +73,9 @@ impl Player {
             failed: Cell::new(false),
             preroll: Cell::new(false),
             buffering: Cell::new(false),
+            spectrum,
+            band_levels: Cell::new([0.; 7]),
+            analysis_enabled: Cell::new(false),
         })
     }
     fn poll(&self) {
@@ -72,13 +88,33 @@ impl Player {
                 gst::MessageView::Buffering(progress) => {
                     self.buffering.set(progress.percent() < 100);
                 }
-                gst::MessageView::StateChanged(state) if message.src().is_some_and(|source| {
-                    source == self.pipeline.upcast_ref::<gst::Object>()
-                }) => {
+                gst::MessageView::StateChanged(state)
+                    if message.src().is_some_and(|source| {
+                        source == self.pipeline.upcast_ref::<gst::Object>()
+                    }) =>
+                {
                     if state.current() == gst::State::Playing
                         || (self.paused.get() && state.current() == gst::State::Paused)
                     {
                         self.preroll.set(false);
+                    }
+                }
+                gst::MessageView::Element(element) if self.analysis_enabled.get() => {
+                    if let Some(structure) = element.structure()
+                        && structure.name() == "spectrum"
+                        && let Ok(levels) = structure.get::<gst::List>("magnitude")
+                    {
+                        let ranges = [0..1, 1..2, 2..4, 4..7, 7..13, 13..23, 23..46];
+                        self.band_levels.set(ranges.map(|range| {
+                            let magnitude = levels
+                                .as_slice()
+                                .get(range)
+                                .unwrap_or(&[])
+                                .iter()
+                                .filter_map(|value| value.get::<f32>().ok())
+                                .fold(-80.0_f32, f32::max);
+                            ((f64::from(magnitude) + 62.) / 46.).clamp(0., 1.)
+                        }));
                     }
                 }
                 gst::MessageView::Error(e) => {
@@ -122,8 +158,19 @@ impl Player {
             _ => 0.,
         }
     }
+    pub fn spectrum(&self, enabled: bool) -> [f64; 7] {
+        if self.analysis_enabled.replace(enabled) != enabled {
+            self.band_levels.set([0.; 7]);
+            if let Some(spectrum) = self.spectrum.as_ref() {
+                spectrum.set_property("post-messages", enabled);
+            }
+        }
+        self.band_levels.get()
+    }
+
     pub fn position(&self) -> Option<f64> {
-        self.pipeline.query_position::<gst::ClockTime>()
+        self.pipeline
+            .query_position::<gst::ClockTime>()
             .map(|value| value.nseconds() as f64 / 1e9)
     }
     pub fn flag(&self, key: &str) -> bool {
@@ -152,6 +199,7 @@ impl Player {
         }
         let _ = self.pipeline.set_state(gst::State::Null);
         self.poll();
+        self.band_levels.set([0.; 7]);
         self.buffering.set(false);
         self.preroll.set(true);
         let (seconds, bytes) = match buffer {
@@ -159,14 +207,16 @@ impl Player {
             2 => (16, 4_194_304),
             _ => (8, 2_097_152),
         };
-        self.pipeline.set_property("buffer-duration", seconds * 1_000_000_000);
+        self.pipeline
+            .set_property("buffer-duration", seconds * 1_000_000_000);
         self.pipeline.set_property("buffer-size", bytes);
         *self.cookie.lock().unwrap() = cookie.into();
         self.pipeline.set_property("uri", url);
         self.ended.set(false);
         self.paused.set(paused);
         self.failed.set(false);
-        let loaded = self.pipeline
+        let loaded = self
+            .pipeline
             .set_state(if paused {
                 gst::State::Paused
             } else {

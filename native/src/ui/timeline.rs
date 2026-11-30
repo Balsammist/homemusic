@@ -160,17 +160,21 @@ impl Ui {
         let timeline = &self.timeline;
         let idle = self.player.flag("idle-active");
         let playing = !idle && !self.player.flag("pause");
-        material::repaint_wave(self, playing, glib::monotonic_time());
+        let wave_animating = material::repaint_wave(self, playing, glib::monotonic_time());
         let confirmed = if idle || self.restore_position.get().is_some() {
             None
         } else {
             self.player.position()
         };
         let position = timeline.sample(confirmed);
+        let duration = timeline.duration.get();
         if self.now_lyrics.widget().is_visible() {
             self.now_lyrics.update(position);
         }
-        let duration = timeline.duration.get();
+        self.now_lyrics.set_spectrum(
+            self.player.spectrum(self.now_lyrics.visualizing()),
+            duration,
+        );
         let target = (position / duration.max(0.001)).clamp(0., 1.);
         let next = if let Some((start, since)) = timeline.tween.get() {
             let mode = self.motion_mode.get();
@@ -205,7 +209,7 @@ impl Ui {
         }
         self.seek
             .set_sensitive(!idle && self.restore_position.get().is_none() && duration > 0.);
-        timeline.tween.get().is_some() || playing
+        timeline.tween.get().is_some() || playing || wave_animating
     }
 
     pub(super) fn show_timeline(self: &Rc<Self>) {

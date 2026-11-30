@@ -85,25 +85,25 @@ impl Ui {
         );
     }
     pub(super) fn source_dialog(self: &Rc<Self>, track: &Track) {
-        let window = gtk::Window::builder()
-            .transient_for(&self.window)
-            .title("Источники аудио")
-            .default_width(640)
-            .default_height(520)
-            .build();
+        let reader = viewer::Reader::new(&self.window, "Источники аудио", (640, 520));
         let root = vbox(12);
         root.set_margin_top(24);
         root.set_margin_bottom(24);
         root.set_margin_start(24);
         root.set_margin_end(24);
-        mount_dialog(&window, &root);
+        let header = hbox(8);
+        let heading = label("Источники аудио", "section-title");
+        heading.set_hexpand(true);
+        header.append(&heading);
+        let close = reader.controls(&header);
+        root.append(&header);
         let title=button(&track.title,None,"media-link section-title");title.set_halign(gtk::Align::Start);
-        let u=self.clone();let t=track.clone();let dialog=window.clone();title.connect_clicked(move |_|{dialog.close();u.open_album(&t);});root.append(&title);
+        let u=self.clone();let t=track.clone();let dialog=reader.clone();title.connect_clicked(move |_|{dialog.close();u.open_album(&t);});root.append(&title);
         let metadata=hbox(6);
         for (value,artist) in [(track.artist.as_str(),true),(track.album_title.as_deref().unwrap_or(""),false)] {
             if value.is_empty(){continue;}
             let link=button(value,None,"media-link muted");
-            let u=self.clone();let t=track.clone();let dialog=window.clone();link.connect_clicked(move |_|{dialog.close();if artist{u.open_artist(&t)}else{u.open_album(&t)}});metadata.append(&link);
+            let u=self.clone();let t=track.clone();let dialog=reader.clone();link.connect_clicked(move |_|{dialog.close();if artist{u.open_artist(&t)}else{u.open_album(&t)}});metadata.append(&link);
         }
         root.append(&metadata);
         let list = vbox(4);
@@ -126,7 +126,7 @@ impl Ui {
         });
         let u = self.clone();
         let original = track.clone();
-        let weak = window.downgrade();
+        let weak = Rc::downgrade(&reader);
         glib::spawn_future_local(async move {
             let Ok(result) = rx.recv().await else {
                 return;
@@ -186,7 +186,7 @@ impl Ui {
                 }
             }
         });
-        window.present();
+        reader.mount(&root, &close, || {});
     }
 }
 impl Ui {

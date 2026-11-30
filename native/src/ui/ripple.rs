@@ -1,15 +1,12 @@
-use gtk::{cairo, gdk, glib, graphene, prelude::*};
-use std::{
-    cell::RefCell,
-    f64::consts::{FRAC_PI_2, PI, TAU},
-    rc::Rc,
-};
+use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
+use std::cell::RefCell;
 
 const EXPAND_US: i64 = 280_000;
 const FADE_AFTER_US: i64 = 110_000;
 const FINISH_US: i64 = 340_000;
 
 thread_local! {
+    static SOURCE: RefCell<Option<(glib::WeakRef<gtk::Widget>, i64)>> = const { RefCell::new(None) };
     static TEST_PRESS: RefCell<serde_json::Value> = const { RefCell::new(serde_json::Value::Null) };
 }
 
@@ -20,7 +17,7 @@ pub(super) fn test_press() -> serde_json::Value {
 struct Ripple {
     bounds: graphene::Rect,
     point: graphene::Point,
-    clips: Vec<graphene::Rect>,
+    clip: graphene::Rect,
     color: gdk::RGBA,
     corners: f64,
     started: i64,
@@ -41,26 +38,105 @@ pub(super) fn dropdown(options: &[&str]) -> gtk::DropDown {
     control
 }
 
-/// One passive input observer and one paint layer per window or popover.
+pub(super) fn take_source(window: &gtk::ApplicationWindow) -> Option<gtk::Widget> {
+    let (widget, pressed) = SOURCE.with(|source| source.take())?;
+    let widget = widget.upgrade()?;
+    (glib::monotonic_time() - pressed <= 500_000
+        && widget
+            .root()
+            .and_downcast::<gtk::ApplicationWindow>()
+            .as_ref()
+            == Some(window))
+    .then_some(widget)
+}
+
+mod paint {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct RippleLayer {
+        pub(super) press: RefCell<Option<Ripple>>,
+        pub(super) last_paint: std::cell::Cell<Option<i64>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for RippleLayer {
+        const NAME: &'static str = "HomeMusicRippleLayer";
+        type Type = super::RippleLayer;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for RippleLayer {}
+    impl WidgetImpl for RippleLayer {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let current = self.press.borrow();
+            let Some(press) = current
+                .as_ref()
+                .filter(|_| animations_enabled(&*self.obj()))
+            else {
+                return;
+            };
+            let now = glib::monotonic_time();
+            let elapsed = now - press.started;
+            if elapsed >= FINISH_US {
+                return;
+            }
+            let progress = (elapsed as f32 / EXPAND_US as f32).clamp(0., 1.);
+            let (x, y) = (press.point.x(), press.point.y());
+            let r = &press.bounds;
+            let far_x = (x - r.x()).abs().max((r.x() + r.width() - x).abs());
+            let far_y = (y - r.y()).abs().max((r.y() + r.height() - y).abs());
+            let radius = 5. + far_x.hypot(far_y) * (1. - (1. - progress).powi(3));
+            let fade = ((elapsed - FADE_AFTER_US) as f32 / (FINISH_US - FADE_AFTER_US) as f32)
+                .clamp(0., 1.);
+            let mut color = press.color;
+            color.set_alpha(0.12 * (1. - fade));
+            let disk = graphene::Rect::new(x - radius, y - radius, radius * 2., radius * 2.);
+            snapshot.push_clip(&press.clip);
+            snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(
+                press.bounds,
+                press.corners as f32,
+            ));
+            snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(disk, radius));
+            snapshot.append_color(&color, &disk);
+            snapshot.pop();
+            snapshot.pop();
+            snapshot.pop();
+            if press.test {
+                let gap = self.last_paint.replace(Some(now)).map(|last| now - last);
+                TEST_PRESS.with(|state| {
+                    let mut state = state.borrow_mut();
+                    state["painted"] = serde_json::Value::Bool(true);
+                    if let Some(gap) = gap {
+                        if let Some(gaps) = state["frame_gaps_us"].as_array_mut() {
+                            gaps.push(gap.into());
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct RippleLayer(ObjectSubclass<paint::RippleLayer>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+/// One input observer per native surface. Only the clipped GSK node is damaged.
 pub(super) fn wrap(content: &impl IsA<gtk::Widget>) -> gtk::Overlay {
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(content));
-    let canvas = gtk::DrawingArea::new();
-    canvas.set_can_target(false);
-    canvas.set_accessible_role(gtk::AccessibleRole::Presentation);
-    overlay.add_overlay(&canvas);
-    overlay.set_clip_overlay(&canvas, true);
+    let layer: RippleLayer = glib::Object::new();
+    layer.set_can_target(false);
+    layer.set_accessible_role(gtk::AccessibleRole::Presentation);
+    overlay.add_overlay(&layer);
+    overlay.set_clip_overlay(&layer, true);
 
-    let ripple = Rc::new(RefCell::new(None::<Ripple>));
-    let draw_state = ripple.clone();
-    canvas.set_draw_func(move |canvas, cr, _, _| {
-        if let Some(press) = draw_state.borrow().as_ref() {
-            draw(canvas, cr, press);
-        }
-    });
     let clicks = gtk::EventControllerLegacy::new();
     clicks.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let weak_canvas = canvas.downgrade();
+    let weak_layer = layer.downgrade();
     clicks.connect_event(move |controller, event| {
         let primary = event
             .downcast_ref::<gdk::ButtonEvent>()
@@ -69,59 +145,73 @@ pub(super) fn wrap(content: &impl IsA<gtk::Widget>) -> gtk::Overlay {
                     && button.button() == gdk::BUTTON_PRIMARY
             });
         if (primary || event.event_type() == gdk::EventType::TouchBegin)
-            && let (Some(overlay), Some(canvas)) = (controller.widget(), weak_canvas.upgrade())
-            && animations_enabled(&overlay)
+            && let (Some(overlay), Some(layer)) = (controller.widget(), weak_layer.upgrade())
             && let Some((target, origin)) = press_target(&overlay, event)
-            && let (Some(bounds), Some(point)) = (
-                target.compute_bounds(&canvas),
-                target.compute_point(&canvas, &origin),
-            )
         {
-            let running = ripple.borrow().is_some();
-            let test = crate::config::test();
-            if test {
-                TEST_PRESS.with(|press| {
-                    let mut press = press.borrow_mut();
-                    let serial = press["serial"].as_u64().unwrap_or(0) + 1;
-                    *press = serde_json::json!({
-                        "serial": serial, "target": target.widget_name().as_str(),
-                        "x": origin.x(), "y": origin.y(), "width": target.width(),
-                        "painted": false,
-                    });
-                });
+            let started = glib::monotonic_time();
+            SOURCE.with(|source| source.replace(Some((target.downgrade(), started))));
+            if !animations_enabled(&overlay) {
+                return glib::Propagation::Proceed;
             }
-            let clips = std::iter::successors(target.parent(), gtk::Widget::parent)
+            let (Some(bounds), Some(point)) = (
+                target.compute_bounds(&layer),
+                target.compute_point(&layer, &origin),
+            ) else {
+                return glib::Propagation::Proceed;
+            };
+            let clip = std::iter::successors(target.parent(), gtk::Widget::parent)
                 .filter(|widget| {
                     widget.overflow() == gtk::Overflow::Hidden || widget.is::<gtk::ScrolledWindow>()
                 })
-                .filter_map(|widget| widget.compute_bounds(&canvas))
-                .collect();
-            ripple.replace(Some(Ripple {
-                bounds,
-                point,
-                clips,
-                color: target.color(),
-                corners: corner_radius(&target),
-                started: glib::monotonic_time(),
-                test,
-            }));
-            canvas.queue_draw();
+                .filter_map(|widget| widget.compute_bounds(&layer))
+                .try_fold(bounds, |clip, ancestor| clip.intersection(&ancestor));
+            let Some(clip) = clip else {
+                return glib::Propagation::Proceed;
+            };
+            let test = crate::config::test();
+            if test {
+                TEST_PRESS.with(|state| {
+                    let mut state = state.borrow_mut();
+                    let serial = state["serial"].as_u64().unwrap_or(0) + 1;
+                    *state = serde_json::json!({
+                        "serial": serial, "target": target.widget_name().as_str(),
+                        "x": origin.x(), "y": origin.y(), "width": target.width(),
+                        "painted": false, "frame_gaps_us": [],
+                    });
+                });
+            }
+            let running = layer
+                .imp()
+                .press
+                .replace(Some(Ripple {
+                    bounds,
+                    point,
+                    clip,
+                    color: target.color(),
+                    corners: corner_radius(&target),
+                    started,
+                    test,
+                }))
+                .is_some();
+            layer.imp().last_paint.set(None);
+            layer.queue_draw();
             if !running {
-                let ripple = ripple.clone();
-                canvas.add_tick_callback(move |canvas, _| {
+                layer.add_tick_callback(move |layer, _| {
                     let keep =
-                        ripple.borrow().as_ref().is_some_and(|press| {
+                        layer.imp().press.borrow().as_ref().is_some_and(|press| {
                             glib::monotonic_time() - press.started < FINISH_US
-                        }) && animations_enabled(canvas);
-                    canvas.queue_draw();
+                        }) && animations_enabled(layer);
+                    layer.queue_draw();
                     if keep {
                         glib::ControlFlow::Continue
                     } else {
-                        ripple.take();
+                        layer.imp().press.take();
                         glib::ControlFlow::Break
                     }
                 });
             }
+        } else if primary || event.event_type() == gdk::EventType::TouchBegin {
+            SOURCE.with(|source| source.take());
         }
         glib::Propagation::Proceed
     });
@@ -167,51 +257,6 @@ fn press_target(
     None
 }
 
-fn draw(canvas: &gtk::DrawingArea, cr: &cairo::Context, press: &Ripple) {
-    let elapsed = glib::monotonic_time() - press.started;
-    if elapsed >= FINISH_US || !animations_enabled(canvas) {
-        return;
-    }
-    let (x, y, width, height) = rect(&press.bounds);
-    let (cx, cy) = (f64::from(press.point.x()), f64::from(press.point.y()));
-    let progress = (elapsed as f64 / EXPAND_US as f64).clamp(0.0, 1.0);
-    let far_x = (cx - x).abs().max((x + width - cx).abs());
-    let far_y = (cy - y).abs().max((y + height - cy).abs());
-    let far = far_x.hypot(far_y);
-    let radius = 5.0 + far * (1.0 - (1.0 - progress).powi(3));
-    let fade =
-        ((elapsed - FADE_AFTER_US) as f64 / (FINISH_US - FADE_AFTER_US) as f64).clamp(0.0, 1.0);
-    if press.test {
-        TEST_PRESS.with(|state| state.borrow_mut()["painted"] = serde_json::Value::Bool(true));
-    }
-    let color = press.color;
-    let _ = cr.save();
-    for bounds in &press.clips {
-        let (x, y, width, height) = rect(bounds);
-        cr.rectangle(x, y, width, height);
-        cr.clip();
-    }
-    rounded_clip(cr, x, y, width, height, press.corners);
-    cr.set_source_rgba(
-        color.red().into(),
-        color.green().into(),
-        color.blue().into(),
-        0.10 * (1.0 - fade),
-    );
-    cr.arc(cx, cy, radius, 0.0, TAU);
-    let _ = cr.fill();
-    let _ = cr.restore();
-}
-
-fn rect(bounds: &graphene::Rect) -> (f64, f64, f64, f64) {
-    (
-        bounds.x().into(),
-        bounds.y().into(),
-        bounds.width().into(),
-        bounds.height().into(),
-    )
-}
-
 fn corner_radius(target: &gtk::Widget) -> f64 {
     if target.has_css_class("menu-item") {
         0.0
@@ -245,19 +290,4 @@ fn corner_radius(target: &gtk::Widget) -> f64 {
     } else {
         20.0
     }
-}
-
-fn rounded_clip(cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64, corners: f64) {
-    let r = corners.min(width.min(height) / 2.0);
-    if r <= 0.0 {
-        cr.rectangle(x, y, width, height);
-    } else {
-        cr.new_sub_path();
-        cr.arc(x + width - r, y + r, r, -FRAC_PI_2, 0.0);
-        cr.arc(x + width - r, y + height - r, r, 0.0, FRAC_PI_2);
-        cr.arc(x + r, y + height - r, r, FRAC_PI_2, PI);
-        cr.arc(x + r, y + r, r, PI, PI + FRAC_PI_2);
-        cr.close_path();
-    }
-    cr.clip();
 }

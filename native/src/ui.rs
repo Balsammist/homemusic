@@ -112,8 +112,11 @@ enum Event {
 struct Ui {
     window: gtk::ApplicationWindow,
     navigation_stage: motion::Stage,
-    navigation_anchor: Cell<Option<gtk::graphene::Point>>,
+    navigation_origin: RefCell<Option<motion::Origin>>,
+    history_origins: RefCell<VecDeque<(String, String, motion::Origin)>>,
+    panel_stage: motion::Stage,
     page_loading: Cell<bool>,
+    delayed_page: Cell<Option<u64>>,
     api: Api,
     net: Network,
     navigation: Network,
@@ -625,7 +628,10 @@ pub fn build(app: &gtk::Application, present: bool) {
     // Horizontal collapse must be configured even when initially hidden. The GTK
     // default vertical transition retains the child's full width when closed.
     panel_revealer.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
-    let (right_surface, right_handle, right_drag) = layout::resizable(&panel, false);
+    let panel_stage = motion::Stage::wrap(&panel);
+    panel_stage.add_css_class("panel-motion-stage");
+    panel_stage.set_vexpand(true);
+    let (right_surface, right_handle, right_drag) = layout::resizable(panel_stage.upcast_ref(), false);
     panel_revealer.set_child(Some(&right_surface));
     let right_width = read_pref("right_panel_width")
         .as_i64()
@@ -638,8 +644,6 @@ pub fn build(app: &gtk::Application, present: bool) {
     let panel_head = hbox(8);
     let panel_stack = gtk::Stack::new();
     panel_stack.set_vexpand(true);
-    panel_stack.set_transition_type(gtk::StackTransitionType::Crossfade);
-    panel_stack.set_transition_duration(250);
     let tabs = hbox(2);
     tabs.add_css_class("panel-tabs");
     tabs.set_hexpand(true);
@@ -717,10 +721,12 @@ pub fn build(app: &gtk::Application, present: bool) {
     title_line.append(&like_button);
     details_panel.append(&title_line);
     let now_artist = label("", "muted");
+    now_artist.set_visible(false);
     now_artist.set_wrap(true);
     now_artist.set_max_width_chars(24);
     details_panel.append(&now_artist);
     let now_album = label("", "small muted");
+    now_album.set_visible(false);
     now_album.set_wrap(true);
     now_album.set_max_width_chars(24);
     details_panel.append(&now_album);
@@ -906,8 +912,11 @@ pub fn build(app: &gtk::Application, present: bool) {
     let ui = Rc::new(Ui {
         window,
         navigation_stage,
-        navigation_anchor: Cell::new(None),
+        navigation_origin: RefCell::new(None),
+        history_origins: RefCell::new(VecDeque::new()),
+        panel_stage,
         page_loading: Cell::new(false),
+        delayed_page: Cell::new(None),
         api: Api::new(),
         net: Network::new(2),
         navigation: Network::new(2),
@@ -1786,13 +1795,29 @@ impl Ui {
     }
 
     fn navigate(self: &Rc<Self>, key: &str, refresh: bool) {
-        let anchor = self.navigation_anchor.take();
-        if self.page.borrow().as_str() != key && !self.page.borrow().is_empty() {
-            let movement = self.history_move.get();
+        let previous = self.page.borrow().clone();
+        let source = ripple::take_source(&self.window);
+        let movement = self.history_move.get();
+        let origin = self.navigation_origin.borrow_mut().take().or_else(|| {
+            if movement != 0 || key.starts_with("search:") || !motion::enabled(self.motion_mode.get()) {
+                return None;
+            }
+            source.as_ref().and_then(|widget| self.navigation_stage.origin(widget))
+        });
+        if previous != key && !previous.is_empty() {
+            let history_origin = || self.history_origins.borrow().iter().rev().find(|(from, to, _)| {
+                if movement < 0 { from == key && to == &previous } else { from == &previous && to == key }
+            }).map(|(_, _, origin)| origin.clone());
             let pattern = if movement != 0 {
-                motion::Transition::History(movement)
-            } else if key.starts_with('/') || key.starts_with("artist_tracks:") {
-                motion::Transition::Detail(anchor)
+                history_origin().map_or(motion::Transition::History(movement), |origin| {
+                    motion::Transition::Container(origin, movement < 0)
+                })
+            } else if let Some(origin) = origin {
+                let mut origins = self.history_origins.borrow_mut();
+                origins.retain(|(from, to, _)| from != &previous || to != key);
+                origins.push_back((previous.clone(), key.into(), origin.clone()));
+                if origins.len() > 4 { origins.pop_front(); }
+                motion::Transition::Container(origin, false)
             } else {
                 motion::Transition::Section
             };
@@ -1992,11 +2017,10 @@ impl Ui {
         self.request(key.into(), path.into(), vec![], None);
     }
 
-    fn navigate_from(self: &Rc<Self>, key: &str, title: &str, artwork: &gtk::Picture) {
-        self.navigation_anchor.set(artwork.compute_bounds(&self.navigation_stage)
-            .map(|rect| gtk::graphene::Point::new(
-                rect.x() + rect.width() / 2., rect.y() + rect.height() / 2.,
-            )));
+    fn navigate_from(self: &Rc<Self>, key: &str, title: &str, source: &gtk::Button, artwork: &gtk::Picture) {
+        if motion::enabled(self.motion_mode.get()) {
+            self.navigation_origin.replace(self.navigation_stage.origin(source));
+        }
         self.navigate(key, false);
         if self.page_loading.get() && key.starts_with("/api/") {
             self.title.set_text(title);
@@ -2373,12 +2397,16 @@ impl Ui {
         }
     }
     fn update_now(self: &Rc<Self>, t: &Track) {
+        self.now_lyrics.set_playing(false);
         self.now_lyrics.load(self, Some(t));
         self.now_title.set_text(&t.title);
         self.refresh_track_rows();
         self.now_artist.set_text(&t.artist);
-        self.now_album
-            .set_text(t.album_title.as_deref().unwrap_or(""));
+        let album = t.album_title.as_deref().map(str::trim).unwrap_or("");
+        self.now_album.set_text(album);
+        self.now_album.set_visible(!album.is_empty());
+        self.now_artist.set_visible(!t.artist.trim().is_empty());
+        self.source_label.set_text("");
         self.mini_title.set_text(&t.title);
         self.mini_artist.set_text(&t.artist);
         self.mini_album
@@ -2387,7 +2415,7 @@ impl Ui {
         self.now_picture.set_paintable(None::<&gdk::Texture>);
         self.now_picture.set_visible(false);
         self.mini_picture.set_paintable(None::<&gdk::Texture>);
-        self.now_symbol.set_visible(true);
+        self.now_symbol.set_opacity(1.);
         let cover = t.cover();
         self.load_cover(&cover, &self.now_picture);
         self.load_cover(&cover, &self.mini_picture);
@@ -2509,6 +2537,9 @@ impl Ui {
         let busy = self.resolving_pause.get().is_some()
             || self.wave_start_request.get() == Some(self.request.get())
             || self.player.loading();
+        if !requested_play || busy {
+            self.now_lyrics.set_playing(false);
+        }
         self.play_face.update(requested_play, busy);
         if requested_play {
             self.play_button.add_css_class("transport-playing");
@@ -2616,6 +2647,7 @@ impl Ui {
         let paused = self.player.flag("pause");
         let active = !paused && !self.player.flag("idle-active") && time > 0.;
         self.playing.set(active);
+        self.now_lyrics.set_playing(active && !self.player.loading());
         self.update_timeline_duration(dur);
         self.show_timeline();
         self.refresh_track_rows();
@@ -2887,6 +2919,18 @@ impl Ui {
                 if generation != self.request.get() {
                     return;
                 }
+                if self.page_loading.get() && self.page.borrow().as_str() == kind
+                    && self.navigation_stage.waiting_for_first_frame()
+                    && self.delayed_page.replace(Some(generation)) != Some(generation)
+                {
+                    let u = Rc::downgrade(self);
+                    self.navigation_stage.after_paint(move || {
+                        if let Some(u) = u.upgrade() && u.page_loading.get() {
+                            u.handle(Event::Page(generation, kind, result));
+                        }
+                    });
+                    return;
+                }
                 if self.wave_start_request.get() == Some(generation) {
                     self.wave_start_request.set(None);
                     self.update_play_control();
@@ -3073,6 +3117,12 @@ impl Ui {
                         }
                         for item in &mut items {
                             if let Item::Track(track) = item {
+                                if Self::is_album(&kind)
+                                    && track.album_title.as_deref().is_none_or(|title| title.trim().is_empty())
+                                {
+                                    track.album_title = v["title"].as_str().filter(|title| !title.trim().is_empty())
+                                        .map(str::to_owned);
+                                }
                                 track.liked = kind == "likes"
                                     || kind == "likes_play"
                                     || self.stars.borrow().contains(&track.reference)
@@ -3559,6 +3609,9 @@ impl Ui {
         if picture == &self.mini_picture && read_pref("palette_source").as_str() == Some("cover") {
             theme::update_cover(&self._theme, picture);
             self.timeline.canvas.queue_draw();
+        }
+        if picture == &self.now_picture {
+            self.now_symbol.set_opacity(0.);
         }
         if picture == &self.now_picture || picture == &self.mini_picture {
             motion::page(picture, self.motion_mode.get());
@@ -4418,6 +4471,14 @@ fn install_test_control(ui: &Rc<Ui>) {
             value["page_cover_rect"] = json!(named_test_bounds(&u.window.clone().upcast(), &u.window, "page-cover-preview"));
             value["settings_motion"] = json!(settings::test_widget("settings-pages").as_ref().map(motion::state));
             value["navigation_motion"] = u.navigation_stage.probe();
+            value["renderer"] = json!(u.window.renderer().map(|renderer| renderer.type_().name().to_string()));
+            value["panel_motion"] = u.panel_stage.probe();
+            value["settings_container"] = settings::test_widget("settings-motion-stage")
+                .and_downcast::<motion::Stage>().map(|stage| stage.probe()).unwrap_or(Value::Null);
+            let preview = u.now_lyrics.probe();
+            value["now_lyrics"] = json!({"state": preview.state, "label": preview.label,
+                 "animation_running": preview.animation_running});
+            value["now_album"] = json!({"text": u.now_album.text().as_str(), "visible": u.now_album.is_visible()});
             value["transport_face"] = json!({
                 "loading": u.play_button.has_css_class("buffering"),
                 "playing_shape": u.play_button.has_css_class("transport-playing"),

@@ -181,8 +181,9 @@ button:disabled, switch:disabled, scale:disabled { opacity: 0.38; }
   border-radius: 12px;
 }
 .player button.large-play.buffering {
-  background-color: @hm_secondary_container;
-  color: @hm_on_secondary_container;
+  background-color: @hm_primary_container;
+  color: @hm_on_primary_container;
+  border-radius: 24px;
 }
 .player button.flat { color: @hm_on_surface_variant; }
 .player button.flat:hover, .player button.flat.liked { color: @hm_primary; }
@@ -365,9 +366,10 @@ dropdown > button { color: @hm_on_surface; }
   background-color: mix(@hm_primary_container, @hm_on_primary_container, 0.12);
 }
 .player-play-tonal .player button.large-play.buffering {
-  color: @hm_on_secondary_container;
-  background-color: @hm_secondary_container;
+  color: @hm_on_primary_container;
+  background-color: @hm_primary_container;
 }
+.player-play-rect .player button.large-play.buffering { border-radius: 24px; }
 .rounded-artwork .playlist-heading picture, .rounded-artwork .album-heading picture { border-radius: 18px; }
 .square-artwork .playlist-heading picture, .square-artwork .album-heading picture { border-radius: 0; }
 
@@ -390,3 +392,5 @@ button.now-lyric-preview:hover { background: mix(@hm_secondary_container, @hm_on
 
 .cover-viewer-toolbar { padding: 0 8px 6px; }
 .artwork-link:focus-visible { outline: 2px solid @hm_primary; outline-offset: -3px; }
+
+.now-lyric-wave { color: @hm_primary; }

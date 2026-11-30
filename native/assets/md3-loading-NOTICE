@@ -1,0 +1,10 @@
+Geometry for the seven indeterminate loading indicator morphs.
+Copyright 2026 Kyra Labs
+Copyright The Android Open Source Project
+
+Generated from @kyralabs/m3e-shapes 1.8.0, which ports AndroidX
+MaterialShapes and AndroidX Graphics Shapes. Only matching curve coordinates
+and their scale are distributed here.
+https://www.npmjs.com/package/@kyralabs/m3e-shapes/v/1.8.0
+https://android.googlesource.com/platform/frameworks/support/+/19991f2c0858aadfcb442ce02b2c8e4743c96898/
+Licensed under Apache-2.0. See md3-loading-LICENSE.

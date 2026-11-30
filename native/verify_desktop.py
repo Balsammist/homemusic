@@ -263,7 +263,9 @@ class OwnedWaylandDisplay(VirtualDisplay):
         if not socket_path.is_relative_to(self.output.parent) or not socket_path.is_socket():
             raise RuntimeError('Expected an owned Wayland socket alongside benchmark output')
         os.environ.update(XDG_RUNTIME_DIR=str(socket_path.parent), WAYLAND_DISPLAY=socket_path.name,
-                          GDK_BACKEND='wayland', GSK_RENDERER='cairo', GDK_SCALE='1')
+                          GDK_BACKEND='wayland',
+                          GSK_RENDERER=os.environ.get('HOMEMUSIC_VERIFY_RENDERER', 'cairo'),
+                          GDK_SCALE='1')
         os.environ.pop('DISPLAY', None)
 
 
@@ -427,6 +429,16 @@ def run(output):
             checks.append('album_cover_pointer_opens_viewer_with_rotation_zoom_and_reset')
             display.pointer(album, album['subtitle_rect'], 0)
             artist = first.until(lambda s: s['artist_visible'] and s['artist_more_rect'])
+            expanded = first.until(lambda s: s['navigation_motion']['progress'] is None)['navigation_motion']
+            assert expanded['origin'] and expanded['container'], expanded
+            assert expanded['container'][2] > expanded['origin'][2] * 1.5, expanded
+            first.rpc('history_back')
+            collapsed = first.until(lambda s: s['items'] == 6 and s['navigation_motion']['progress'] is None)
+            restored = collapsed['navigation_motion']
+            assert restored['origin'] and abs(restored['container'][2] - restored['origin'][2]) < 4, restored
+            display.pointer(collapsed, collapsed['subtitle_rect'], 0)
+            artist = first.until(lambda s: s['artist_visible'] and s['artist_more_rect'])
+            checks.append('actual_hit_expands_container_and_history_collapses_to_origin')
             captures.append(first.screenshot('artist'))
             display.pointer(artist, artist['artist_more_rect'], 0)
             first.until(lambda s: s['page'].startswith('artist_tracks:') and s['items'] == 6)
@@ -802,6 +814,8 @@ def run(output):
             second.rpc('seek', position=3.5)
             second.until(lambda s: s['paused'] and abs(s['position'] - 3.5) < .15)
             assert second.rpc()['player_live_lyrics_visible'], 'preview disappeared between phrases'
+            gap = second.until(lambda s: s['now_lyrics']['state'] == 'gap')
+            assert not gap['now_lyrics']['animation_running'], gap['now_lyrics']
             second.rpc('seek', position=.55)
             second.until(lambda s: s['paused'] and abs(s['position'] - .55) < .15)
             (folders[0]/'lyrics.lrc').unlink()
@@ -864,8 +878,9 @@ def run(output):
             assert moving['preview_motion'][0] < .8 and moving['preview_motion'][1] > 16, moving['preview_motion']
             first.until(lambda s: s['preview_motion'] == [1., 0.])
             moving = first.rpc('fixture_select_settings', widget='settings-sections', index=1)
-            assert moving['settings_motion'][0] < .8 and moving['settings_motion'][1] > 16, moving['settings_motion']
-            first.until(lambda s: s['settings_motion'] == [1., 0.])
+            assert moving['settings_container']['progress'] is not None, moving['settings_container']
+            completed = first.until(lambda s: s['settings_container']['progress'] is None)['settings_container']
+            assert completed['container'][2] > completed['origin'][2] * 1.5, completed
             first.rpc('fixture_select_settings', widget='settings-sections', index=0)
             first.rpc('fixture_select_settings', widget='pref-motion_mode', index=0)
             stationary = first.rpc('fixture_click_settings', widget='motion-preview-replay')
@@ -909,6 +924,8 @@ def run(output):
             ripple = first.rpc()['ripple']
             assert ripple and ripple['serial'] > last and ripple['painted'], ripple
             assert ripple['target'] == 'settings-section-0' and ripple['x'] < w / 3, ripple
+            report['ripple_paint_intervals_us'] = ripple['frame_gaps_us']
+            assert len(ripple['frame_gaps_us']) >= 3, ripple
             checks.append('actual_pointer_press_draws_off_center_ripple_on_settings_tab')
             checks.append('all_player_seek_shapes_preserve_live_geometry_and_cover_fit_applies')
             first.rpc('fixture_select_settings', widget='pref-progress_style', index=2)
@@ -1072,6 +1089,13 @@ def run(output):
             display.pointer(groups, groups['queue_clear_rect'], 0)
             first.until(lambda s: s['queue'] == 6 and s['user_queue_end'] == 0)
             checks.append('grouped_queue_separates_source_and_clears_manual_via_pointer')
+            first.rpc('motion', mode=2)
+            first.rpc('panel_tab', tab='now')
+            panel = first.until(lambda s: s['panel_motion']['progress'] is None)['panel_motion']
+            assert panel['origin'] and panel['container'][2] > panel['origin'][2] * 1.5, panel
+            first.rpc('play_track', track={**TRACKS[0], 'album_title': TRACKS[0]['title']})
+            assert first.rpc()['now_album'] == {'text': TRACKS[0]['title'], 'visible': True}
+            checks.append('right_panel_container_and_equal_album_track_title')
             first.close()
             snapshots = list((first.root/'collections').glob('*.json'))
             assert len(snapshots) == 2 and all(path.stat().st_mode & 0o077 == 0 for path in snapshots)

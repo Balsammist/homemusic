@@ -51,6 +51,7 @@ mod spatial {
     #[derive(Default)]
     pub struct Surface {
         pub offset: Cell<f32>,
+        pub scale: Cell<Option<f32>>,
         pub generation: Cell<u64>,
     }
 
@@ -66,7 +67,12 @@ mod spatial {
     impl WidgetImpl for Surface {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             snapshot.save();
-            snapshot.translate(&graphene::Point::new(0., self.offset.get()));
+            let scale = self.scale.get().unwrap_or(1.);
+            let obj = self.obj();
+            let x = obj.width() as f32 * (1. - scale) / 2.;
+            let y = obj.height() as f32 * (1. - scale) / 2. + self.offset.get();
+            snapshot.translate(&graphene::Point::new(x, y));
+            snapshot.scale(scale, scale);
             self.parent_snapshot(snapshot);
             snapshot.restore();
         }
@@ -77,6 +83,14 @@ glib::wrapper! {
     pub struct Surface(ObjectSubclass<spatial::Surface>)
         @extends gtk::Widget, gtk::Box,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
+}
+
+impl Surface {
+    pub(super) fn set_pose(&self, scale: f32, offset: f32) {
+        self.imp().scale.set(Some(scale));
+        self.imp().offset.set(offset);
+        self.queue_draw();
+    }
 }
 
 pub(super) fn surface(child: &impl IsA<gtk::Widget>) -> Surface {

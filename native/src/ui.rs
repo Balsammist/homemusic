@@ -270,6 +270,7 @@ struct Ui {
     preview_wave: RefCell<Option<String>>,
     queue_panel: gtk::Box,
     queue_model: RefCell<Option<gio::ListStore>>,
+    queue_extra_rows: Cell<usize>,
     history_panel: gtk::Box,
     panel_stack: gtk::Stack,
     panel_tabs: Vec<(gtk::ToggleButton, String)>,
@@ -748,24 +749,24 @@ pub fn build(app: &gtk::Application, present: bool) {
     details_panel.append(&track_details);
     let now_byline = hbox(8);
     track_details.append(&now_byline);
-    let now_artist = label("", "muted");
+    let now_artist = label("", "now-byline-text");
     now_artist.set_visible(false);
     now_artist.set_single_line_mode(true);
     now_artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
     now_artist.set_max_width_chars(26);
-    now_artist.set_valign(gtk::Align::BaselineCenter);
+    now_artist.set_valign(gtk::Align::Center);
     now_byline.append(&now_artist);
     let now_separator = label("·", "muted now-metadata-divider");
     now_separator.set_visible(false);
-    now_separator.set_valign(gtk::Align::BaselineCenter);
+    now_separator.set_valign(gtk::Align::Center);
     now_byline.append(&now_separator);
-    let now_album = label("", "small muted");
+    let now_album = label("", "now-byline-text now-byline-album");
     now_album.set_widget_name("now-track-album");
     now_album.set_visible(false);
     now_album.set_single_line_mode(true);
     now_album.set_ellipsize(gtk::pango::EllipsizeMode::End);
     now_album.set_max_width_chars(18);
-    now_album.set_valign(gtk::Align::BaselineCenter);
+    now_album.set_valign(gtk::Align::Center);
     now_byline.append(&now_album);
     let now_lyrics = lyric_display::NowLyrics::new();
     details_panel.append(now_lyrics.widget());
@@ -773,14 +774,14 @@ pub fn build(app: &gtk::Application, present: bool) {
     source_label.set_single_line_mode(true);
     source_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     source_label.set_max_width_chars(15);
-    source_label.set_valign(gtk::Align::BaselineCenter);
+    source_label.set_valign(gtk::Align::Center);
     source_label.set_visible(false);
     let source_button = button("Источник аудио", None, "now-action");
-    let source_row = hbox(12);
+    let source_row = hbox(8);
     source_row.append(&symbol("audio-volume-high-symbolic"));
     let source_text = hbox(6);
     let source_title = label("Источник аудио", "");
-    source_title.set_valign(gtk::Align::BaselineCenter);
+    source_title.set_valign(gtk::Align::Center);
     source_text.append(&source_title);
     source_text.append(&source_label);
     source_row.append(&source_text);
@@ -1126,6 +1127,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         preview_wave: RefCell::new(None),
         queue_panel,
         queue_model: RefCell::new(None),
+        queue_extra_rows: Cell::new(0),
         history_panel,
         panel_stack,
         panel_tabs: panel_tabs
@@ -4810,6 +4812,7 @@ fn install_test_control(ui: &Rc<Ui>) {
             value["queue_rows"] =
                 json!(queue_positions(&u.queue_panel.clone().upcast(), &u.window));
             if u.queue_is_visible() {
+                u.queue_display_test_state(&mut value);
                 if let Some(clear) = settings::test_widget("queue-clear").filter(|w| w.is_mapped()) {
                     value["queue_clear_rect"] = json!(clear.compute_bounds(&u.window)
                         .map(|b| (b.x(), b.y(), b.width(), b.height())));

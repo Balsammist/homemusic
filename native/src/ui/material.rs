@@ -36,11 +36,11 @@ impl PanelFace {
             let bounce = (turn * 0.5).sin();
             track_segment_outline(cr, -8., -7., 8., 7.);
             let _ = cr.stroke();
-            let divider = -2.7 + 1.8 * bounce;
+            let divider = -2.7 + 1.4 * bounce;
             cr.move_to(divider, -6.6);
             cr.line_to(divider, 6.6);
             let _ = cr.stroke();
-            cr.translate(3.2 + 0.9 * bounce, 0.);
+            cr.translate(2.6 + 0.5 * bounce, 0.);
             cr.rotate(turn);
             cr.move_to(-1.5, -2.6);
             cr.line_to(1.1, 0.);

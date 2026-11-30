@@ -1,0 +1,1123 @@
+"""Owned GTK instances against an in-memory fixture, with bounded IPC waits."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import select
+import subprocess
+import sys
+import time
+import traceback
+
+from fixture_backend import backend, TRACKS
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def fingerprint(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+class VirtualDisplay:
+    """Private Broadway compositor and headless viewer; all sockets/profiles on /d."""
+    def __init__(self, output):
+        self.output = output
+        self.processes = []
+        self.logs = []
+        self.pointer_serial = 0
+
+    def start(self):
+        runtime = self.output/'runtime'
+        runtime.mkdir(mode=0o700)
+        os.environ.update(XDG_RUNTIME_DIR=str(runtime), GDK_BACKEND='broadway', BROADWAY_DISPLAY=':7', GSK_RENDERER='broadway')
+        with socket.socket() as reservation:
+            reservation.bind(('127.0.0.1', 0))
+            port = reservation.getsockname()[1]
+        log = (self.output/'broadway.log').open('w')
+        self.logs.append(log)
+        daemon = subprocess.Popen(['gtk4-broadwayd', '-a', '127.0.0.1', '-p', str(port), ':7'],
+                                  stdout=log, stderr=subprocess.STDOUT)
+        self.processes.append(daemon)
+        deadline = time.monotonic()+5
+        while not list(runtime.glob('broadway*.socket')):
+            if daemon.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError('Private Broadway display failed to start')
+            time.sleep(.1)
+        ready = self.output/'viewer-ready'
+        viewer_code = """
+import sys, select, json
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    context = p.chromium.launch_persistent_context(sys.argv[2], executable_path='/usr/bin/chromium',
+        headless=True, viewport={'width':2048,'height':1200},
+        proxy={'server':'http://127.0.0.1:2080','bypass':'127.0.0.1,localhost'},
+        args=['--disable-background-networking','--disable-component-update','--disable-sync'])
+    page = context.new_page()
+    page.on('console', lambda message: print(message.text, flush=True))
+    page.on('pageerror', lambda error: print(error.stack, flush=True))
+    page.goto(sys.argv[1], wait_until='networkidle', timeout=10000)
+    Path(sys.argv[3]).write_text('ready')
+    while True:
+        if not select.select([sys.stdin], [], [], 0)[0]:
+            page.wait_for_timeout(50)
+            continue
+        line = sys.stdin.readline()
+        if not line.strip():
+            break
+        command = json.loads(line)
+        try:
+            origin = page.evaluate('''size => {
+                for (const el of document.querySelectorAll('body *')) {
+                    const r = el.getBoundingClientRect();
+                    if (Math.abs(r.width-size[0])<2 && Math.abs(r.height-size[1])<2)
+                        return {x:r.x,y:r.y,id:el.id,tag:el.tagName};
+                }
+                throw new Error('Owned Broadway surface geometry not found');
+            }''', command['size'])
+            x,y = origin['x']+command['x'], origin['y']+command['y']
+            page.mouse.move(x,y)
+            if command.get('key_only'):
+                page.keyboard.press(command['key_only'])
+                Path(command['reply']).write_text(json.dumps({'ok':True}))
+                continue
+            if command.get('hover_only'):
+                page.wait_for_timeout(250)
+                page.screenshot(path=str(Path(command['reply']).with_suffix('.png')))
+                Path(command['reply']).write_text(json.dumps({'ok':True}))
+                continue
+            page.mouse.down(button=command.get("button","left"))
+            if command.get('release_before_move'): page.mouse.up(button=command.get("button","left"))
+            if command.get('frames'):
+                for step in range(1,9):
+                    page.mouse.move(x+command['dx']*step/8,y+command.get('dy',0)*step/8)
+                    if command.get('escape_during') and step==5: page.keyboard.press('Escape')
+                    page.wait_for_timeout(35)
+                    page.screenshot(path=str(Path(command['reply']).with_suffix(f'.frame-{step}.png')))
+            else:
+                page.mouse.move(x+command['dx'],y+command.get('dy',0),steps=12)
+            page.wait_for_timeout(command.get('hold_ms', 0))
+            if command.get("dy",0): page.screenshot(path=str(Path(command["reply"]).with_suffix(".drag.png")))
+            if not command.get('release_before_move'): page.mouse.up(button=command.get("button","left"))
+            page.screenshot(path=str(Path(command['reply']).with_suffix('.png')))
+            if command.get('frames'):
+                for step in range(1,5):
+                    page.wait_for_timeout(45)
+                    page.screenshot(path=str(Path(command['reply']).with_suffix(f'.after-{step}.png')))
+            if command.get('escape_after'): page.keyboard.press('Escape')
+            hit = page.evaluate('point => { const el = document.elementFromPoint(point[0], point[1]); return el ? {tag:el.tagName,id:el.id,cls:el.className} : null; }', [x,y])
+            answer = {'ok': True, 'origin':origin, 'hit':hit, 'position':[x,y]}
+        except Exception as error:
+            answer = {'error': str(error)}
+        Path(command['reply']).write_text(json.dumps(answer))
+    context.close()
+"""
+        log = (self.output/'viewer.log').open('w')
+        self.logs.append(log)
+        viewer = subprocess.Popen([os.environ.get('HOMEMUSIC_VERIFY_PYTHON') or sys.executable, '-B', '-c', viewer_code,
+                                   f'http://127.0.0.1:{port}', str(self.output/'browser-profile'), str(ready)],
+                                  stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+        self.processes.append(viewer)
+        deadline = time.monotonic()+30
+        while not ready.exists():
+            if viewer.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError('Private Broadway viewer failed to start')
+            time.sleep(.1)
+
+    def drag(self, state, side, dx):
+        rect = state['resize_handles'][0 if side == 'left' else 1]
+        assert rect and rect[2] >= 6, rect
+        self.pointer(state, rect, dx)
+
+    def click_panel(self, state):
+        self.pointer(state, state['panel_button_rect'], 0)
+
+    def pointer(self, state, rect, dx, hold_ms=0, dy=0, button="left", escape_after=False, release_before_move=False, key_only=None, hover_only=False, frames=False, escape_during=False):
+        self.pointer_serial += 1
+        reply = self.output/f'pointer-{self.pointer_serial}.json'
+        command = dict(size=[state['width'], state['height']], x=rect[0]+rect[2]/2,
+                       y=rect[1]+rect[3]/2, dx=dx, dy=dy, hold_ms=hold_ms, button=button, escape_after=escape_after, release_before_move=release_before_move, key_only=key_only, hover_only=hover_only, frames=frames, escape_during=escape_during, reply=str(reply))
+        viewer = self.processes[-1]
+        viewer.stdin.write((json.dumps(command)+'\n').encode())
+        viewer.stdin.flush()
+        deadline = time.monotonic()+12
+        while not reply.exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Owned pointer drag timed out')
+            time.sleep(.05)
+        answer = json.loads(reply.read_text())
+        assert answer.get('ok'), answer
+
+    def close(self):
+        for process in reversed(self.processes):
+            if process.poll() is None:
+                if process.stdin:
+                    try:
+                        process.stdin.write(b'\n')
+                        process.stdin.flush()
+                    except BrokenPipeError:
+                        pass
+                else:
+                    process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=3)
+            if process.stdin:
+                process.stdin.close()
+        for log in self.logs:
+            log.close()
+
+
+class NativeDisplay(VirtualDisplay):
+    """Use a private X server for the same pointer suite when Broadway is unstable."""
+
+    def start(self):
+        runtime = self.output / 'runtime'
+        runtime.mkdir(mode=0o700)
+        display = next(n for n in range(90, 110) if not Path(f'/tmp/.X11-unix/X{n}').exists())
+        log = (self.output / 'xvfb.log').open('w')
+        self.logs.append(log)
+        server = subprocess.Popen(
+            [os.environ['HOMEMUSIC_VERIFY_XVFB'], f':{display}', '-displayfd', '1',
+             '-nolisten', 'tcp', '-screen', '0', '2048x1200x24'],
+            stdout=subprocess.PIPE, stderr=log, text=True,
+        )
+        self.processes.append(server)
+        if not select.select([server.stdout], [], [], 10)[0] or server.stdout.readline().strip() != str(display):
+            raise RuntimeError('Owned X11 server did not start on the requested display')
+        os.environ.update(DISPLAY=f':{display}', GDK_BACKEND='x11', GSK_RENDERER='cairo',
+                          GDK_SCALE='1', XDG_RUNTIME_DIR=str(runtime))
+        if not os.environ.get('HOMEMUSIC_VERIFY_PRIVATE_BUS'):
+            os.environ.pop('DBUS_SESSION_BUS_ADDRESS', None)
+
+    def pointer(self, state, rect, dx, hold_ms=0, dy=0, button="left", escape_after=False,
+                release_before_move=False, key_only=None, hover_only=False, frames=False,
+                escape_during=False):
+        self.pointer_serial += 1
+        button = {'left': 1, 'middle': 2, 'right': 3}[button]
+
+        def run(*args):
+            return subprocess.check_output(['xdotool', *map(str, args)], text=True, timeout=5)
+
+        def capture(suffix=''):
+            path = self.output / f'pointer-{self.pointer_serial}{suffix}.png'
+            subprocess.run(['import', '-window', 'root', str(path)], check=True, timeout=8)
+
+        window = run('search', '--onlyvisible', '--pid', state['_pid']).splitlines()[0]
+        if run('getwindowfocus').strip() != window:
+            run('windowraise', window, 'windowfocus', window)
+        x, y, w, h = rect
+        x, y = x + w / 2, y + h / 2
+
+        def move(fraction):
+            run('mousemove', '--window', window, round(x + fraction * dx), round(y + fraction * dy))
+
+        move(0)
+        if key_only:
+            run('key', key_only)
+            return
+        if hover_only:
+            time.sleep(.25)
+            capture()
+            return
+        run('mousedown', button)
+        try:
+            if release_before_move:
+                run('mouseup', button)
+            for step in range(1, 9):
+                move(step / 8)
+                time.sleep(.035 if frames else .01)
+                if escape_during and step == 5:
+                    run('key', 'Escape')
+                if frames:
+                    capture(f'.frame-{step}')
+            time.sleep(hold_ms / 1000)
+            if dy:
+                capture('.drag')
+        finally:
+            run('mouseup', button)
+        capture()
+        if frames:
+            for step in range(1, 5):
+                time.sleep(.045)
+                capture(f'.after-{step}')
+        if escape_after:
+            run('key', 'Escape')
+
+    def close(self):
+        super().close()
+        for process in self.processes:
+            if process.stdout:
+                process.stdout.close()
+
+
+class OwnedWaylandDisplay(VirtualDisplay):
+    """Connect only to an owned compositor already started by the benchmark."""
+
+    def start(self):
+        socket_path = Path(os.environ['HOMEMUSIC_VERIFY_WAYLAND_SOCKET']).resolve()
+        if not socket_path.is_relative_to(self.output.parent) or not socket_path.is_socket():
+            raise RuntimeError('Expected an owned Wayland socket alongside benchmark output')
+        os.environ.update(XDG_RUNTIME_DIR=str(socket_path.parent), WAYLAND_DISPLAY=socket_path.name,
+                          GDK_BACKEND='wayland', GSK_RENDERER='cairo', GDK_SCALE='1')
+        os.environ.pop('DISPLAY', None)
+
+
+def test_display(output):
+    if os.environ.get('HOMEMUSIC_VERIFY_WAYLAND_SOCKET'):
+        return OwnedWaylandDisplay(output)
+    if os.environ.get('HOMEMUSIC_VERIFY_XVFB'):
+        return NativeDisplay(output)
+    return VirtualDisplay(output)
+
+
+class Instance:
+    def __init__(self, output, number, base, settings_seed=None, *, args=()):
+        self.root = output/f'instance-{number}'  # Native must create this fresh directory.
+        self.socket = self.root/'control.sock'
+        self.log = (output/f'instance-{number}.log').open('w')
+        env = dict(os.environ, HOMEMUSIC_TEST='1', HOMEMUSIC_TEST_ROOT=str(self.root),
+                   HOMEMUSIC_TEST_API=base, HOMEMUSIC_THEME=str(output/'theme.json'), GSK_RENDERER=os.environ.get('GSK_RENDERER', 'cairo'))
+        if settings_seed: env['HOMEMUSIC_TEST_SEED_SETTINGS'] = str(settings_seed)
+        self.app = subprocess.Popen([os.environ.get('HOMEMUSIC_VERIFY_BINARY',str(ROOT/'native/target/debug/homemusic-native')), *args],
+                                    env=env, stdout=self.log, stderr=subprocess.STDOUT)
+
+    def rpc(self, action='status', **kwargs):
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(3)
+            conn.connect(str(self.socket))
+            conn.sendall((json.dumps(dict(action=action, **kwargs))+'\n').encode())
+            with conn.makefile('rb') as stream:
+                data = stream.readline(2*1024*1024)
+            if not data:
+                raise RuntimeError('IPC closed')
+            state = json.loads(data)
+            state['_pid'] = self.app.pid
+            return state
+
+    def until(self, predicate, timeout=15):
+        deadline = time.monotonic()+timeout
+        last = None
+        while time.monotonic() < deadline:
+            if self.app.poll() is not None:
+                raise RuntimeError(f'Owned GUI exited with {self.app.returncode}')
+            try:
+                last = self.rpc()
+                if predicate(last):
+                    return last
+            except (OSError, ValueError):
+                pass
+            time.sleep(.1)
+        raise AssertionError(f'IPC condition timed out; last state: {last}')
+
+    def resize(self, width, height=820):
+        # GTK can clamp the first allocation to the old three-column minimum.
+        # Keep resizing while responsive revealers settle, like a continuous drag.
+        deadline = time.monotonic()+6
+        attempt = 0
+        while time.monotonic() < deadline:
+            self.rpc('size', width=width+(attempt % 2), height=height)
+            time.sleep(.25)
+            state = self.rpc()
+            if state['width'] == width and state['height'] == height:
+                return
+            attempt += 1
+        raise AssertionError(f'Owned GTK resize did not settle at {width}: {state["width"]}')
+
+    def assert_paused_stable(self):
+        self.until(lambda s: s['paused'])
+        time.sleep(.2)
+        position = self.rpc()['position']
+        deadline = time.monotonic()+.8
+        while time.monotonic() < deadline:
+            state = self.rpc()
+            assert state['paused'] and abs(state['position']-position) < .15, state
+            time.sleep(.1)
+
+    def screenshot(self, name):
+        time.sleep(.25)  # Allow GTK to paint after the asserted state transition.
+        result = self.rpc('screenshot', name=name)['screenshot']
+        for _ in range(4):
+            if result.get('error') != 'Window has no rendered content':
+                break
+            time.sleep(.25)
+            result = self.rpc('screenshot', name=name)['screenshot']
+        if 'error' in result:
+            raise AssertionError(result['error'])
+        path = Path(result['path'])
+        assert path.parent == self.root and path.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+        return str(path)
+
+    def close(self):
+        try:
+            if self.app.poll() is None:
+                try:
+                    self.rpc('quit')
+                except (OSError, ValueError, RuntimeError):
+                    pass
+                try:
+                    self.app.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    self.app.terminate()
+                    try:
+                        self.app.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.app.kill()
+                        self.app.wait(timeout=3)
+        finally:
+            self.log.close()
+
+
+def run(output):
+    output.mkdir()
+    (output/'theme.json').write_text(json.dumps({'primary': '#c3b4ff', 'on_primary': '#2d1761'}))
+    protected = [ROOT/'native/settings.json', ROOT/'native/source-pins.json', ROOT/'tmp/native-test.sock']
+    # Socket contents are not read; preserve its inode and timestamp instead.
+    def protected_state():
+        return [fingerprint(p) if p.suffix == '.json' else
+                ((p.stat().st_ino, p.stat().st_mtime_ns) if p.exists() else None) for p in protected]
+    before = protected_state()
+    instances, checks, captures = [], [], []
+    report = dict(status='failed', build_profile='release' if '/release/' in os.environ.get('HOMEMUSIC_VERIFY_BINARY','') else 'debug', audio='muted generated silence; audible playback not assessed')
+    requests = []
+    display = test_display(output)
+    try:
+        display.start()
+        with backend() as (fixture, base):
+            requests = fixture.requests
+            first = Instance(output, 1, base)
+            instances.append(first)
+            first.until(lambda s: s['title'] == 'Главная' and s['status'] == '')
+            first.rpc('close_panel')
+            first.until(lambda s: not s['details'] and s['content_right'] >= s['width']-16)
+            first.resize(960)
+            checks.append('startup_login_home')
+            checks.append('hidden_panel_releases_horizontal_space')
+            captures.append(first.screenshot('home'))
+            for page, count in [('library', 1), ('playlists', 2), ('/api/playlists/fixture-playlist', 6),
+                                ('/api/nd/albums/fixture-album', 6), ('likes', 6)]:
+                first.rpc('navigate', page=page)
+                state = first.until(lambda s: s['page'] == page and s['status'] == '' and s['items'] == count)
+                checks.append('navigate:'+page)
+                if page == '/api/nd/albums/fixture-album':
+                    assert state['collection_actions'] == dict(play=True, shuffle=False, playlist=False, album=True, jobs=False)
+                    captures.append(first.screenshot('album'))
+                elif page == '/api/playlists/fixture-playlist':
+                    assert state['collection_actions'] == dict(play=True, shuffle=True, playlist=True, album=False, jobs=False)
+            # Actual album subtitle pointer navigation used to hold a RefCell guard
+            # while navigate cleared that same metadata, terminating GTK.
+            first.resize(1920,1080)
+            first.rpc('navigate', page='/api/nd/albums/fixture-album')
+            album = first.until(lambda s: s['items'] == 6 and s['subtitle'].startswith('Fixture Artist'))
+            album = first.until(lambda s: s['page_cover_rect'])
+            display.pointer(album, album['page_cover_rect'], 0)
+            first.until(lambda s: (s.get('cover_viewer') or {}).get('image'))
+            first.rpc('fixture_click_settings', widget='cover-rotate-right')
+            first.until(lambda s: abs((s.get('cover_viewer') or {}).get('angle', 0) - 1.5708) < .01)
+            first.rpc('fixture_click_settings', widget='cover-zoom-in')
+            first.until(lambda s: s['cover_viewer']['zoom'] == 1.25)
+            first.rpc('fixture_click_settings', widget='cover-reset')
+            first.until(lambda s: s['cover_viewer']['angle'] == 0 and s['cover_viewer']['zoom'] == 1)
+            first.rpc('close_dialogs')
+            first.until(lambda s: not s['cover_viewer'])
+            checks.append('album_cover_pointer_opens_viewer_with_rotation_zoom_and_reset')
+            display.pointer(album, album['subtitle_rect'], 0)
+            artist = first.until(lambda s: s['artist_visible'] and s['artist_more_rect'])
+            captures.append(first.screenshot('artist'))
+            display.pointer(artist, artist['artist_more_rect'], 0)
+            first.until(lambda s: s['page'].startswith('artist_tracks:') and s['items'] == 6)
+            first.rpc('play', index=5)
+            first.until(lambda s: s['index'] == 5 and s['queue'] == 6)
+            first.rpc('pause')
+            first.rpc('navigate', page='/api/nd/artists/fixture-artist')
+            first.until(lambda s: s['artist_visible'])
+            checks.append('album_artist_pointer_navigation_and_full_normal_track_list')
+            for _ in range(3):
+                first.rpc('navigate', page='/api/nd/albums/fixture-album')
+                state = first.until(lambda s: not s['artist_visible'] and s['items'] == 6 and s['status']=='' and s['subtitle'].startswith('Fixture Artist')
+                                    and s.get('page_cover_rect') and s['page_cover_rect'][2] == 140)
+                display.pointer(state, state['subtitle_rect'], 0)
+                first.until(lambda s: s['artist_visible'])
+            checks.append('repeated_album_artist_and_direct_artist_navigation_stays_alive')
+            state = first.rpc()
+            volume = state['volume_rect']
+            assert volume[2] >= 100, volume
+            display.pointer(state, volume, 0, hold_ms=1000)
+            assert abs(first.rpc()['volume'] - 50) < 2, first.rpc()
+            display.pointer(first.rpc(), volume, volume[2], hold_ms=1000)
+            assert first.rpc()['volume'] >= 99, first.rpc()
+            display.pointer(first.rpc(), volume, -volume[2], hold_ms=1000)
+            assert first.rpc()['volume'] <= 1, first.rpc()
+            display.pointer(first.rpc(), volume, 0, hold_ms=1000)
+            midpoint = first.rpc()['volume']
+            time.sleep(.3)
+            assert abs(midpoint - 50) < 2 and abs(first.rpc()['volume'] - midpoint) < .01
+            checks.append('volume_absolute_stationary_drag_both_bounds_and_release_outside')
+            first.resize(960)
+            fixture.fail('/api/nd/liked', True)
+            first.rpc('navigate', page='likes')
+            first.until(lambda s: 'Не удалось' in s['status'])
+            captures.append(first.screenshot('backend-error'))
+            fixture.fail('/api/nd/liked', False)
+            first.rpc('navigate', page='likes')
+            first.until(lambda s: s['status'] == '' and s['items'] == 6)
+            checks.append('backend_failure_and_recovery')
+            first.rpc('filter_list', text='track 2')
+            assert first.rpc()['items'] == 1
+            first.rpc('filter_list', text='no matching track')
+            assert first.rpc()['items'] == 0
+            first.rpc('filter_list', text='')
+            assert first.rpc()['items'] == 6
+            first.rpc('sort_list', index=2)
+            first.rpc('navigate', page='/api/playlists/fixture-playlist')
+            first.until(lambda s: s['items'] == 6 and s['list_sort'] == 0)
+            first.rpc('navigate', page='likes')
+            first.until(lambda s: s['items'] == 6 and s['list_sort'] == 2)
+            first.rpc('sort_list', index=0)
+            first.rpc('navigate', page='library')
+            first.until(lambda s: s['artist_visible'] and s['items'] == 1)
+            first.rpc('collection_view', index=1)
+            first.until(lambda s: not s['artist_visible'] and s['collection_view'] == 1)
+            first.rpc('navigate', page='playlists')
+            first.until(lambda s: s['artist_visible'] and s['collection_view'] == 0)
+            first.rpc('navigate', page='library')
+            first.until(lambda s: not s['artist_visible'] and s['items'] == 1 and s['collection_view'] == 1)
+            first.rpc('collection_view', index=0)
+            first.rpc('navigate', page='likes')
+            first.until(lambda s: not s['artist_visible'] and s['items'] == 6 and s['status'] == '')
+            checks.append('current_list_filter_and_per_section_sort_and_view')
+
+            # Drive Play through its widget while the listen request is outstanding.
+            prior_resolves = sum(r['path'] == '/api/listen' for r in requests)
+            fixture.delays['/api/listen'] = 2
+            started = time.monotonic()
+            first.rpc('quick', kind='mix')
+            pending = first.until(lambda s: s['resolving'] and 'Находим' in s['status'])
+            assert pending['transport_face'] == {'loading': True, 'playing_shape': True}, pending['transport_face']
+            display.pointer(pending, pending['play_button_rect'], 0)
+            paused = first.until(lambda s: not s['resolving'] and s['paused'] and s['queue'] == 6)
+            assert paused['transport_face'] == {'loading': False, 'playing_shape': False}, paused['transport_face']
+            assert sum(r['path'] == '/api/listen' for r in requests) == prior_resolves + 1
+            fixture.delays.clear()
+            first.assert_paused_stable()
+            checks.append('play_press_during_resolve_pauses_without_duplicate_request')
+            report['resolve_pause_seconds'] = round(time.monotonic() - started, 3)
+
+            fixture.fail('/fixture/audio.wav', True)
+            first.rpc('quick', kind='mix')
+            failed = first.until(lambda s: 'Ошибка воспроизведения' in s['status'])
+            assert not failed['playing'] and failed['queue'] == 6
+            captures.append(first.screenshot('audio-error'))
+            fixture.fail('/fixture/audio.wav', False)
+            display.pointer(failed, failed['play_button_rect'], 0)
+            first.until(lambda s: s['playing'] and s['position'] > .5)
+            checks.append('play_retries_failed_audio_without_losing_queue')
+            first.rpc('quick', kind='mix')
+            first.until(lambda s: s['queue'] == 6 and s['playing'] and s['position'] > .5)
+            checks.append('fixture_decode_position_advances')
+            first.rpc('pause')
+            first.assert_paused_stable()
+            paused = first.rpc()
+            checks.append('pause_stops_position')
+            first.resize(1920,1080)
+            liked=first.until(lambda s:s['canonical_ref'] and s['mini_like_color']==s['primary'])
+            display.pointer(liked,liked['mini_title_rect'],0)
+            album=first.until(lambda s:s['page']=='/api/nd/albums/fixture-album' and s['items']==6 and s['status']=='')
+            checks.append('filled_player_heart_uses_accent_and_title_opens_album')
+            rect=album['main_list_rect'];row=[rect[0]+5,rect[1]+5,rect[2]-10,48]
+            display.pointer(album,row,180,dy=75,hold_ms=200,button='right')
+            retained=first.until(lambda s:s['context_origins']>0)
+            captures.append(first.screenshot('context-origin-hover'))
+            display.pointer(retained,row,0,key_only='Escape')
+            first.until(lambda s:s['context_origins']==0)
+            display.pointer(first.rpc(),row,0,key_only='Tab')
+            first.until(lambda s:s['keyboard_navigation'])
+            checks.append('context_origin_retained_until_escape_and_keyboard_focus')
+            first.resize(800)
+            first.rpc('panel_tab', tab='queue')
+            first.until(lambda s: s['panel_tab'] == 'queue' and not s['sidebar_open'] and s['sidebar_width'] <= 1
+                        and s['panel_width'] >= 260 and len(s['track_titles']) == 6
+                        and all(not row['ellipsized'] for row in s['track_titles']))
+            checks.append('narrow_queue_preserves_readable_track_titles')
+            # Positional duplicates and the user/source boundary update live.
+            first.rpc('enqueue', index=3)
+            first.rpc('enqueue', index=4)
+            first.rpc('enqueue', index=3)
+            first.rpc('enqueue', index=5, next=True)
+            q = first.rpc()
+            assert q['queue_refs'][1:5] == ['nd:fixture-6','nd:fixture-4','nd:fixture-5','nd:fixture-4'], q
+            assert q['user_queue_end'] == 4 and q['queue'] == 10, q
+            checks.append('user_queue_append_next_duplicates_live')
+            first.resize(1920,1080)
+            q = first.until(lambda s: len(s['queue_rows']) == 10)
+            assert all(row['height'] >= 64 and not row['title_link']
+                       and row['artist_link'] and not row['has_album'] for row in q['queue_rows']), q['queue_rows']
+            source = next(r for r in q['queue_rows'] if r['index']==2)
+            target = next(r for r in q['queue_rows'] if r['index']==6)
+            rect = [source['x']+8,source['y'],44,source['height']]
+            display.pointer(q,rect,0,dy=target['y']+2-source['y']-source['height']/2,hold_ms=200)
+            moved = q['queue_refs'].copy()
+            moved.insert(5,moved.pop(2))
+            first.until(lambda s:s['queue_refs']==moved and s['user_queue_end']==3)
+            first.rpc('queue_move',**{'from':5,'to':2})
+            first.until(lambda s:s['queue_refs']==q['queue_refs'] and s['user_queue_end']==4)
+            checks.append('physical_queue_insertion_across_boundary_reversible')
+            first.rpc('shuffle')
+            shuffled=first.rpc()
+            assert shuffled['queue_refs'][:5] == q['queue_refs'][:5], shuffled
+            first.rpc('shuffle')
+            assert first.rpc()['queue_refs']==q['queue_refs']
+            checks.append('shuffle_keeps_user_queue_and_duplicate_positions')
+            first.resize(800)
+
+            # Reset the source explicitly for the existing reorder regression.
+            first.rpc('quick', kind='mix')
+            first.until(lambda s: s['queue'] == 6 and s['index'] == 0)
+            first.rpc('pause')
+            paused = first.rpc()
+            old = paused['queue_refs']
+            first.rpc('queue_move', **{'from': 1, 'to': 3})
+            expected = old.copy()
+            expected.insert(2, expected.pop(1))
+            first.until(lambda s: s['queue_refs'] == expected)
+            checks.append('future_queue_reorder')
+            captures.append(first.screenshot('queue'))
+            first.rpc('close_panel')
+            first.until(lambda s: s['sidebar_open'] and s['library_active'] and not s['details']
+                        and s['panel_width'] <= 1 and s['content_right'] >= s['width']-16)
+            checks.append('close_queue_restores_library')
+            captures.append(first.screenshot('library-restored'))
+            first.rpc('panel_tab', tab='queue')
+            first.until(lambda s: not s['sidebar_open'] and s['sidebar_width'] <= 1)
+            first.rpc('library_toggle')
+            first.until(lambda s: s['sidebar_open'] and not s['details'] and s['panel_width'] <= 1)
+            checks.append('library_button_switches_from_queue')
+            first.rpc('library_toggle')
+            first.until(lambda s: not s['sidebar_open'] and not s['details'])
+            first.rpc('panel_tab', tab='queue')
+            first.until(lambda s: s['details'])
+            first.rpc('close_panel')
+            first.until(lambda s: not s['sidebar_open'] and not s['details'] and s['panel_width'] <= 1)
+            checks.append('explicitly_hidden_library_stays_hidden')
+            first.rpc('library_toggle')
+            first.until(lambda s: s['sidebar_open'])
+            first.rpc('panel_tab', tab='queue')
+            first.resize(1280)
+            first.until(lambda s: s['sidebar_open'] and s['details'] and s['sidebar_width'] >= 230
+                        and len(s['track_titles']) == 6 and all(not row['ellipsized'] for row in s['track_titles']))
+            captures.append(first.screenshot('queue-wide'))
+            checks.append('wide_window_shows_both_panels')
+            first.resize(800)
+            first.until(lambda s: not s['sidebar_open'] and s['sidebar_width'] <= 1 and s['details'])
+            checks.append('resize_back_to_narrow_keeps_requested_queue')
+            first.rpc('motion', mode=0)
+            first.rpc('close_panel')
+            first.until(lambda s: s['sidebar_open'] and not s['details'] and s['panel_width'] <= 1)
+            first.rpc('panel_tab', tab='queue')
+            first.until(lambda s: not s['sidebar_open'] and s['sidebar_width'] <= 1 and s['details'])
+            checks.append('panel_switching_with_motion_off')
+            first.rpc('motion', mode=1)
+            for tab in ['history', 'now', 'queue']:
+                first.rpc('panel_tab', tab=tab)
+                first.until(lambda s: s['panel_tab'] == tab)
+            checks.append('panel_tabs')
+            first.rpc('next')
+            first.until(lambda s: s['index'] == 1 and s['canonical_ref'] == expected[1] and s['playing'])
+            first.rpc('pause')
+            first.until(lambda s: s['paused'])
+            checks.append('next_uses_reordered_queue')
+            first.rpc('seek', position=10)
+            first.until(lambda s: abs(s['position']-10) < 1)
+            checks.append('fixture_seek')
+            listens = [x['query']['ref'][0] for x in requests if x['path'] == '/api/listen']
+            assert listens[-2:] == [TRACKS[0]['ref'], expected[1]], listens
+            checks.append('backend_resolves_expected_queue_identity')
+            first.resize(1440)
+            first.until(lambda state: state['sidebar_open'] and state['details'] and state['sidebar_width'] == 256 and state['panel_width'] == 296)
+            display.drag(first.rpc(), 'left', 64)
+            widened = first.until(lambda state: state['chrome']['sidebar_preferred'] == 304 and state['sidebar_width'] >= 300)
+            display.drag(first.rpc(), 'right', -56)
+            first.until(lambda state: state['chrome']['right_preferred'] == 336 and state['panel_width'] >= 332)
+            saved = json.loads((first.root/'settings.json').read_text())
+            assert saved['sidebar_width'] == 304 and saved['right_panel_width'] == 336, saved
+            checks.append('physical_pointer_drags_resize_both_sides_and_save_widths')
+            first.rpc('resize_panel', side='left', dx=-10000)
+            first.until(lambda state: state['chrome']['sidebar_preferred'] == 200)
+            first.rpc('resize_panel', side='right', dx=10000)
+            first.until(lambda state: state['chrome']['right_preferred'] == 240)
+            checks.append('resize_minimums_enforced')
+            first.rpc('resize_panel', side='left', dx=40)
+            first.rpc('resize_panel', side='right', dx=-40)
+            first.until(lambda state: state['chrome']['sidebar_preferred'] == 240 and state['chrome']['right_preferred'] == 280)
+            for tab, title in [('now', 'Сейчас играет'), ('queue', 'Очередь'), ('history', 'История')]:
+                first.rpc('panel_tab', tab=tab)
+                first.until(lambda state: state['chrome']['panel_button_active'] and title in state['chrome']['panel_button_tip'])
+                first.rpc('panel_toggle')
+                first.until(lambda state: not state['details'] and not state['chrome']['panel_button_active'])
+                first.rpc('panel_toggle')
+                first.until(lambda state: state['details'] and state['panel_tab'] == tab and state['chrome']['panel_button_active'])
+            first.until(lambda state: state['panel_width'] >= 280)
+            display.click_panel(first.rpc())
+            first.until(lambda state: not state['details'] and not state['chrome']['panel_button_active'])
+            display.click_panel(first.rpc())
+            first.until(lambda state: state['details'] and state['panel_tab'] == 'history')
+            checks.append('physical_footer_click_still_activates_outside_resize_edges')
+            checks.append('single_panel_button_tracks_tab_and_toggles_last_section')
+            first.until(lambda state: state['chrome']['panel_opacity'] >= .99)
+            compact = first.rpc()['chrome']
+            assert compact['top'] <= 64 and 90 <= compact['bottom'] <= 106 and compact['panel_button_height'] <= 40, compact
+            report['chrome_pixels'] = compact
+            checks.append('compact_top_and_bottom_bars')
+            first.resize(1920,1080)
+            first.rpc('navigate', page='home')
+            hd = first.until(lambda s: s['width'] == 1920 and s['height'] == 1080)
+            cover,text=hd['player_alignment']
+            assert abs(cover[1]+cover[3]/2-text[1]-text[3]/2) < 1.5, hd['player_alignment']
+            captures.append(first.screenshot('full-hd-home'))
+            first.rpc('navigate', page='likes')
+            first.until(lambda s: s['items'] == 6)
+            captures.append(first.screenshot('full-hd-library'))
+            first.rpc('panel_tab',tab='now')
+            captures.append(first.screenshot('full-hd-now'))
+            report['full_hd'] = {'client': [hd['width'],hd['height']], 'scale':1,
+                                 'backend':'X11 / Cairo' if isinstance(display, NativeDisplay) else 'Broadway'}
+            smaps = Path(f'/proc/{first.app.pid}/smaps_rollup').read_text()
+            report['client_memory_kib'] = {line.split(':')[0]:int(line.split()[1]) for line in smaps.splitlines() if line.startswith(('Rss:','Pss:'))}
+            report['client_memory_kib']['pid'] = first.app.pid
+            report['client_memory_kib']['scenario'] = report['build_profile']+' client after navigation/playback; backend/browser excluded'
+            report['full_hd_under_200mb'] = report['client_memory_kib']['Rss'] * 1024 < 200_000_000
+            stat = lambda: sum(int(v) for v in Path(f'/proc/{first.app.pid}/stat').read_text().split()[13:15])
+            cpu_start, wall_start = stat(), time.monotonic()
+            time.sleep(3)
+            report['client_idle_cpu_percent'] = round((stat()-cpu_start)/os.sysconf('SC_CLK_TCK')/(time.monotonic()-wall_start)*100,2)
+            checks.append('full_hd_actual_geometry_and_client_memory')
+            for mode in [2,0,1]:
+                first.rpc('motion',mode=mode)
+                for tab in ['queue','now','history','queue','now']:
+                    first.rpc('panel_tab',tab=tab)
+                first.until(lambda s:s['panel_tab']=='now' and s['chrome']['panel_opacity'] >= .99)
+                captures.append(first.screenshot(f'full-hd-rapid-motion-{mode}'))
+            checks.append('rapid_panel_switches_standard_expressive_reduced_motion')
+
+
+            captures.append(first.screenshot('resizable-panels'))
+            first.resize(800)
+            first.until(lambda state: not state['sidebar_open'] and state['sidebar_width'] <= 1)
+            first.rpc('resize_panel', side='right', dx=-10000)
+            narrow = first.until(lambda state: state['chrome']['right_preferred'] <= 312 and state['content_width'] >= 432 and all(not row['ellipsized'] for row in state['track_titles']))
+            report['narrow_resize_pixels'] = {key: narrow[key] for key in ['width', 'content_width', 'panel_width', 'sidebar_width']}
+            checks.append('resize_maximum_preserves_narrow_content')
+            captures.append(first.screenshot('compact-narrow'))
+            # A second independent instance must start while the first remains controllable.
+            second = Instance(output, 2, base)
+            instances.append(second)
+            second.until(lambda s: s['title'] == 'Главная' and s['status'] == '')
+            assert first.app.pid != second.app.pid
+            assert second.rpc()['queue'] == 0
+            assert first.rpc()['queue_refs'] == expected
+            assert first.socket.stat().st_ino != second.socket.stat().st_ino
+            checks.append('two_instances_have_independent_ipc_and_queue')
+            second.resize(1920,1080)
+            second.rpc('search',query='all')
+            second.until(lambda s:s['page']=='search:all' and s['items']==8 and s['status']=='')
+            second.until(lambda s:any(r['path']=='/fixture/cover.png' and r['query'].get('id')==['9000'] for r in requests))
+            assert second.rpc()['search_sections']
+            captures.append(second.screenshot('full-hd-sectioned-search'))
+            second.rpc('search_options',scope=0,kind=4)
+            second.until(lambda s:s['items']==1 and s['status']=='')
+            second.rpc('search_options',scope=1,kind=0)
+            second.until(lambda s:s['items']==2 and s['status']=='')
+            second.rpc('search_options',scope=2,kind=0)
+            second.until(lambda s:s['items']==2 and s['status']=='')
+            assert any(r['path']=='/api/search/providers' and r['query'].get('provider')==['reuploads'] for r in requests)
+            checks.append('search_catalog_types_library_provider_and_reupload_scopes')
+            second.rpc('search_options',scope=0,kind=0)
+            second.rpc('navigate',page='/api/playlists/large')
+            second.until(lambda s:s['items']==300 and s.get('list_scroll') and s['list_scroll'][1]>10000)
+            second.rpc('scroll_list',fraction=.5)
+            second.until(lambda s:s['list_scroll'][0]>5000 and s['covers_pending']==0 and any(r['path']=='/fixture/cover.png' and 130<int(r['query'].get('id',['0'])[0])<180 for r in requests))
+            captures.append(second.screenshot('full-hd-artwork-middle'))
+            start=second.rpc()
+            display.pointer(start,start['main_list_rect'],0,dy=140,hold_ms=700,button='middle',escape_after=True,release_before_move=True)
+            after=second.rpc()
+            assert after['list_scroll'][0] > start['list_scroll'][0]+10, (start['list_scroll'],after['list_scroll'])
+            time.sleep(.25)
+            assert abs(second.rpc()['list_scroll'][0]-after['list_scroll'][0])<2
+            checks.append('middle_click_autoscroll_release_motion_and_escape')
+            for fraction in [.95,.1,.7,.3,.99]:
+                second.rpc('scroll_list',fraction=fraction)
+                target=int(fraction*286)
+                second.until(lambda s:s['covers_pending']==0 and any(r['path']=='/fixture/cover.png' and abs(int(r['query'].get('id',['0'])[0])-target)<20 for r in requests))
+            assert second.rpc()['cover_cache_count'] <= 80
+            assert any(r['path']=='/fixture/cover.png' and int(r['query'].get('id',['0'])[0])>100 for r in requests)
+            smaps=Path(f'/proc/{second.app.pid}/smaps_rollup').read_text()
+            report['large_list_client_memory_kib']={line.split(':')[0]:int(line.split()[1]) for line in smaps.splitlines() if line.startswith(('Rss:','Pss:'))}
+            report['large_list_under_200mb'] = report['large_list_client_memory_kib']['Rss'] * 1024 < 200_000_000
+            saved_scroll = second.rpc()['list_scroll'][0]
+            second.rpc('navigate', page='home')
+            second.until(lambda s: s['page'] == 'home' and s['status'] == '')
+            second.rpc('history_back')
+            second.until(lambda s: s['page'] == '/api/playlists/large' and s['items'] == 300
+                         and abs(s['list_scroll'][0] - saved_scroll) < 60)
+            checks.append('large_list_direct_middle_artwork_cache_and_restore_anchor')
+            second.rpc('download_index',index=0)
+            second.until(lambda s:'часть дополнительных данных' in s['status'])
+            folders=list((second.root/'downloads').iterdir())
+            assert len(folders)==1 and (folders[0]/'track.json').exists() and (folders[0]/'cover.img').exists()
+            second.rpc('preferences')
+            second.rpc('fixture_select_settings', widget='settings-sections', index=7)
+            second.until(lambda s: s.get('settings-sections') == 7)
+            second.rpc('fixture_select_settings', widget='pref-lyrics_alignment', index=1)
+            second.rpc('fixture_select_settings', widget='pref-lyrics_size', index=2)
+            second.rpc('fixture_select_settings', widget='pref-lyrics_spacing', index=0)
+            second.rpc('fixture_toggle_setting', widget='pref-lyrics_follow', enabled=False)
+            second.rpc('fixture_select_settings', widget='pref-lyrics_animation', index=1)
+            second.rpc('fixture_select_settings', widget='pref-lyrics_animation', index=2)
+            second.rpc('fixture_select_settings', widget='pref-lyrics_word_animation', index=1)
+            second.rpc('fixture_select_settings', widget='pref-lyrics_provider_first', index=1)
+            second.rpc('fixture_toggle_setting', widget='pref-lyrics_in_player', enabled=False)
+            second.rpc('fixture_toggle_setting', widget='pref-lyrics_live_in_player', enabled=True)
+            second.rpc('fixture_toggle_setting', widget='pref-lyrics_soft_focus', enabled=True)
+            second.until(lambda s: not s['player_lyrics_visible'])
+            prefs = json.loads((second.root/'settings.json').read_text())
+            assert (prefs['lyrics_animation'], prefs['lyrics_provider_first']) == (2, 1)
+            assert prefs['lyrics_word_animation'] == 1
+            assert (prefs['lyrics_alignment'], prefs['lyrics_size'], prefs['lyrics_spacing'], prefs['lyrics_follow']) == (1, 2, 0, False)
+            captures.append(second.screenshot('settings-lyrics-center-large'))
+            second.rpc('history_back')
+            second.until(lambda s: s['page'] == '/api/playlists/large' and s['items'] == 300)
+            (folders[0]/'lyrics.lrc').write_text(
+                '[00:00.00]Lyrics by: Fixture Credits\n'
+                '[00:00.00]<00:00.00>Saved <00:01.00>fixture <00:02.00>lyrics<00:03.00>\n'
+                '[00:04.00]Second offline line\n[00:06.00]Third line\n'
+                '[00:09.00]Fourth line\n[00:12.00]Fifth line\n')
+            second.rpc('play', index=0)
+            second.until(lambda s: s['playing'] and s['duration'] >= 4
+                         and s['player_live_lyrics_visible'])
+            second.rpc('pause')
+            second.rpc('seek', position=3.5)
+            second.until(lambda s: s['paused'] and abs(s['position'] - 3.5) < .15)
+            assert second.rpc()['player_live_lyrics_visible'], 'preview disappeared between phrases'
+            second.rpc('seek', position=.55)
+            second.until(lambda s: s['paused'] and abs(s['position'] - .55) < .15)
+            (folders[0]/'lyrics.lrc').unlink()
+            second.rpc('details_index',index=0)
+            second.until(lambda s:s.get('lyrics') and s['lyrics']['synced']
+                         and s['lyrics']['line_count'] == 5 and s['lyrics'].get('label_alignment') == .5)
+            second.until(lambda s: s['lyrics'].get('active_index') == 0
+                         and s['lyrics'].get('max_blur', 0) > 1 and s['player_live_lyrics_visible']
+                         and 0 < s['lyrics'].get('highlight_glyph', 0) < len('Saved '))
+            second.rpc('seek', position=1.65)
+            second.until(lambda s: s['lyrics'].get('highlight_glyph', 0) > len('Saved '))
+            second.rpc('close_dialogs')
+            checks.append('settings_lyrics_font_spacing_and_alignment_reach_the_lyrics_view')
+            checks.append('now_playing_lyrics_preload_and_stay_visible_during_a_gap')
+            checks.append('word_timed_karaoke_tracks_audio_after_seek_and_first_provider_persists')
+            (folders[0]/'lyrics.txt').write_text('Saved plain lyrics\nSecond plain line\n')
+            second.rpc('details_index',index=0)
+            second.until(lambda s:s.get('lyrics') and not s['lyrics']['synced'] and s['lyrics']['line_count']==2)
+            second.rpc('close_dialogs')
+            checks.append('explicit_download_companions_partial_failure_and_saved_synced_and_plain_lyrics_offline')
+
+            second.rpc('clear_fixture_playback')
+            second.rpc('navigate',page='likes')
+            second.until(lambda s:s['items']==6)
+            second.rpc('toggle_play')
+            wave = second.until(lambda s:s['wave_id'] and s['queue'] >= 20 and s['playing'])
+            assert len(wave['queue_refs']) == len(set(wave['queue_refs'])), wave
+            second.rpc('pause')
+            second.rpc('seek',position=12)
+            second.until(lambda s:s['paused'] and abs(s['position']-12)<.5)
+            second.rpc('save_playback')
+            wave = second.rpc()
+            checks.append('empty_play_starts_wave_progressive_15_ahead_no_duplicates')
+            second.close()
+            third = Instance(output,3,base,second.root/'settings.json')
+            instances.append(third)
+            restored = third.until(lambda s:s['paused'] and s['wave_id']==wave['wave_id'] and abs(s['position']-12)<.5)
+            assert restored['queue_refs'] == wave['queue_refs'], restored
+            checks.append('fresh_process_restores_track_position_source_paused')
+            third.rpc('preferences')
+            third.rpc('fixture_select_settings', widget='settings-sections', index=1)
+            third.rpc('fixture_toggle_setting', widget='pref-restore_track_position', enabled=False)
+            third.rpc('fixture_select_settings', widget='settings-sections', index=6)
+            third.rpc('fixture_select_settings', widget='pref-startup_page', index=1)
+            third.close()
+            fourth = Instance(output, 4, base, third.root/'settings.json')
+            instances.append(fourth)
+            started = fourth.until(lambda s: s['page'] == 'library' and s['track'] and s['paused'] and s['duration'] > 1)
+            assert started['queue_refs'] == restored['queue_refs'] and started['position'] < .5, started
+            fourth.close()
+            checks.append('settings_startup_page_and_disable_position_restore_independently')
+            assert first.app.poll() is None and first.rpc()['queue_refs'] == expected
+            checks.append('closing_owned_instance_preserves_other')
+            first.resize(1920, 1080)
+            first.rpc('preferences')
+            settings = first.until(lambda s: s.get('settings-sections') == 0)
+            original_primary = settings['primary']
+            first.rpc('fixture_select_settings', widget='pref-motion_mode', index=2)
+            moving = first.rpc('fixture_click_settings', widget='motion-preview-replay')
+            assert moving['preview_motion'][0] < .8 and moving['preview_motion'][1] > 16, moving['preview_motion']
+            first.until(lambda s: s['preview_motion'] == [1., 0.])
+            moving = first.rpc('fixture_select_settings', widget='settings-sections', index=1)
+            assert moving['settings_motion'][0] < .8 and moving['settings_motion'][1] > 16, moving['settings_motion']
+            first.until(lambda s: s['settings_motion'] == [1., 0.])
+            first.rpc('fixture_select_settings', widget='settings-sections', index=0)
+            first.rpc('fixture_select_settings', widget='pref-motion_mode', index=0)
+            stationary = first.rpc('fixture_click_settings', widget='motion-preview-replay')
+            assert stationary['preview_motion'] == [1., 0.]
+            first.rpc('fixture_select_settings', widget='pref-motion_mode', index=1)
+            checks.append('expressive_settings_transition_and_preview_use_motion_and_honor_off')
+            first.rpc('fixture_select_settings', widget='pref-theme_mode', index=1)
+            first.until(lambda s: s.get('pref-theme_mode') == 1 and s['primary'] != original_primary)
+            captures.append(first.screenshot('settings-appearance-light'))
+            first.rpc('fixture_click_settings', widget='settings-reset')
+            first.until(lambda s: s.get('pref-theme_mode') == 0 and s['primary'] == original_primary)
+            first.rpc('fixture_select_settings', widget='pref-palette_source', index=1)
+            custom = first.until(lambda s: s['primary'] != original_primary)
+            first.rpc('fixture_text_setting', widget='palette-hex', text='#167D70')
+            changed = first.until(lambda s: s['primary'] != custom['primary'])
+            first.rpc('fixture_select_settings', widget='pref-palette_variant', index=3)
+            first.until(lambda s: s['primary'] != changed['primary'])
+            first.rpc('fixture_select_settings', widget='pref-progress_style', index=2)
+            first.rpc('fixture_select_settings', widget='pref-cover_style', index=1)
+            first.until(lambda s: {'progress-wave', 'rounded-artwork'} <= set(s.get('window_css_classes', [])))
+            prefs = json.loads((first.root/'settings.json').read_text())
+            assert (prefs['theme_seed'], prefs['palette_variant'], prefs['progress_style'], prefs['cover_style']) == ('#167D70', 3, 2, 1)
+            captures.append(first.screenshot('settings-seeded-palette-and-wave'))
+            player_geometry = first.rpc()['timeline_rect']
+            for variant in (0, 1, 2, 3):
+                first.rpc('fixture_select_settings', widget='pref-progress_style', index=variant)
+                first.rpc('fixture_select_settings', widget='pref-player_tone', index=variant % 3)
+                first.rpc('fixture_select_settings', widget='pref-player_button_shape', index=variant % 3)
+                state = first.rpc()
+                if variant:
+                    assert ('progress-line', 'progress-wave', 'md-slider')[variant - 1] in state['window_css_classes']
+                assert state['timeline_rect'] == player_geometry
+                captures.append(first.screenshot(f'player-style-{variant}'))
+            first.rpc('fixture_toggle_setting', widget='pref-player_cover_fit', enabled=False)
+            first.until(lambda s: not s['player_cover_fit'])
+            tab = first.rpc(probe_setting='settings-section-0')
+            display.pointer(tab, tab['setting_rect'], 0, hover_only=True)
+            last = (tab.get('ripple') or {}).get('serial', 0)
+            x, y, w, h = tab['setting_rect']
+            display.pointer(tab, [x + 7, y, 4, h], 0, frames=True)
+            ripple = first.rpc()['ripple']
+            assert ripple and ripple['serial'] > last and ripple['painted'], ripple
+            assert ripple['target'] == 'settings-section-0' and ripple['x'] < w / 3, ripple
+            checks.append('actual_pointer_press_draws_off_center_ripple_on_settings_tab')
+            checks.append('all_player_seek_shapes_preserve_live_geometry_and_cover_fit_applies')
+            first.rpc('fixture_select_settings', widget='pref-progress_style', index=2)
+            first.rpc('fixture_select_settings', widget='pref-volume_style', index=2)
+            first.rpc('fixture_select_settings', widget='pref-wave_height', index=2)
+            first.rpc('fixture_select_settings', widget='pref-wave_length', index=0)
+            first.rpc('fixture_select_settings', widget='pref-wave_speed', index=2)
+            both = first.until(lambda s: s['bars']['progress'] == s['bars']['volume'] == 2)
+            was_paused = both['paused']
+            if was_paused:
+                first.rpc('toggle_play')
+            first.until(lambda s: abs(s['bars']['phase'] - both['bars']['phase']) > .05)
+            first.rpc('fixture_select_settings', widget='pref-wave_speed', index=0)
+            frozen = first.rpc()['bars']['phase']
+            time.sleep(.12)
+            assert first.rpc()['bars']['phase'] == frozen
+            if was_paused:
+                first.rpc('pause')
+            checks.append('both_wave_bars_use_live_custom_shape_and_configurable_motion')
+            first.rpc('fixture_select_settings', widget='pref-palette_source', index=2)
+            art_theme = first.until(lambda s: s['primary'] != original_primary and s['primary'] != changed['primary'])
+            assert art_theme['player_cover_fit'] is False
+            first.rpc('fixture_select_settings', widget='pref-palette_source', index=0)
+            first.until(lambda s: s['primary'] == original_primary)
+            first.rpc('fixture_click_settings', widget='settings-reset')
+            first.until(lambda s: not {'progress-wave', 'rounded-artwork'} & set(s.get('window_css_classes', [])))
+            checks.append('settings_seed_color_palette_variants_and_live_progress_artwork_styles')
+            for section, name in enumerate(('appearance', 'playback', 'library', 'downloads', 'keyboard', 'connection', 'navigation', 'lyrics')):
+                first.rpc('fixture_select_settings', widget='settings-sections', index=section)
+                first.until(lambda s: s.get('settings-sections') == section)
+                captures.append(first.screenshot('settings-' + name))
+            checks.append('settings_sections_live_theme_and_scoped_reset')
+            first.rpc('fixture_search_settings', query='ГРОМКОСТЬ')
+            first.until(lambda _: first.rpc(probe_setting='pref-volume_limit')['setting_visible'])
+            assert not first.rpc(probe_setting='pref-theme_mode')['setting_visible']
+            first.rpc('fixture_value_setting', widget='pref-volume', value=100)
+            first.until(lambda s: s['volume'] == 100)
+            first.rpc('fixture_select_settings', widget='pref-volume_limit', index=3)
+            capped = first.until(lambda s: s['volume'] == 50)
+            display.pointer(capped, capped['volume_rect'], 0)
+            first.until(lambda s: abs(s['volume'] - 25) < 2)
+            first.rpc('fixture_select_settings', widget='settings-sections', index=1)
+            first.rpc('fixture_click_settings', widget='settings-reset')
+            first.until(lambda s: s['volume'] == 20)
+            checks.append('settings_search_across_sections_applies_and_resets_live_volume_cap')
+            first.rpc('fixture_select_settings', widget='settings-sections', index=5)
+            fixture.fail('/api/auth/login', True)
+            first.rpc('fixture_click_settings', widget='connection-retry')
+            first.until(lambda s: s.get('connection-status', '').startswith('Не удалось подключиться'))
+            fixture.fail('/api/auth/login', False)
+            first.rpc('fixture_click_settings', widget='connection-retry')
+            first.until(lambda s: s.get('connection-status', '').startswith('Сервер доступен'))
+            checks.append('settings_connection_failure_and_retry_in_place')
+
+            first.rpc('fixture_select_settings', widget='settings-sections', index=6)
+            first.rpc('fixture_select_settings', widget='pref-home_grid_columns', index=0)
+            first.rpc('navigate', page='home')
+            first.until(lambda s: s.get('home_mix_columns') == 2 and s.get('home_has_track_waves'))
+            first.rpc('preferences')
+            first.rpc('fixture_select_settings', widget='settings-sections', index=6)
+            first.rpc('fixture_toggle_setting', widget='pref-home_show_mixes', enabled=False)
+            first.rpc('fixture_toggle_setting', widget='pref-home_show_waves', enabled=False)
+            first.rpc('navigate', page='home')
+            first.until(lambda s: s['page'] == 'home' and not s.get('home_mix_columns') and not s.get('home_has_track_waves'))
+            checks.append('home_sections_and_mix_column_setting_apply_on_navigation')
+
+            first.rpc('navigate', page='downloads')
+            downloads = first.until(lambda s: s['items'] == 2 and s['collection_actions']['play'])
+            assert downloads['collection_actions'] == dict(play=True, shuffle=True, playlist=False, album=False, jobs=True)
+            captures.append(first.screenshot('downloaded-playlist'))
+            downloads = first.rpc()
+            display.pointer(downloads, downloads['collection_play_rect'], 0)
+            saved = first.until(lambda s: s['playing'] and s['canonical_ref'] == 'dz:saved')
+            assert saved['playback_ref'] == 'nd:fixture-1' and saved['queue'] == 2
+            first.rpc('next')
+            next_track = first.until(lambda s: s['playing'] and s['index'] == 1 and s['duration'] > 0)
+            assert next_track['timeline_rect'] == saved['timeline_rect'], (saved['timeline_rect'], next_track['timeline_rect'])
+            checks.append('downloaded_tracks_play_from_local_library_and_timeline_geometry_stays_fixed')
+            volume = next_track['volume']
+            assert volume > 0
+            display.pointer(next_track, next_track['volume_mute_rect'], 0)
+            muted = first.until(lambda s: s['volume'] == 0)
+            display.pointer(muted, muted['volume_mute_rect'], 0)
+            first.until(lambda s: abs(s['volume'] - volume) < 0.01)
+            checks.append('native_volume_icon_mutes_and_restores')
+            settled = first.rpc()
+            ripple_serial = (settled.get('ripple') or {}).get('serial', 0)
+            x, y, w, h = settled['volume_rect']
+            display.pointer(settled, [x + 12 + (w - 24) * .75 - 2, y, 4, h], 0)
+            position = first.until(lambda s: abs(s['volume'] - 75) < 2.0)
+            assert (position.get('ripple') or {}).get('serial', 0) == ripple_serial
+            display.pointer(position, position['timeline_rect'], 0)
+            assert (first.rpc().get('ripple') or {}).get('serial', 0) == ripple_serial
+            checks.append('volume_pointer_matches_visual_scale_and_audio_bars_suppress_ripple')
+            display.pointer(next_track, next_track['download_jobs_rect'], 0)
+            first.until(lambda s: s['page'] == 'download_jobs' and s['items'] == 1)
+            first.rpc('play', index=0)
+            first.until(lambda s: s.get('download-status', '').startswith('Ошибка'))
+            first.rpc('fixture_click_settings', widget='download-retry')
+            first.until(lambda s: s.get('download-status') == 'В очереди')
+            assert len([r for r in requests if r['path'] == '/api/downloads/items/707/retry']) == 1
+            assert first.rpc()['items'] == 1
+            first.rpc('close_dialogs')
+            checks.append('download_status_and_retry_same_job')
+            timings = {}
+            for route, condition in (
+                ('likes', lambda state: state['items'] == 6),
+                ('downloads', lambda state: state['items'] == 2),
+                ('/api/nd/albums/fixture-album', lambda state: state['items'] == 6),
+                ('/api/nd/artists/fixture-artist', lambda state: state['artist_visible']),
+            ):
+                first.rpc('navigate', page=route)
+                first.until(lambda s: s['page'] == route and condition(s) and s['status'] == '')
+                first.rpc('navigate', page='playlists', cached=True)
+                first.until(lambda s: s['page'] == 'playlists' and s['items'] > 0)
+                start = time.monotonic()
+                first.rpc('navigate', page=route, cached=True)
+                first.until(lambda s: s['page'] == route and condition(s) and s['status'] == '')
+                timings[route] = round((time.monotonic() - start) * 1000)
+                assert timings[route] < 1000, timings
+            report['cached_navigation_ms'] = timings
+            checks.append('cached_liked_download_album_artist_pages_open_in_under_one_second')
+            first.resize(1920, 1080)
+            first.rpc('motion', mode=2)
+            route = '/api/nd/artists/fixture-artist'
+            first.until(lambda s: s['width'] == 1920 and s['height'] == 1080
+                        and s['subtitle'] == '13 альбомов · 2 сингла / EP'
+                        and s['navigation_motion']['progress'] is None)
+            captures.append(first.screenshot('full-hd-artist-discography'))
+            report['navigation_frame_gaps_us'] = {}
+            for destination in ('/api/nd/albums/fixture-album', route, 'playlists'):
+                start = time.monotonic()
+                underway = first.rpc('navigate', page=destination, cached=True)
+                assert underway['navigation_motion']['progress'] is not None, destination
+                settled = first.until(lambda s: s['page'] == destination
+                                      and s['status'] == '' and s['navigation_motion']['progress'] is None)
+                gaps = settled['navigation_motion']['frame_gaps_us']
+                assert len(gaps) >= 2 and len(gaps) < 90, gaps
+                report['navigation_frame_gaps_us'][destination] = {
+                    'max': max(gaps), 'samples': len(gaps),
+                    'settled_ms': round((time.monotonic() - start) * 1000),
+                }
+            first.rpc('motion', mode=0)
+            stationary = first.rpc('navigate', page=route, cached=True)
+            assert stationary['navigation_motion']['progress'] is None, stationary['navigation_motion']
+            checks.append('full_hd_navigation_frames_section_detail_and_reduced_motion')
+            first.rpc('preferences')
+            first.rpc('fixture_select_settings', widget='settings-sections', index=0)
+            first.rpc('fixture_select_settings', widget='pref-queue_layout', index=1)
+            first.rpc('navigate', page='/api/playlists/fixture-playlist', cached=True)
+            first.until(lambda s: s['items'] == 6 and s['status'] == '')
+            first.rpc('play', index=0)
+            first.rpc('enqueue', index=4)
+            first.rpc('panel_tab', tab='queue')
+            groups = first.until(lambda s: s.get('queue_grouped') and s.get('queue_clear_rect')
+                                 and len(s['queue_rows']) == 7)
+            assert [row['section'] for row in groups['queue_rows'] if row['section']] == [
+                'Сейчас играет', 'Далее в очереди', 'Далее из «Fixture Playlist»',
+            ], groups['queue_rows']
+            captures.append(first.screenshot('full-hd-grouped-queue'))
+            display.pointer(groups, groups['queue_clear_rect'], 0)
+            first.until(lambda s: s['queue'] == 6 and s['user_queue_end'] == 0)
+            checks.append('grouped_queue_separates_source_and_clears_manual_via_pointer')
+            first.close()
+            snapshots = list((first.root/'collections').glob('*.json'))
+            assert len(snapshots) == 2 and all(path.stat().st_mode & 0o077 == 0 for path in snapshots)
+            with fixture.lock:
+                fixture.delays.update({'/api/nd/liked': 2.5, '/api/downloads': 2.5})
+            restarted = Instance(output, 5, base, first.root/'settings.json')
+            instances.append(restarted)
+            restarted.until(lambda s: s['page'] == 'home' and s['status'] == '')
+            restart_timings = {}
+            for route, count in (('likes', 6), ('downloads', 2)):
+                start = time.monotonic()
+                restarted.rpc('navigate', page=route, cached=True)
+                restarted.until(lambda s: s['page'] == route and s['items'] == count)
+                restart_timings[route] = round((time.monotonic() - start) * 1000)
+                assert restart_timings[route] < 1000, restart_timings
+            restarted.close()
+            report['disk_cached_navigation_ms'] = restart_timings
+            checks.append('cached_liked_download_pages_survive_restart_with_slow_backend')
+            assert not [x for x in requests if x['status'] in (404, 405)], requests
+            assert not [x for x in requests if x['path'] == '/api/plays/events'], requests
+            checks.append('no_unknown_routes_or_listening_history_writes')
+            report['status'] = 'passed'
+            if report['build_profile'] == 'release' and not all(
+                report[key] for key in ('full_hd_under_200mb', 'large_list_under_200mb')
+            ):
+                report['status'] = 'failed'
+                report['error'] = 'The release fixture exceeded 200 MB RSS in at least one measured scene'
+    except Exception:
+        report['error'] = traceback.format_exc()
+    finally:
+        for instance in reversed(instances):
+            instance.close()
+        display.close()
+        report['display'] = ('private X11 display with XTEST pointer input' if isinstance(display, NativeDisplay)
+                             else 'private GTK Broadway with headless Chromium viewer')
+        report.update(checks=checks, screenshots=captures, requests=requests)
+        report['production_state_unchanged'] = protected_state() == before
+        if not report['production_state_unchanged']:
+            report['status'] = 'failed'
+        (output/'desktop.json').write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n')
+    print(json.dumps(report, ensure_ascii=False))
+    return int(report['status'] != 'passed')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(__doc__)
+    parser.add_argument('--output-dir', type=Path, required=True)
+    args = parser.parse_args()
+    raise SystemExit(run(args.output_dir.resolve()))

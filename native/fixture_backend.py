@@ -26,6 +26,11 @@ UNAVAILABLE_TRACK = dict(ref='dz:fixture-missing', title='Fixture Missing', arti
 
 ALBUM = dict(id='fixture-album', title='Fixture Album', artist='Fixture Artist', artist_id='fixture-artist',
              cover_url='/fixture/cover.png?id=9001')
+DISCOGRAPHY = [ALBUM] + [
+    {**ALBUM, 'id': f'fixture-release-{index}', 'title': f'Fixture studio album and bonus tracks {index}',
+     'cover_url': f'/fixture/cover.png?id={9010 + index}', 'year': 2027 - index}
+    for index in range(1, 13)
+]
 PLAYLIST = dict(id='fixture-playlist', name='Fixture Playlist', song_count=6)
 
 
@@ -108,7 +113,10 @@ class Fixture:
             '/api/nd/albums': [ALBUM],
             '/api/nd/albums/fixture-album': {**ALBUM, 'tracks': TRACKS},
             '/api/nd/artists': [{'id':'fixture-artist','name':'Fixture Artist','album_count':1}],
-            '/api/nd/artists/fixture-artist': {'artist': {'id': 'fixture-artist', 'name': 'Fixture Artist'}, 'top_tracks': TRACKS, 'albums': [ALBUM]},
+            '/api/nd/artists/fixture-artist': {'artist': {'id': 'fixture-artist', 'name': 'Fixture Artist'},
+                                              'top_tracks': TRACKS, 'albums': DISCOGRAPHY, 'singles': [
+                                                  {**ALBUM, 'id': 'fixture-single', 'title': 'Fixture Single'},
+                                                  {**ALBUM, 'id': 'fixture-ep', 'title': 'Fixture EP'}]},
             '/api/playlists/links': {'name':'Metadata links','tracks':[{**TRACKS[0], 'nd_artist_id':None, 'artist_ref':None}, {**TRACKS[1], 'ref':'', 'nd_song_id':None,'nd_artist_id':None,'artist_ref':None,'artist':'Absent Artist','nd_album_id':None,'album_ref':None}]},
             '/api/playlists/large': {'name':'Large artwork fixture','tracks':LARGE_TRACKS},
             '/api/playlists': [PLAYLIST],

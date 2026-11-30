@@ -120,6 +120,14 @@ cd hub
 PYTHONPATH=. uv run --no-sync pytest -q ../native/tests
 ```
 
+Для изолированной проверки GTK с реальными событиями указателя нужны Xvfb, `xdotool` и собранный клиент. Проверка создаёт собственный дисплей, временную медиатеку и локальный тестовый сервер. Укажите новый каталог для отчёта и скриншотов.
+
+```sh
+HOMEMUSIC_VERIFY_XVFB="$(command -v Xvfb)" \
+HOMEMUSIC_VERIFY_BINARY="$PWD/native/target/release/homemusic-native" \
+python3 -B native/verify_desktop.py --output-dir "$PWD/desktop-evidence"
+```
+
 ### Что посмотреть для порта на Windows
 
 `native/src/config.rs` отвечает за пути, настройки и тестовое окружение, `api.rs` — за вход и HTTP, `audio.rs` — за GStreamer, `ui.rs` и `ui/` — за GTK. Для Windows понадобится заменить Unix-вызовы файловой системы и тестового сокета, реализовать системный трей и медиаинтеграцию вместо Linux D-Bus и собрать дистрибутив GTK/GStreamer с плагинами. Режим работы Windows-сервера описан выше. Сборка самого GTK-клиента под Windows пока не подтверждена.

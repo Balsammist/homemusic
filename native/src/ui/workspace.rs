@@ -8,9 +8,9 @@ impl Ui {
         let key = self.history.borrow().get(target as usize).cloned();
         if let Some(key) = key {
             self.history_index.set(target as usize);
-            self.history_move.set(true);
+            self.history_move.set(direction);
             self.navigate(&key, false);
-            self.history_move.set(false);
+            self.history_move.set(0);
         }
     }
     pub(super) fn load_sidebar(self: &Rc<Self>) {

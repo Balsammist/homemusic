@@ -2,6 +2,85 @@ use super::*;
 
 pub(super) const SEEK_INSET: f64 = 12.;
 pub(super) const SLIDER_HEIGHT: i32 = 44;
+
+pub(super) struct TransportFace {
+    stack: gtk::Stack,
+}
+
+impl TransportFace {
+    pub(super) fn new(button: &gtk::Button) -> Self {
+        let stack = gtk::Stack::new();
+        stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+        stack.set_transition_duration(120);
+        stack.set_can_target(false);
+        stack.add_named(&symbol("media-playback-start-symbolic"), Some("play"));
+        stack.add_named(&symbol("media-playback-pause-symbolic"), Some("pause"));
+        let indicator = gtk::DrawingArea::new();
+        indicator.set_content_width(24);
+        indicator.set_content_height(24);
+        indicator.add_css_class("theme-painted");
+        indicator.set_accessible_role(gtk::AccessibleRole::Presentation);
+        let phase = Rc::new(Cell::new(0.));
+        let painted = phase.clone();
+        indicator.set_draw_func(move |widget, cr, width, height| {
+            use std::f64::consts::TAU;
+
+            let phase: f64 = if widget.settings().is_gtk_enable_animations() {
+                painted.get()
+            } else {
+                0.
+            };
+            let form = (phase.floor() as usize) % 4;
+            let next = (form + 1) % 4;
+            let blend = (1. - ((phase.fract()) * std::f64::consts::PI).cos()) / 2.;
+            let center = (f64::from(width) / 2., f64::from(height) / 2.);
+            let shape = |i: usize, angle: f64| match i {
+                0 => 7.8 + 2.3 * (4. * angle).cos(),
+                1 => 7.9 + 1.6 * (5. * angle).cos(),
+                2 => 8. + 2. * (3. * angle).cos(),
+                _ => 8. + 1.5 * (6. * angle).cos(),
+            };
+            for step in 0..64 {
+                let angle = f64::from(step) * TAU / 64.;
+                let r = shape(form, angle) * (1. - blend) + shape(next, angle) * blend;
+                let rotated = angle + phase * TAU / 8.;
+                let x = center.0 + r * rotated.cos();
+                let y = center.1 + r * rotated.sin();
+                if step == 0 { cr.move_to(x, y); } else { cr.line_to(x, y); }
+            }
+            cr.close_path();
+            let color = widget.color();
+            cr.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(), color.alpha().into());
+            let _ = cr.fill();
+        });
+        indicator.connect_map(move |widget| {
+            let phase = phase.clone();
+            let origin = Cell::new(None);
+            widget.add_tick_callback(move |widget, clock| {
+                if !widget.is_mapped() || !widget.settings().is_gtk_enable_animations() {
+                    return glib::ControlFlow::Break;
+                }
+                let now = clock.frame_time();
+                let start = origin.get().unwrap_or(now);
+                origin.set(Some(start));
+                phase.set(((now - start) as f64 / 440_000.) % 8.);
+                widget.queue_draw();
+                glib::ControlFlow::Continue
+            });
+        });
+        stack.add_named(&indicator, Some("loading"));
+        stack.set_visible_child_name("play");
+        button.set_child(Some(&stack));
+        Self { stack }
+    }
+
+    pub(super) fn update(&self, playing: bool, loading: bool) {
+        let name = if loading { "loading" } else if playing { "pause" } else { "play" };
+        if self.stack.visible_child_name().as_deref() != Some(name) {
+            self.stack.set_visible_child_name(name);
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub(super) enum Bar {
     Progress,

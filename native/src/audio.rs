@@ -12,6 +12,8 @@ pub struct Player {
     idle: Cell<bool>,
     ended: Cell<bool>,
     failed: Cell<bool>,
+    preroll: Cell<bool>,
+    buffering: Cell<bool>,
 }
 impl Player {
     pub fn new() -> Result<Self, String> {
@@ -56,6 +58,8 @@ impl Player {
             idle: Cell::new(true),
             ended: Cell::new(false),
             failed: Cell::new(false),
+            preroll: Cell::new(false),
+            buffering: Cell::new(false),
         })
     }
     fn poll(&self) {
@@ -64,6 +68,18 @@ impl Player {
                 gst::MessageView::Eos(..) => {
                     self.ended.set(true);
                     self.idle.set(true);
+                }
+                gst::MessageView::Buffering(progress) => {
+                    self.buffering.set(progress.percent() < 100);
+                }
+                gst::MessageView::StateChanged(state) if message.src().is_some_and(|source| {
+                    source == self.pipeline.upcast_ref::<gst::Object>()
+                }) => {
+                    if state.current() == gst::State::Playing
+                        || (self.paused.get() && state.current() == gst::State::Paused)
+                    {
+                        self.preroll.set(false);
+                    }
                 }
                 gst::MessageView::Error(e) => {
                     eprintln!("Audio pipeline: {}", e.error());
@@ -126,11 +142,18 @@ impl Player {
         self.poll();
         self.failed.replace(false)
     }
+    pub fn loading(&self) -> bool {
+        self.poll();
+        !self.idle.get() && !self.paused.get() && (self.preroll.get() || self.buffering.get())
+    }
     pub fn load(&self, url: &str, cookie: &str, paused: bool, buffer: u64) -> bool {
         if !url.starts_with(&format!("{}/", crate::config::backend())) {
             return false;
         }
         let _ = self.pipeline.set_state(gst::State::Null);
+        self.poll();
+        self.buffering.set(false);
+        self.preroll.set(true);
         let (seconds, bytes) = match buffer {
             1 => (3_i64, 1_048_576_i32),
             2 => (16, 4_194_304),

@@ -1,9 +1,13 @@
 use super::*;
 impl Ui {
+    pub(super) fn set_queue_source(&self, name: &str) {
+        *self.queue_source.borrow_mut() = (!name.is_empty()).then(|| format!("Далее из «{name}»"));
+    }
+
     pub(super) fn save_playback(&self) {
         let snapshot = json!({"version":1,"queue":*self.queue.borrow(),
             "original":*self.queue_original.borrow(),"index":self.index.get(),"user_queue_end":self.user_queue_end.get(),
-            "wave":*self.wave.borrow(),"position":self.position_to_restore(),
+            "wave":*self.wave.borrow(),"source":*self.queue_source.borrow(),"position":self.position_to_restore(),
             "repeat":self.repeat.get(),"shuffled":self.shuffled.get()});
         self.save_preferences(&[("playback", snapshot)], &[]);
     }
@@ -28,6 +32,7 @@ impl Ui {
             (saved["user_queue_end"].as_u64().unwrap_or(index as u64) as usize).min(queue_len - 1),
         );
         *self.wave.borrow_mut() = saved["wave"].as_str().map(String::from);
+        *self.queue_source.borrow_mut() = saved["source"].as_str().map(String::from);
         self.repeat.set(0);
         for _ in 0..saved["repeat"].as_u64().unwrap_or(0).min(2) {
             self.repeat_button.emit_clicked();
@@ -92,6 +97,14 @@ impl Ui {
     }
 
     pub(super) fn remove_queue_entry(self: &Rc<Self>, index: usize) -> bool {
+        let removed = self.remove_queue_position(index);
+        if removed && self.queue_is_visible() {
+            self.fill_queue_panel();
+        }
+        removed
+    }
+
+    fn remove_queue_position(&self, index: usize) -> bool {
         if (self.current.borrow().is_some() && index <= self.index.get())
             || index >= self.queue.borrow().len()
         {
@@ -108,22 +121,32 @@ impl Ui {
         };
         if original.get(index).is_some_and(same_source) {
             original.remove(index);
-        } else if let Some(position) = original.iter().enumerate().skip(self.index.get() + 1)
+        } else if let Some(position) = original.iter().enumerate()
+            .skip(if self.current.borrow().is_some() { self.index.get() + 1 } else { 0 })
             .find_map(|(position, t)| same_source(t).then_some(position))
         {
             original.remove(position);
         }
         drop(original);
-        if self.queue_is_visible() {
-            self.fill_queue_panel();
-        }
         true
+    }
+
+    fn clear_manual_queue(self: &Rc<Self>) {
+        let first = if self.current.borrow().is_some() { self.index.get() + 1 } else { 0 };
+        let last = self.user_queue_end.get().min(self.queue.borrow().len().saturating_sub(1));
+        for position in (first..=last).rev() {
+            self.remove_queue_position(position);
+        }
+        self.fill_queue_panel();
     }
     // `to` is an insertion gap, so len is a valid target. Crossing the section
     // boundary adopts the destination section, preserving positional duplicates.
     pub(super) fn reorder_queue(self: &Rc<Self>, from: usize, to: usize) -> bool {
         let len = self.queue.borrow().len();
-        if from <= self.index.get() || to <= self.index.get() || from >= len || to > len {
+        let has_current = self.current.borrow().is_some();
+        if (has_current && (from <= self.index.get() || to <= self.index.get()))
+            || from >= len || to > len
+        {
             return false;
         }
         let original_end = self.user_queue_end.get();
@@ -134,9 +157,9 @@ impl Ui {
         let t = queue.remove(from);
         let target = if from < to { to - 1 } else { to };
         queue.insert(target, t);
-        self.user_queue_end.set(match (was_user, destination_user) {
-            (true, false) => end.saturating_sub(1),
-            (false, true) => end + 1,
+        self.user_queue_end.set(match (has_current, was_user, destination_user) {
+            (true, true, false) => end.saturating_sub(1),
+            (true, false, true) => end + 1,
             _ => original_end,
         });
         *self.queue_original.borrow_mut() = queue.clone();
@@ -173,7 +196,7 @@ impl Ui {
                         && y < ry + r["height"].as_f64().unwrap_or(0.)
                 }) {
                     let from = row["index"].as_u64().unwrap_or(0) as usize;
-                    if from > u.index.get() {
+                    if from > u.index.get() || u.current.borrow().is_none() {
                         y_origin.set(y);
                         state.set(Some((from, from)));
                         return;
@@ -204,7 +227,7 @@ impl Ui {
                     }
                 })
                 .unwrap_or(u.queue.borrow().len())
-                .max(u.index.get() + 1);
+                .max(if u.current.borrow().is_some() { u.index.get() + 1 } else { 0 });
             state.set(Some((from, gap)));
             mark_insertion(
                 &u.queue_panel.clone().upcast(),
@@ -237,6 +260,12 @@ impl Ui {
         self.queue_panel.add_controller(drag);
     }
     pub(super) fn fill_queue_panel(self: &Rc<Self>) {
+        let grouped = read_pref("queue_layout").as_u64() == Some(1);
+        if grouped {
+            self.queue_panel.add_css_class("grouped-queue");
+        } else {
+            self.queue_panel.remove_css_class("grouped-queue");
+        }
         let rows: Vec<_> = self
             .queue
             .borrow()
@@ -271,11 +300,7 @@ impl Ui {
                 (old.len() - prefix - suffix) as u32,
                 &replacements,
             );
-            refresh_queue_boundaries(
-                &self.queue_panel.clone().upcast(),
-                self.index.get(),
-                self.user_queue_end.get(),
-            );
+            self.refresh_queue_boundaries(self.queue_panel.upcast_ref());
             return;
         }
         let model = gio::ListStore::new::<glib::BoxedAnyObject>();
@@ -288,21 +313,40 @@ impl Ui {
         let u = self.clone();
         factory.connect_setup(move |_, obj| {
             let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
-            let row = hbox(8);
+            let group = vbox(0);
+            let heading = hbox(8);
+            heading.add_css_class("queue-section");
+            heading.set_visible(false);
+            let section = label("", "queue-section-title");
+            section.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            section.set_hexpand(true);
+            heading.append(&section);
+            let clear = button("Очистить", None, "flat queue-clear");
+            let ui = u.clone();
+            clear.connect_clicked(move |_| ui.clear_manual_queue());
+            heading.append(&clear);
+            group.append(&heading);
+            let row = hbox(12);
             row.add_css_class("queue-row");
             let picture = gtk::Picture::new();
             picture.set_can_shrink(true);
-            picture.set_size_request(44, 44);
+            picture.set_size_request(48, 48);
             picture.set_content_fit(gtk::ContentFit::Cover);
-            row.append(&cover_frame(&picture, 44));
-            let texts = vbox(2);
+            row.append(&cover_frame(&picture, 48));
+            let texts = vbox(4);
             texts.set_hexpand(true);
             texts.set_valign(gtk::Align::Center);
             let title = label("", "track-title");
             title.set_ellipsize(gtk::pango::EllipsizeMode::End);
             title.set_max_width_chars(20);
+            title.set_widget_name("queue-track-title");
+            title.set_can_target(false);
+            let artist = label("", "small muted");
+            artist.set_widget_name("queue-track-artist");
+            artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            artist.set_max_width_chars(24);
             let weak = item.downgrade();
-            u.link_track_title(&title, move || {
+            u.link_track_field(&artist, move || {
                 let object = weak
                     .upgrade()?
                     .item()?
@@ -310,17 +354,7 @@ impl Ui {
                     .ok()?;
                 let track = object.borrow::<(usize, Track)>().1.clone();
                 Some(track)
-            });
-            let weak = item.downgrade();
-            let artist = u.metadata_line(move || {
-                let object = weak
-                    .upgrade()?
-                    .item()?
-                    .downcast::<glib::BoxedAnyObject>()
-                    .ok()?;
-                let track = object.borrow::<(usize, Track)>().1.clone();
-                Some(track)
-            });
+            }, true);
             texts.append(&title);
             texts.append(&artist);
             row.append(&texts);
@@ -390,7 +424,8 @@ impl Ui {
                 }
             });
             row.add_controller(drop);
-            item.set_child(Some(&row));
+            group.append(&row);
+            item.set_child(Some(&group));
         });
         let u = self.clone();
         factory.connect_bind(move |_, obj| {
@@ -399,12 +434,10 @@ impl Ui {
                 return;
             };
             let data = obj.borrow::<(usize, Track)>();
-            let row = item.child().unwrap();
+            let group = item.child().unwrap();
+            let row = child(&group, 1);
             row.set_widget_name(&format!("queue-row-{}", data.0));
-            row.remove_css_class("source-start");
-            if u.user_queue_end.get() > u.index.get() && data.0 == u.user_queue_end.get() + 1 {
-                row.add_css_class("source-start");
-            }
+            u.update_queue_boundary(&row, data.0);
             let frame = child(&row, 0);
             let picture = frame
                 .downcast::<gtk::Overlay>()
@@ -419,21 +452,20 @@ impl Ui {
                 .downcast::<gtk::Label>()
                 .unwrap()
                 .set_text(&data.1.title);
-            set_metadata_line(
-                &child(&texts, 1).downcast::<gtk::Box>().unwrap(),
-                &data.1.artist,
-                data.1.album_title.as_deref().unwrap_or(""),
-            );
+            let artist = child(&texts, 1).downcast::<gtk::Label>().unwrap();
+            artist.set_text(&data.1.artist);
+            artist.set_visible(!data.1.artist.is_empty());
             let current = data.0 == u.index.get() && u.current.borrow().is_some();
             if current {
                 row.add_css_class("playing")
             } else {
                 row.remove_css_class("playing")
             }
-            child(&row, 2).set_sensitive(!current);
+            child(&row, 2).set_visible(!current);
             u.load_cover(&data.1.cover(), &picture);
         });
         let list = gtk::ListView::new(Some(selection), Some(factory));
+        list.add_css_class("queue-list");
         list.set_single_click_activate(false);
         let u = self.clone();
         list.connect_activate(move |l, p| {
@@ -452,6 +484,47 @@ impl Ui {
             .child(&list)
             .build();
         self.queue_panel.append(&scroll);
+    }
+
+    fn update_queue_boundary(&self, row: &gtk::Widget, index: usize) {
+        let grouped = self.queue_panel.has_css_class("grouped-queue");
+        let current = self.index.get();
+        let manual_end = self.user_queue_end.get();
+        let has_current = self.current.borrow().is_some();
+        let source_start = has_current && index == manual_end.max(current) + 1;
+        let manual_start = if has_current { index == current + 1 && index <= manual_end } else { index == 0 };
+        let now = has_current && index == current;
+        if !grouped && manual_end > current && source_start {
+            row.add_css_class("source-start");
+        } else {
+            row.remove_css_class("source-start");
+        }
+        let heading = child(&row.parent().unwrap(), 0);
+        heading.set_visible(grouped && (now || manual_start || source_start));
+        let title = child(&heading, 0).downcast::<gtk::Label>().unwrap();
+        let source = self.queue_source.borrow();
+        title.set_text(if now {
+            "Сейчас играет"
+        } else if manual_start {
+            "Далее в очереди"
+        } else {
+            source.as_deref().unwrap_or("Далее из списка")
+        });
+        child(&heading, 1).set_visible(manual_start);
+        child(&heading, 1).set_widget_name(if manual_start && grouped { "queue-clear" } else { "queue-clear-hidden" });
+    }
+
+    fn refresh_queue_boundaries(&self, widget: &gtk::Widget) {
+        if let Some(index) = widget.widget_name().strip_prefix("queue-row-")
+            .and_then(|name| name.parse().ok())
+        {
+            self.update_queue_boundary(widget, index);
+        }
+        let mut child = widget.first_child();
+        while let Some(row) = child {
+            self.refresh_queue_boundaries(&row);
+            child = row.next_sibling();
+        }
     }
     pub(super) fn fill_history_panel(self: &Rc<Self>) {
         while let Some(child) = self.history_panel.first_child() {
@@ -583,23 +656,5 @@ fn mark_insertion(widget: &gtk::Widget, gap: Option<usize>, len: usize) {
     while let Some(child) = current {
         mark_insertion(&child, gap, len);
         current = child.next_sibling();
-    }
-}
-
-fn refresh_queue_boundaries(widget: &gtk::Widget, current: usize, user_end: usize) {
-    if let Some(index) = widget
-        .widget_name()
-        .strip_prefix("queue-row-")
-        .and_then(|s| s.parse::<usize>().ok())
-    {
-        widget.remove_css_class("source-start");
-        if user_end > current && index == user_end + 1 {
-            widget.add_css_class("source-start");
-        }
-    }
-    let mut child = widget.first_child();
-    while let Some(w) = child {
-        refresh_queue_boundaries(&w, current, user_end);
-        child = w.next_sibling();
     }
 }

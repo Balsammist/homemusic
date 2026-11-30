@@ -249,83 +249,68 @@ pub fn show(
     } else {
         0
     };
-    let reader = super::viewer::Reader::new(parent, heading_label, (720, 640));
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 16);
+    let reader = super::viewer::Reader::new(parent, heading_label, (940, 680));
+    let root = super::vbox(16);
     root.set_margin_top(24);
     root.set_margin_bottom(24);
     root.set_margin_start(24);
     root.set_margin_end(24);
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let header_title = text(heading_label);
-    header_title.add_css_class("overline");
-    header_title.set_selectable(false);
+    let header = super::hbox(8);
+    let header_title = super::label(heading_label, "overline");
     header_title.set_hexpand(true);
     header.append(&header_title);
     let close = reader.controls(&header);
     root.append(&header);
-    let heading = text(if artist_only {
+
+    let identity = super::vbox(6);
+    let heading = super::label(if artist_only {
         &track.artist
     } else if album_only {
         track.album_title.as_deref().unwrap_or("Альбом")
     } else {
         &track.title
-    });
-    heading.add_css_class("title-1");
-    root.append(&heading);
-    let byline = text(&track.artist);
-    byline.add_css_class("dim-label");
-    if let Some((artist, album)) = navigation {
-        if !track.title.is_empty() {
-            heading.set_selectable(false);
-            heading.set_focusable(true);
-            heading.set_can_target(true);
-            heading.add_css_class("media-link");
-            heading.set_cursor_from_name(Some("pointer"));
-            let callback = album.clone();
-            let click_reader = reader.clone();
-            let click = gtk::GestureClick::new();
-            click.set_button(1);
-            click.connect_released(move |_, n, _, _| {
-                if n == 1 {
-                    click_reader.close();
-                    callback();
-                }
-            });
-            heading.add_controller(click);
-            let callback = album.clone();
-            let reader = reader.clone();
-            let keys = gtk::EventControllerKey::new();
-            keys.connect_key_pressed(move |_, key, _, _| {
-                if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::space) {
-                    reader.close();
-                    callback();
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
-            });
-            heading.add_controller(keys);
+    }, "reader-title");
+    heading.set_wrap(true);
+    heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    heading.set_lines(2);
+    heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    identity.append(&heading);
+    let byline = super::hbox(8);
+    byline.add_css_class("reader-byline");
+    let (artist_action, album_action) = navigation.unzip();
+    let artist = (!artist_only && !track.artist.trim().is_empty()).then_some(track.artist.as_str());
+    let album = (!album_only).then_some(track.album_title.as_deref()).flatten()
+        .filter(|album| !album.trim().is_empty());
+    for (caption, action) in [
+        (artist.map(str::to_owned), artist_action),
+        (album.map(|album| format!("Альбом: {album}")), album_action),
+    ] {
+        let Some(caption) = caption else { continue };
+        if byline.first_child().is_some() {
+            byline.append(&super::label("·", "muted"));
         }
-        let links = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        for (title, callback) in [
-            (track.artist.clone(), artist),
-            (track.album_title.clone().unwrap_or_default(), album),
-        ] {
-            if title.is_empty() {
-                continue;
-            }
-            let link = super::button(&title, None, "flat media-link");
+        let title = super::label(&caption, "");
+        title.set_single_line_mode(true);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        if let Some(action) = action {
+            let link = gtk::Button::new();
+            link.add_css_class("flat");
+            link.add_css_class("media-link");
+            link.set_child(Some(&title));
             let reader = reader.clone();
             link.connect_clicked(move |_| {
                 reader.close();
-                callback();
+                action();
             });
-            links.append(&link);
+            byline.append(&link);
+        } else {
+            byline.append(&title);
         }
-        root.append(&links);
-    } else {
-        root.append(&byline);
     }
+    if byline.first_child().is_some() {
+        identity.append(&byline);
+    }
+    root.append(&identity);
     let stack = gtk::Stack::new();
     stack.set_vexpand(true);
     stack.set_transition_type(
@@ -350,7 +335,25 @@ pub fn show(
     sync.set_valign(gtk::Align::End);
     sync.set_margin_bottom(14);
     sync.set_visible(false);
-    root.append(&switcher);
+    let toolbar = super::hbox(12);
+    toolbar.append(&switcher);
+    if let Some((description, action)) = audio_source {
+        let title = if description.is_empty() {
+            "Источники аудио".to_owned()
+        } else {
+            format!("Источники аудио · {description}")
+        };
+        let sources = super::button(&title, Some("audio-volume-high-symbolic"), "tonal reader-sources");
+        sources.set_widget_name("reader-audio-sources");
+        sources.connect_clicked(move |_| action());
+        sources.set_visible(info_first);
+        stack.connect_visible_child_name_notify({
+            let sources = sources.clone();
+            move |stack| sources.set_visible(stack.visible_child_name().as_deref() == Some("info"))
+        });
+        toolbar.append(&sources);
+    }
+    root.append(&toolbar);
     root.append(&stack);
 
     let lyrics = text("Ищем текст песни…");
@@ -501,6 +504,11 @@ pub fn show(
                         widget.compute_bounds(&window).map(|b| (b.x(), b.y(), b.width(), b.height()))
                     };
                     state["viewport_rect"] = serde_json::json!(rect(timer_scroll.upcast_ref()));
+                    let scrollbar = timer_scroll.vscrollbar();
+                    state["scrollbar_rect"] = serde_json::json!(rect(&scrollbar));
+                    state["scrollbar_dragging"] = serde_json::json!(
+                        scrollbar.first_child().is_some_and(|range| range.has_css_class("dragging"))
+                    );
                     state["sync_rect"] = serde_json::json!(timer_sync.is_mapped()
                         .then(|| rect(timer_sync.upcast_ref())).flatten());
                 }
@@ -626,17 +634,9 @@ pub fn show(
     }
 
     let info_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
-    if let Some((description, action)) = audio_source {
-        info_box.append(&text(&description));
-        let b = super::button(
-            "Источники аудио",
-            Some("audio-volume-high-symbolic"),
-            "flat",
-        );
-        b.connect_clicked(move |_| action());
-        info_box.append(&b);
-    }
     let metadata = text(&track_metadata(&track));
+    metadata.set_visible(!metadata.text().is_empty());
+    metadata.set_focusable(false);
     info_box.append(&metadata);
     let statistics = text("");
     statistics.set_visible(false);
@@ -646,6 +646,8 @@ pub fn show(
     stats_link.set_visible(false);
     info_box.append(&stats_link);
     let info = text("Ищем сведения…");
+    info.set_widget_name("reader-article");
+    info.set_focusable(false);
     info_box.append(&info);
     let attribution = gtk::LinkButton::with_label("https://ru.wikipedia.org", "Wikipedia");
     attribution.set_halign(gtk::Align::Start);
@@ -879,6 +881,7 @@ pub fn show(
                 Event::Info(result) => match result {
                     Ok(result) => {
                         info.set_text(&result.text);
+                        info.select_region(0, 0);
                         if let Some(stats) = result.stats {
                             statistics.set_text(&stats.text());
                             statistics.set_visible(true);
@@ -998,19 +1001,10 @@ fn scroll(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
 }
 
 fn track_metadata(track: &Track) -> String {
-    let mut fields = vec![format!("Исполнитель: {}", track.artist)];
-    if let Some(album) = track.album_title.as_deref().filter(|s| !s.is_empty()) {
-        fields.push(format!("Альбом: {album}"));
-    }
-    if let Some(duration) = track.duration_s.filter(|n| n.is_finite() && *n > 0.0) {
+    track.duration_s.filter(|n| n.is_finite() && *n > 0.0).map_or_else(String::new, |duration| {
         let seconds = duration.round() as u64;
-        fields.push(format!(
-            "Длительность: {}:{:02}",
-            seconds / 60,
-            seconds % 60
-        ));
-    }
-    fields.join("\n")
+        format!("Длительность: {}:{:02}", seconds / 60, seconds % 60)
+    })
 }
 
 fn is_lyric_credit(line: &str) -> bool {

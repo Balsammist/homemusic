@@ -74,6 +74,15 @@ const LYRICS: &[&str] = &[
     "lyrics_deepl_key",
 ];
 const DOWNLOADS: &[&str] = &["download_artwork", "download_lyrics", "download_info"];
+const MAX_QUEUE_DISPLAY_LIMIT: u64 = 1000;
+
+pub(super) fn queue_display_limit() -> usize {
+    read_pref("queue_display_limit")
+        .as_u64()
+        .unwrap_or(50)
+        .clamp(1, MAX_QUEUE_DISPLAY_LIMIT) as usize
+}
+
 const START_PAGES: &[&str] = &["home", "library", "likes", "playlists", "downloads", "last"];
 const START_LABELS: &[&str] = &[
     "Главная",
@@ -1290,6 +1299,33 @@ impl Ui {
 
     fn playback_settings(self: &Rc<Self>, page: &gtk::Box) {
         let queue = group(page, "Очередь");
+        let limit = gtk::SpinButton::with_range(1., MAX_QUEUE_DISPLAY_LIMIT as f64, 1.);
+        limit.set_widget_name("pref-queue_display_limit");
+        limit.set_value(queue_display_limit() as f64);
+        let ui = Rc::downgrade(self);
+        let saved = Cell::new(limit.value_as_int());
+        limit.connect_value_changed(move |limit| {
+            let value = limit.value_as_int();
+            if value == saved.get() {
+                return;
+            }
+            if let Some(ui) = ui.upgrade()
+                && ui.save_preferences(&[("queue_display_limit", json!(value))], &[])
+            {
+                saved.set(value);
+                ui.reset_queue_display();
+                if ui.queue_is_visible() {
+                    ui.fill_queue_panel();
+                }
+                return;
+            }
+            limit.set_value(f64::from(saved.get()));
+        });
+        queue.append(&row(
+            "Треков в очереди за раз",
+            "Кнопка «Показать ещё» добавляет столько же треков к списку.",
+            &limit,
+        ));
         self.toggle(
             &queue,
             "Продолжать очередь «Моей волной»",
@@ -1413,6 +1449,7 @@ impl Ui {
                 "audio_buffer",
                 "keep_paused_on_skip",
                 "prevent_queue_duplicates",
+                "queue_display_limit",
                 "seek_step",
             ],
             |u| {
@@ -1420,6 +1457,10 @@ impl Ui {
                 u.apply_volume_limit();
                 u.apply_seek_step();
                 u.volume_control.set_value(20.);
+                u.reset_queue_display();
+                if u.queue_is_visible() {
+                    u.fill_queue_panel();
+                }
             },
         );
     }

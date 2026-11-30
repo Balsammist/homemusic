@@ -204,6 +204,18 @@ class NativeDisplay(VirtualDisplay):
              'click', '5' if down else '4'], check=True, timeout=5
         )
 
+    def start_hold(self, state, x, y):
+        window = subprocess.check_output(
+            ['xdotool', 'search', '--onlyvisible', '--pid', str(state['_pid'])], text=True, timeout=5
+        ).splitlines()[0]
+        subprocess.run(
+            ['xdotool', 'mousemove', '--window', window, str(round(x)), str(round(y)),
+             'sleep', '0.16', 'mousedown', '1'], check=True, timeout=5
+        )
+
+    def end_hold(self):
+        subprocess.run(['xdotool', 'mouseup', '1'], check=True, timeout=5)
+
     def pointer(self, state, rect, dx, hold_ms=0, dy=0, button="left", escape_after=False,
                 release_before_move=False, key_only=None, hover_only=False, frames=False,
                 escape_during=False):
@@ -428,6 +440,8 @@ def run(output):
             album = first.until(lambda s: s['page_cover_rect'])
             display.pointer(album, album['page_cover_rect'], 0)
             cover = first.until(lambda s: (s.get('cover_viewer') or {}).get('image') and s['reader_inline'])
+            assert 0. <= cover['reader']['presence'] <= 1.
+            cover = first.until(lambda s: s['reader_inline'] and s['reader']['presence'] == 1.)
             assert not cover['reader']['expanded'] and cover['reader']['bounds'][2] < cover['width'] * .75
             captures.append(first.screenshot('cover-modal'))
             first.rpc('fixture_click_settings', widget='reader-expand')
@@ -445,6 +459,13 @@ def run(output):
             first.until(lambda s: not s['reader_inline'] and s['cover_viewer']['image'])
             first.rpc('close_dialogs')
             first.until(lambda s: not s['cover_viewer'])
+            album = first.until(lambda s: s['page_cover_rect'])
+            display.pointer(album, album['page_cover_rect'], 0)
+            first.until(lambda s: s['reader_inline'] and s['reader']['presence'] == 1.)
+            closing = first.rpc('fixture_click_settings', widget='reader-close')
+            assert closing['reader_inline'] and closing['reader']['closing']
+            first.until(lambda s: not s['reader_inline'])
+            checks.append('reader_remains_mounted_for_exit_animation_then_releases_focus')
             checks.append('album_cover_pointer_opens_inline_viewer_with_rotation_zoom_reset_and_detach')
             display.pointer(album, album['subtitle_rect'], 0)
             artist = first.until(lambda s: s['artist_visible'] and s['artist_more_rect'])
@@ -855,6 +876,16 @@ def run(output):
                 display.wheel(following, following['lyrics']['viewport_rect'], down=True)
                 second.until(lambda s: not s['lyrics']['follow'] and s['lyrics']['sync_visible'] and s['lyrics']['scroll'] > 0)
                 checks.append('real_wheel_smooths_lyrics_and_restores_follow_icon')
+                scrollbar = second.rpc()['lyrics']['scrollbar_rect']
+                if scrollbar and scrollbar[2] > 0 and scrollbar[3] > 48:
+                    x, y, w, h = scrollbar
+                    display.start_hold(following, x+w/2, y+h*.45)
+                    try:
+                        second.until(lambda s: s['lyrics']['scrollbar_dragging'])
+                        captures.append(second.screenshot('lyrics-scrollbar-drag'))
+                    finally:
+                        display.end_hold()
+                    checks.append('lyrics_scrollbar_enters_drag_state_with_real_pointer')
             second.rpc('fixture_click_settings', widget='reader-expand')
             expanded_lyrics = second.until(lambda s: s['reader']['expanded']
                                            and s['lyrics']['viewport_width'] <= 780)
@@ -1164,6 +1195,27 @@ def run(output):
                 captures.append(first.screenshot('shared-artwork-flight'))
                 first.until(lambda s: s['shared_artwork_progress'] is None and s['page'] == '/api/nd/albums/fixture-album')
                 checks.append('now_title_transfers_shared_album_artwork')
+            first.rpc('preferences')
+            first.rpc('fixture_select_settings', widget='settings-sections', index=1)
+            first.rpc('fixture_value_setting', widget='pref-queue_display_limit', value=2)
+            for layout in (0, 1):
+                first.rpc('fixture_select_settings', widget='settings-sections', index=0)
+                first.rpc('fixture_select_settings', widget='pref-queue_layout', index=layout)
+                first.rpc('navigate', page='/api/playlists/fixture-playlist', cached=True)
+                first.until(lambda s: s['items'] == 6 and not s['status'])
+                first.rpc('play', index=0)
+                first.rpc('panel_tab', tab='queue')
+                limited = first.until(lambda s: s.get('queue_rendered') == 2 and s.get('queue_load_more_rect'))
+                refs = limited['queue_refs']
+                assert len(refs) == 6 and limited['queue_has_more']
+                display.pointer(limited, limited['queue_load_more_rect'], 0)
+                expanded = first.until(lambda s: s.get('queue_rendered') == 4 and s.get('queue_load_more_rect'))
+                assert expanded['queue_refs'] == refs
+                display.pointer(expanded, expanded['queue_load_more_rect'], 0)
+                full = first.until(lambda s: s.get('queue_rendered') == 6 and not s.get('queue_has_more'))
+                assert full['queue_refs'] == refs
+                first.rpc('preferences')
+            checks.append('queue_pages_both_layouts_without_changing_playback_order')
             first.close()
             snapshots = list((first.root/'collections').glob('*.json'))
             assert len(snapshots) == 2 and all(path.stat().st_mode & 0o077 == 0 for path in snapshots)

@@ -1,7 +1,27 @@
 use super::*;
+
+#[derive(Clone, PartialEq)]
+enum QueueRow {
+    Track(usize, Track),
+    LoadMore,
+}
+
 impl Ui {
     pub(super) fn set_queue_source(&self, name: &str) {
+        self.reset_queue_display();
         *self.queue_source.borrow_mut() = (!name.is_empty()).then(|| format!("Далее из «{name}»"));
+    }
+
+    pub(super) fn reset_queue_display(&self) {
+        self.queue_extra_rows.set(0);
+        if let Some(scroll) = self.queue_panel.first_child().and_downcast::<gtk::ScrolledWindow>() {
+            scroll.vadjustment().set_value(0.);
+        }
+    }
+
+    fn queue_display_end(&self) -> usize {
+        let visible = settings::queue_display_limit().saturating_add(self.queue_extra_rows.get());
+        self.index.get().saturating_add(visible).min(self.queue.borrow().len())
     }
 
     pub(super) fn save_playback(&self) {
@@ -24,6 +44,7 @@ impl Ui {
             return;
         }
         self.invalidate_continuation();
+        self.reset_queue_display();
         let queue_len = queue.len();
         *self.queue_original.borrow_mut() = queue.clone();
         *self.queue.borrow_mut() = queue;
@@ -226,6 +247,7 @@ impl Ui {
             gesture.set_state(gtk::EventSequenceState::Claimed);
             let pointer = origin.get() + dy;
             let rows = queue_positions(&u.queue_panel.clone().upcast(), &u.window);
+            let display_end = u.queue_display_end();
             let gap = rows
                 .iter()
                 .find_map(|r| {
@@ -235,13 +257,13 @@ impl Ui {
                         None
                     }
                 })
-                .unwrap_or(u.queue.borrow().len())
+                .unwrap_or(display_end)
                 .max(if u.current.borrow().is_some() { u.index.get() + 1 } else { 0 });
             state.set(Some((from, gap)));
             mark_insertion(
                 &u.queue_panel.clone().upcast(),
                 Some(gap),
-                u.queue.borrow().len(),
+                display_end,
             );
         });
         let cancel_state=moving.clone();
@@ -275,21 +297,26 @@ impl Ui {
         } else {
             self.queue_panel.remove_css_class("grouped-queue");
         }
-        let rows: Vec<_> = self
-            .queue
-            .borrow()
+        let display_end = self.queue_display_end();
+        let queue = self.queue.borrow();
+        let mut rows: Vec<_> = queue
             .iter()
-            .cloned()
             .enumerate()
+            .take(display_end)
             .skip(self.index.get())
+            .map(|(index, track)| QueueRow::Track(index, track.clone()))
             .collect();
+        if display_end < queue.len() {
+            rows.push(QueueRow::LoadMore);
+        }
+        drop(queue);
         if let Some(model) = self.queue_model.borrow().as_ref() {
             let old: Vec<_> = (0..model.n_items())
                 .filter_map(|i| {
                     model
                         .item(i)
                         .and_downcast::<glib::BoxedAnyObject>()
-                        .map(|o| o.borrow::<(usize, Track)>().clone())
+                        .map(|o| o.borrow::<QueueRow>().clone())
                 })
                 .collect();
             let prefix = old.iter().zip(&rows).take_while(|(a, b)| a == b).count();
@@ -361,8 +388,10 @@ impl Ui {
                     .item()?
                     .downcast::<glib::BoxedAnyObject>()
                     .ok()?;
-                let track = object.borrow::<(usize, Track)>().1.clone();
-                Some(track)
+                match &*object.borrow::<QueueRow>() {
+                    QueueRow::Track(_, track) => Some(track.clone()),
+                    QueueRow::LoadMore => None,
+                }
             }, true);
             texts.append(&title);
             texts.append(&artist);
@@ -374,8 +403,9 @@ impl Ui {
             remove.connect_clicked(move |_| {
                 if let Some(item) = weak.upgrade() {
                     if let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() {
-                        let (i, _) = *obj.borrow::<(usize, Track)>();
-                        ui.remove_queue_entry(i);
+                        if let QueueRow::Track(index, _) = *obj.borrow::<QueueRow>() {
+                            ui.remove_queue_entry(index);
+                        }
                     }
                 }
             });
@@ -386,9 +416,10 @@ impl Ui {
             context.connect_pressed(move |g, _, x, y| {
                 if let Some(item) = weak.upgrade() {
                     if let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() {
-                        let data = obj.borrow::<(usize, Track)>();
-                        if let Some(w) = g.widget() {
-                            ui.context_item(Item::Track(data.1.clone()), data.0, &w, x, y);
+                        if let QueueRow::Track(index, track) = &*obj.borrow::<QueueRow>()
+                            && let Some(w) = g.widget()
+                        {
+                            ui.context_item(Item::Track(track.clone()), *index, &w, x, y);
                         }
                     }
                 }
@@ -410,7 +441,9 @@ impl Ui {
                 let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
                     return false;
                 };
-                let to = obj.borrow::<(usize, Track)>().0;
+                let QueueRow::Track(to, _) = *obj.borrow::<QueueRow>() else {
+                    return false;
+                };
                 let after = target.widget().is_some_and(|w| y > w.height() as f64 / 2.);
                 ui.reorder_queue(from, to + usize::from(after))
             });
@@ -442,11 +475,40 @@ impl Ui {
             let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
                 return;
             };
-            let data = obj.borrow::<(usize, Track)>();
-            let group = item.child().unwrap();
-            let row = child(&group, 1);
-            row.set_widget_name(&format!("queue-row-{}", data.0));
-            u.update_queue_boundary(&row, data.0);
+            let data = obj.borrow::<QueueRow>();
+            let group = item.child().and_downcast::<gtk::Box>().unwrap();
+            let row = child(group.upcast_ref(), 1);
+            let is_track = matches!(*data, QueueRow::Track(..));
+            item.set_activatable(is_track);
+            row.set_visible(is_track);
+            let more = row.next_sibling();
+            if let Some(more) = &more {
+                more.set_visible(!is_track);
+            }
+            let QueueRow::Track(index, track) = &*data else {
+                child(group.upcast_ref(), 0).set_visible(false);
+                row.set_widget_name("queue-track-hidden");
+                if more.is_none() {
+                    let more = button("Показать ещё", None, "tonal");
+                    more.set_widget_name("queue-load-more");
+                    more.set_halign(gtk::Align::Center);
+                    more.set_margin_top(8);
+                    more.set_margin_bottom(8);
+                    let ui = Rc::downgrade(&u);
+                    more.connect_clicked(move |_| {
+                        if let Some(ui) = ui.upgrade() {
+                            let extra = ui.queue_extra_rows.get()
+                                .saturating_add(settings::queue_display_limit());
+                            ui.queue_extra_rows.set(extra);
+                            ui.fill_queue_panel();
+                        }
+                    });
+                    group.append(&more);
+                }
+                return;
+            };
+            row.set_widget_name(&format!("queue-row-{index}"));
+            u.update_queue_boundary(&row, *index);
             let frame = child(&row, 0);
             let picture = frame
                 .downcast::<gtk::Overlay>()
@@ -460,18 +522,18 @@ impl Ui {
             child(&texts, 0)
                 .downcast::<gtk::Label>()
                 .unwrap()
-                .set_text(&data.1.title);
+                .set_text(&track.title);
             let artist = child(&texts, 1).downcast::<gtk::Label>().unwrap();
-            artist.set_text(&data.1.artist);
-            artist.set_visible(!data.1.artist.is_empty());
-            let current = data.0 == u.index.get() && u.current.borrow().is_some();
+            artist.set_text(&track.artist);
+            artist.set_visible(!track.artist.is_empty());
+            let current = *index == u.index.get() && u.current.borrow().is_some();
             if current {
                 row.add_css_class("playing")
             } else {
                 row.remove_css_class("playing")
             }
             child(&row, 2).set_visible(!current);
-            u.load_cover(&data.1.cover(), &picture);
+            u.load_cover(&track.cover(), &picture);
         });
         let list = gtk::ListView::new(Some(selection), Some(factory));
         list.add_css_class("queue-list");
@@ -483,8 +545,9 @@ impl Ui {
                 .and_then(|m| m.item(p))
                 .and_downcast::<glib::BoxedAnyObject>()
             {
-                let i = obj.borrow::<(usize, Track)>().0;
-                u.play_index(i);
+                if let QueueRow::Track(index, _) = *obj.borrow::<QueueRow>() {
+                    u.play_index(index);
+                }
             }
         });
         let scroll = gtk::ScrolledWindow::builder()
@@ -493,6 +556,32 @@ impl Ui {
             .child(&list)
             .build();
         self.queue_panel.append(&scroll);
+    }
+
+    pub(super) fn queue_display_test_state(&self, value: &mut Value) {
+        let model = self.queue_model.borrow();
+        if let Some(model) = model.as_ref() {
+            let count = model.n_items();
+            let has_more = count.checked_sub(1)
+                .and_then(|last| model.item(last))
+                .and_downcast::<glib::BoxedAnyObject>()
+                .is_some_and(|last| matches!(*last.borrow::<QueueRow>(), QueueRow::LoadMore));
+            value["queue_rendered"] = json!(count - u32::from(has_more));
+            value["queue_has_more"] = json!(has_more);
+        }
+        if let Some(scroll) = self.queue_panel.first_child()
+            && let Some(viewport) = scroll.compute_bounds(&self.window)
+        {
+            value["queue_scroll_rect"] = json!((viewport.x(), viewport.y(), viewport.width(), viewport.height()));
+            let more = settings::test_widget("queue-load-more")
+                .and_then(|button| button.compute_bounds(&self.window));
+            if let Some(rect) = more
+                && rect.y() >= viewport.y()
+                && rect.y() + rect.height() <= viewport.y() + viewport.height()
+            {
+                value["queue_load_more_rect"] = json!((rect.x(), rect.y(), rect.width(), rect.height()));
+            }
+        }
     }
 
     fn update_queue_boundary(&self, row: &gtk::Widget, index: usize) {

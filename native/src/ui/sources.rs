@@ -14,7 +14,11 @@ impl Ui {
         let source_weak = weak.clone();
         let source_track = track.clone();
         let source = Some((
-            self.source_label.text().to_string(),
+            if self.current.borrow().as_ref().is_some_and(|current| current.reference == track.reference) {
+                self.source_label.text().trim_start_matches('·').trim().to_owned()
+            } else {
+                String::new()
+            },
             Rc::new(move || {
                 if let Some(u) = source_weak.upgrade() {
                     u.source_dialog(&source_track);

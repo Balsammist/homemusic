@@ -1,4 +1,5 @@
 //! Hosts modal readers in the main window and moves the live widget tree when detached.
+use super::motion;
 use gtk::{gdk, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -36,26 +37,19 @@ pub(super) fn stage(
         if reader.content.upgrade().as_ref() != Some(child) {
             return None;
         }
-        if reader.expanded.get()
-            && let Some(bounds) = workspace.upgrade().and_then(|w| w.compute_bounds(stage))
-        {
-            return Some(gdk::Rectangle::new(
-                bounds.x().round() as i32,
-                bounds.y().round() as i32,
-                bounds.width().round() as i32,
-                bounds.height().round() as i32,
-            ));
-        }
         let width = stage.width();
         let height = stage.height();
         let panel_width = reader.size.0.min((width - 32).max(1));
         let panel_height = reader.size.1.min((height - 32).max(1));
-        Some(gdk::Rectangle::new(
-            (width - panel_width) / 2,
-            (height - panel_height) / 2,
-            panel_width,
-            panel_height,
-        ))
+        let centered = [(width - panel_width) / 2, (height - panel_height) / 2, panel_width, panel_height];
+        let bounds = workspace.upgrade().and_then(|w| w.compute_bounds(stage));
+        let result = if let Some(bounds) = bounds.filter(|_| reader.extent.get() > 0.) {
+            let outer = [bounds.x(), bounds.y(), bounds.width(), bounds.height()];
+            std::array::from_fn(|i| (centered[i] as f32 + (outer[i] - centered[i] as f32) * reader.extent.get()).round() as i32)
+        } else {
+            centered
+        };
+        Some(gdk::Rectangle::new(result[0], result[1], result[2], result[3]))
     });
     STAGE.with(|saved| saved.set(Some(&stage)));
     // Keep the window's autoscroll indicator above both the workspace and the reader.
@@ -74,6 +68,9 @@ pub(super) fn test_state() -> serde_json::Value {
     };
     serde_json::json!({
         "expanded": reader.expanded.get(),
+        "presence": reader.presence.get(),
+        "extent": reader.extent.get(),
+        "closing": reader.closing.get(),
         "bounds": content.compute_bounds(&parent).map(|b| (b.x(), b.y(), b.width(), b.height())),
         "fullscreen": gtk::prelude::GtkWindowExt::is_fullscreen(&parent),
     })
@@ -91,6 +88,11 @@ pub(super) struct Reader {
     title: String,
     size: (i32, i32),
     expanded: Cell<bool>,
+    closing: Cell<bool>,
+    presence: Cell<f32>,
+    extent: Cell<f32>,
+    slide_revision: Cell<u64>,
+    expand_revision: Cell<u64>,
     on_close: RefCell<Option<Box<dyn FnOnce()>>>,
     on_expand: RefCell<Option<Box<dyn Fn(bool)>>>,
 }
@@ -113,6 +115,11 @@ impl Reader {
             title: title.into(),
             size,
             expanded: Cell::new(false),
+            closing: Cell::new(false),
+            presence: Cell::new(1.),
+            extent: Cell::new(0.),
+            slide_revision: Cell::new(0),
+            expand_revision: Cell::new(0),
             on_close: RefCell::new(None),
             on_expand: RefCell::new(None),
         })
@@ -172,12 +179,19 @@ impl Reader {
             on_close();
             return;
         };
-        close_inline();
+        let previous = INLINE.with(|active| active.borrow().upgrade());
+        if let Some(previous) = previous {
+            previous.dismiss_now();
+        }
         self.previous_focus
             .set(gtk::prelude::GtkWindowExt::focus(&parent).as_ref());
-        let content = super::ripple::wrap(body);
+        let painted = super::ripple::wrap(body);
+        painted.add_css_class("reader-surface");
+        painted.set_vexpand(true);
+        painted.set_overflow(gtk::Overflow::Hidden);
+        let content = motion::surface(&painted);
         content.set_widget_name("reader-surface");
-        content.add_css_class("reader-surface");
+        content.set_overflow(gtk::Overflow::Visible);
         content.set_overflow(gtk::Overflow::Hidden);
         content.set_accessible_role(gtk::AccessibleRole::Dialog);
         content.update_property(&[
@@ -217,6 +231,10 @@ impl Reader {
         INLINE.with(|active| *active.borrow_mut() = Rc::downgrade(self));
         stage.add_overlay(&backdrop);
         stage.add_overlay(&content);
+        if self.motion() != 0 {
+            self.paint_presence(0.);
+            self.animate(false, 1.);
+        }
         if let Some(application) = stage.child() {
             application.set_can_target(false);
             application.set_can_focus(false);
@@ -230,7 +248,17 @@ impl Reader {
 
     fn remove_inline(&self, content: &gtk::Widget) {
         if let Some(stage) = content.parent().and_downcast::<gtk::Overlay>() {
-            self.set_expanded(false);
+            self.slide_revision.set(self.slide_revision.get().wrapping_add(1));
+            self.expand_revision.set(self.expand_revision.get().wrapping_add(1));
+            self.extent.set(0.);
+            if self.expanded.replace(false) {
+                if let Some(painted) = content.first_child() {
+                    painted.remove_css_class("reader-expanded");
+                }
+                if let Some(callback) = self.on_expand.borrow().as_ref() {
+                    callback(false);
+                }
+            }
             stage.remove_overlay(content);
             if let Some(backdrop) = self.backdrop.upgrade() {
                 stage.remove_overlay(&backdrop);
@@ -268,7 +296,10 @@ impl Reader {
                 button.set_visible(false);
             }
         }
-        content.add_css_class("reader-detached");
+        self.paint_presence(1.);
+        if let Some(painted) = content.first_child() {
+            painted.add_css_class("reader-detached");
+        }
         content.update_property(&[gtk::accessible::Property::Modal(false)]);
         detached.set_child(Some(&content));
         self.detached.set(Some(&detached));
@@ -288,13 +319,96 @@ impl Reader {
         }
     }
 
-    pub(super) fn close(&self) {
+    pub(super) fn close(self: &Rc<Self>) {
         if let Some(detached) = self.detached.upgrade() {
             detached.close();
-        } else if let Some(content) = self.content.upgrade() {
-            self.remove_inline(&content);
-            self.finish();
+        } else if !self.closing.replace(true) {
+            self.animate(false, 0.);
         }
+    }
+
+    fn dismiss_now(&self) {
+        if let Some(content) = self.content.upgrade() {
+            self.remove_inline(&content);
+        }
+        self.finish();
+    }
+
+    fn motion(&self) -> u32 {
+        if !motion::enabled(1) {
+            return 0;
+        }
+        if self.parent.upgrade().is_some_and(|window| window.has_css_class("motion-expressive")) {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn paint_presence(&self, value: f32) {
+        self.presence.set(value);
+        if let Some(content) = self.content.upgrade().and_downcast::<motion::Surface>() {
+            content.set_opacity(f64::from(value.clamp(0., 1.)));
+            content.set_pose(0.94 + 0.06 * value, 18. * (1. - value));
+        }
+        if let Some(backdrop) = self.backdrop.upgrade() {
+            backdrop.set_opacity(f64::from(value.clamp(0., 1.)));
+        }
+    }
+
+    fn paint_extent(&self, value: f32) {
+        self.extent.set(value);
+        if let Some(content) = self.content.upgrade() {
+            if let Some(surface) = content.first_child() {
+                if value >= 1. {
+                    surface.add_css_class("reader-expanded");
+                } else {
+                    surface.remove_css_class("reader-expanded");
+                }
+            }
+            if let Some(stage) = content.parent() {
+                stage.queue_allocate();
+            }
+        }
+    }
+
+    fn animate(self: &Rc<Self>, resize: bool, target: f32) {
+        let (revision, current) = if resize {
+            (&self.expand_revision, &self.extent)
+        } else {
+            (&self.slide_revision, &self.presence)
+        };
+        let token = revision.get().wrapping_add(1);
+        revision.set(token);
+        let from = current.get();
+        let mode = self.motion();
+        let Some(content) = self.content.upgrade() else { return };
+        let set = move |reader: &Reader, value| {
+            if resize { reader.paint_extent(value) } else { reader.paint_presence(value) }
+        };
+        if mode == 0 || !content.is_mapped() || (from - target).abs() < f32::EPSILON {
+            set(self, target);
+            if !resize && target == 0. { self.dismiss_now(); }
+            return;
+        }
+        let duration = if resize { 300_000. } else if target == 0. { 190_000. } else { 270_000. };
+        let time = glib::monotonic_time();
+        let reader = self.clone();
+        content.add_tick_callback(move |_, clock| {
+            let current_token = if resize { reader.expand_revision.get() } else { reader.slide_revision.get() };
+            if current_token != token { return glib::ControlFlow::Break; }
+            let t = if reader.motion() == 0 { 1. }
+                else { ((clock.frame_time() - time) as f32 / duration).clamp(0., 1.) };
+            let curve = if !resize && target == 0. { t * t }
+                else { 1. - (1. - t).powi(3) };
+            set(&reader, from + (target - from) * curve);
+            if t >= 1. {
+                if !resize && target == 0. { reader.dismiss_now(); }
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
     }
 
     fn finish(&self) {
@@ -307,20 +421,11 @@ impl Reader {
         self.on_expand.replace(Some(Box::new(callback)));
     }
 
-    fn set_expanded(&self, expanded: bool) {
-        if self.expanded.replace(expanded) == expanded {
+    fn set_expanded(self: &Rc<Self>, expanded: bool) {
+        if self.closing.get() || self.expanded.replace(expanded) == expanded {
             return;
         }
-        if let Some(content) = self.content.upgrade() {
-            if expanded {
-                content.add_css_class("reader-expanded");
-            } else {
-                content.remove_css_class("reader-expanded");
-            }
-            if let Some(stage) = content.parent() {
-                stage.queue_allocate();
-            }
-        }
+        self.animate(true, if expanded { 1. } else { 0. });
         if let Some(button) = self.expand_button.upgrade() {
             let (icon, label) = if expanded {
                 ("view-restore-symbolic", "Восстановить размер")

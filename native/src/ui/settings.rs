@@ -2021,6 +2021,24 @@ impl Ui {
         });
     }
 
+    pub(super) fn install_space_shortcut(self: &Rc<Self>, window: &impl IsA<gtk::Window>) {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let ui = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let Some(ui) = ui.upgrade() else { return glib::Propagation::Proceed };
+            if key == gdk::Key::space
+                && ui.settings.shortcuts.borrow().iter().zip(SHORTCUTS)
+                    .any(|(binding, (action, ..))| matches!(action, Shortcut::Play) && *binding == normalize(key, mods))
+            {
+                ui.toggle_play();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.as_ref().add_controller(keys);
+    }
+
     pub(super) fn handle_shortcut(
         self: &Rc<Self>,
         key: gdk::Key,

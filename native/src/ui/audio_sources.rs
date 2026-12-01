@@ -308,6 +308,7 @@ impl Ui {
         self.source_label.set_visible(caption.is_some());
         if let Some(caption) = caption {
             self.source_label.set_text(&format!("· {caption}"));
+            self.source_label.set_tooltip_text(Some(&caption));
         }
     }
 

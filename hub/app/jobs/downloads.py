@@ -257,6 +257,8 @@ async def handle_download_item(job: Job) -> None:
             return
         qj = dict(item.query_json or {})
         chosen = item.chosen_candidate_json
+        if chosen and chosen.get("automatic"):
+            chosen = None
         force = item.force
         user_id = item.user_id
     q = TrackQuery(**qj["query"])
@@ -274,8 +276,9 @@ async def handle_download_item(job: Job) -> None:
             qj["query"] = q.model_dump()
     meta = await complete_meta(meta) if meta else meta
     if meta:
+        catalog_duration = meta.get("duration_s")
         q = q.model_copy(update={
-            "duration_s": q.duration_s or meta.get("duration_s"),
+            "duration_s": (q.duration_s or catalog_duration) if chosen else (catalog_duration or q.duration_s),
             "isrc": q.isrc or meta.get("isrc"),
             "explicit": q.explicit if q.explicit is not None else meta.get("explicit"),
         })
@@ -330,7 +333,8 @@ async def handle_download_item(job: Job) -> None:
     held: list[Candidate] = []
     try:
         if chosen:
-            ok, last_reason = await try_candidates(item_id, user_id, q, meta, [Candidate(**chosen)], stage, force)
+            ok, last_reason = await try_candidates(item_id, user_id, q, meta, [Candidate(**chosen)], stage, force,
+                                                   pinned=True)
             if ok:
                 return
         else:
@@ -338,12 +342,13 @@ async def handle_download_item(job: Job) -> None:
 
             # the file the user has just listened to (GET /api/listen) goes first: they get what they heard
             heard = await listened_candidate(meta.get("track_ref"))
-            if heard and meta and (not guard or trusted_original(heard, mcfg)):
+            if (heard and meta and rank_candidates(pq, [heard], mcfg, automatic=True)
+                    and (not guard or trusted_original(heard, mcfg))):
                 ok, last_reason = await try_candidates(item_id, user_id, q, meta, [heard], stage, force)
                 if ok:
                     return
             for p in providers:
-                cands, err = await search_provider(p, pq, item_id)
+                cands, err = await search_provider(p, pq, item_id, automatic=bool(meta))
                 if err:
                     errors.append(err)
                     continue
@@ -394,29 +399,51 @@ async def handle_download_item(job: Job) -> None:
         await update_item(item_id, status="needs_review", error=f"Ни один кандидат не подошёл ({last_reason})")
 
 
-async def search_provider(p, q: TrackQuery, item_id: int, *, limit: int = 15,
-                          enrich_top_n: int | None = None) -> tuple[list[Candidate], str | None]:
-    """Search one provider, rank its results and enrich the top ones (hitmoz: Explicit, real bitrate).
-    Listening asks for fewer results and enrichments (`limit`, `enrich_top_n`): it has to start fast.
-    Files uploaded after the source's cutoff (`sources.uploaded_before`) are dropped."""
+async def search_provider(
+    p, q: TrackQuery, item_id: int, *, limit: int = 15, enrich_top_n: int | None = None,
+    automatic: bool = True, timeout_s: float | None = None,
+) -> tuple[list[Candidate], str | None]:
+    """Search, then check Hitmoz track pages before ranking the full-file options for automatic playback/download."""
     cfg = get_settings().cfg.matching
     cutoffs = get_settings().cfg.sources.uploaded_before
     n_enrich = cfg.enrich_top_n if enrich_top_n is None else enrich_top_n
+    deadline = asyncio.get_running_loop().time() + timeout_s if timeout_s is not None else None
+    timeout_error = f"{p.name}: превышено время ожидания поиска"
     try:
-        raw = await p.search(q, limit=limit)
+        raw = await asyncio.wait_for(p.search(q, limit=limit), timeout_s)
+    except TimeoutError:
+        return [], timeout_error
     except ProviderError as e:
         return [], f"{p.name}: {e}"
     except Exception as e:
         log.warning("provider %s search failed: %r", p.name, e, extra={"item_id": item_id})
         return [], f"{p.name}: {e!r}"
-    ranked = rank_candidates(q, [c for c in raw if uploaded_in_time(c, cutoffs)], cfg)
-    if ranked and n_enrich:
-        top = ranked[:n_enrich]
-        enriched = await asyncio.gather(*(p.enrich(c) for c in top), return_exceptions=True)
+    ranked = rank_candidates(q, [c for c in raw if uploaded_in_time(c, cutoffs)], cfg,
+                             automatic=automatic, allow_missing_duration=True)
+    if not ranked:
+        return [], None
+    if automatic and p.name == "hitmoz":
+        n_enrich = len(ranked)
+    elif automatic and not n_enrich and q.duration_s and not any(c.duration_s for c in ranked):
+        n_enrich = cfg.enrich_top_n
+    top = ranked[:n_enrich]
+    timed_out = False
+    if top:
+        tasks = [asyncio.create_task(p.enrich(c)) for c in top]
+        try:
+            remaining = None if deadline is None else max(0, deadline - asyncio.get_running_loop().time())
+            _, pending = await asyncio.wait(tasks, timeout=remaining)
+            timed_out = bool(pending)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            enriched = await asyncio.gather(*tasks, return_exceptions=True)
         top = [e if isinstance(e, Candidate) else c for c, e in zip(top, enriched, strict=True)]
-        # the track page may tell the upload date the search didn't
-        ranked = rank_candidates(q, [c for c in top if uploaded_in_time(c, cutoffs)] + ranked[n_enrich:], cfg)
-    return ranked, None
+    # Track pages can supply or correct duration, title, version, bitrate and upload date.
+    ranked = rank_candidates(q, [c for c in top + ranked[n_enrich:] if uploaded_in_time(c, cutoffs)], cfg,
+                             automatic=automatic)
+    return ranked, timeout_error if timed_out and not ranked else None
 
 
 async def search_reuploads(q: TrackQuery, item_id: int, *, searched: list | None = None) -> list[Candidate]:
@@ -432,7 +459,8 @@ async def search_reuploads(q: TrackQuery, item_id: int, *, searched: list | None
 
 
 async def try_candidates(item_id: int, user_id: int, q: TrackQuery, meta: dict[str, Any], cands: list[Candidate],
-                         stage: Path, force: bool, *, warning: str | None = None) -> tuple[bool, str]:
+                         stage: Path, force: bool, *, warning: str | None = None,
+                         pinned: bool = False) -> tuple[bool, str]:
     """Download candidates one by one until one passes the post-download check and is imported. `warning` goes
     to the imported track's warnings."""
     pcfg = get_settings().cfg
@@ -441,8 +469,10 @@ async def try_candidates(item_id: int, user_id: int, q: TrackQuery, meta: dict[s
         provider = svc.providers.get(cand.provider)
         if provider is None:
             continue
-        await update_item(item_id, status="downloading", provider=cand.provider,
-                          chosen_candidate_json=cand.model_dump(mode="json"), progress=0)
+        choice = cand.model_dump(mode="json")
+        if not pinned:
+            choice["automatic"] = True  # a job retry searches again; a user's selection remains pinned
+        await update_item(item_id, status="downloading", provider=cand.provider, chosen_candidate_json=choice, progress=0)
         last_pub = [0.0]
         loop = asyncio.get_running_loop()
 

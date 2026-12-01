@@ -128,8 +128,7 @@ async def env(hub_env, src_mp3):
         return httpx.Response(200, json={"subsonic-response": {**ok}})
 
     async with app.router.lifespan_context(app):
-        # the fake provider enriches every file as explicit, as before
-        fake = FakeProvider("hitmoz", found, src=src, explicit={"1": True, "2": True})
+        fake = FakeProvider("hitmoz", found, src=src, explicit={"1": False})
         svc.providers = {"hitmoz": fake}
         svc.deezer = FakeDeezer(duration_s=4, preview=None, cover_url="https://img.test/cover.jpg")
         config.get_settings().cfg.sources.ru = ["hitmoz"]
@@ -257,6 +256,7 @@ def explicit_catalog_with_reuploads(env, *, hitmoz_uploaded: date, reuploaded: b
     dz.track = dz.track.model_copy(update={"explicit": True})
     dz.album = dz.album.model_copy(update={"tracks": [dz.track]})
     env["fake"].cands = lambda q: [c.model_copy(update={"upload_date": hitmoz_uploaded}) for c in found(q)]
+    env["fake"].explicit["1"] = True
     return add_reuploads(env, has_track=reuploaded)
 
 
@@ -266,6 +266,27 @@ async def download_one(c, item: dict) -> dict:
     await drain_jobs()
     item = (await c.get("/api/downloads")).json()[0]
     return (await c.get(f"/api/downloads/{item['id']}")).json()
+
+
+async def test_catalog_download_uses_verified_highest_bitrate_from_hitmoz(env, monkeypatch):
+    hm = env["fake"]
+    hm.cands = lambda q: [found(q)[0].model_copy(update={"provider_id": str(i), "bitrate_kbps": None})
+                          for i in range(5)]
+    bitrates = {"0": 128, "1": 320, "3": 192, "4": 256}
+
+    async def enrich(candidate):
+        return candidate.model_copy(update={
+            "extra": {"version": "Live"} if candidate.provider_id == "1" else {},
+            "bitrate_kbps": bitrates.get(candidate.provider_id),
+            "explicit": False,
+            "enriched": True,
+        })
+
+    monkeypatch.setattr(hm, "enrich", enrich)
+    item = await download_one(env["client"], {"artist": "Кино", "title": "Группа крови"})
+    assert item["status"] == "done", item
+    assert item["chosen"]["provider_id"] == "4" and item["chosen"]["bitrate_kbps"] == 256
+    assert hm.fetched == 1
 
 
 async def test_explicit_russian_track_takes_an_uncensored_reupload_over_a_new_copy(env):

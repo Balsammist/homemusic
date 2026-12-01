@@ -128,8 +128,7 @@ async def test_listen_picks_the_ranked_file_and_streams_ranges(env):
     r = await c.get(out["stream_url"])
     assert r.status_code == 200 and r.content == AUDIO
 
-    # listening has to start fast: a short search and no track pages (a download asks for 15 and 3)
-    assert hm.limits == [4]
+    assert hm.limits == [15]  # include matching duplicates; skip the karaoke page
 
     # the choice is cached; once heard, its track page is checked, and a download of this ref tries it first
     await c.get("/api/listen", params={"ref": "dz:100"})
@@ -138,8 +137,106 @@ async def test_listen_picks_the_ranked_file_and_streams_ranges(env):
 
     heard = await listened_candidate("dz:100")
     assert heard is not None and heard.provider_id == "1" and heard.enriched
-    assert hm.enriched == ["1"]
+    assert hm.enriched == ["1", "2"]
     assert await listened_candidate("dz:101") is None
+
+
+async def test_hitmoz_uses_highest_known_bitrate_after_checking_matching_duplicates(env, monkeypatch):
+    from app.services import svc
+
+    hm = env["hm"]
+    hm.cands = [cand(str(i), "https://cdn.test/good.mp3", bitrate=None) for i in range(7)]
+    details = {
+        "0": {"bitrate_kbps": 192},
+        "1": {"bitrate_kbps": 320, "extra": {"version": "Live"}},
+        "2": {"bitrate_kbps": 320, "duration_s": 270},
+        "3": {"bitrate_kbps": 320, "artist": "Ария"},
+        "4": {"bitrate_kbps": 320, "title": "Пачка сигарет"},
+        "6": {"bitrate_kbps": 256},
+    }
+
+    async def enrich(candidate):
+        return candidate.model_copy(update={"enriched": True, **details.get(candidate.provider_id, {})})
+
+    monkeypatch.setattr(hm, "enrich", enrich)
+    svc.providers["ytdlp"] = FakeProvider("ytdlp", [cand("yt", "https://cdn.test/good.mp3", provider="ytdlp")])
+    from app.config import get_settings
+    get_settings().cfg.sources.ru.append("ytdlp")
+    response = await env["client"].get("/api/listen", params={"ref": "dz:100"})
+    assert response.status_code == 200, response.text
+    assert response.json()["source_ref"] == "file:hitmoz:6"
+    assert response.json()["bitrate_kbps"] == 256
+    assert not any(call.request.url.host == "cdn.test" for call in env["mock"].calls)
+
+
+async def test_hitmoz_enrichment_keeps_completed_match_when_one_page_times_out(env, monkeypatch):
+    from app import listen
+
+    hm = env["hm"]
+    hm.cands = [
+        cand("slow", "https://cdn.test/good.mp3", bitrate=None),
+        cand("fast", "https://cdn.test/good.mp3", bitrate=None),
+        cand("different", "https://cdn.test/good.mp3", title="Пачка сигарет"),
+    ]
+    slow_started, slow_cancelled = asyncio.Event(), asyncio.Event()
+    checked = []
+
+    async def enrich(candidate):
+        checked.append(candidate.provider_id)
+        if candidate.provider_id == "slow":
+            slow_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                slow_cancelled.set()
+        await slow_started.wait()
+        return candidate.model_copy(update={"enriched": True, "bitrate_kbps": 256})
+
+    monkeypatch.setattr(hm, "enrich", enrich)
+    monkeypatch.setattr(listen, "SEARCH_TIMEOUT_S", 0.2)
+    response = await asyncio.wait_for(env["client"].get("/api/listen", params={"ref": "dz:100"}), 3)
+    assert response.json()["source_ref"] == "file:hitmoz:fast"
+    assert response.json()["bitrate_kbps"] == 256
+    assert set(checked) == {"slow", "fast"} and slow_cancelled.is_set()
+    assert not any(call.request.url.host == "cdn.test" for call in env["mock"].calls)
+
+
+async def test_incompatible_youtube_recordings_are_never_full_playback_fallbacks(env):
+    from app.config import get_settings
+    from app.services import svc
+
+    get_settings().cfg.sources.ru.append("ytdlp")
+    env["hm"].cands = [cand("cover", "https://cdn.test/good.mp3", title="Группа крови (Cover)")]
+    yt = FakeProvider("ytdlp", [
+        cand("wrong-title", "https://cdn.test/good.mp3", provider="ytdlp", title="Пачка сигарет"),
+        cand("live", "https://cdn.test/good.mp3", provider="ytdlp").model_copy(
+            update={"extra": {"original_title": "Кино - Группа крови (Live)"}}),
+        cand("wrong-duration", "https://cdn.test/good.mp3", provider="ytdlp").model_copy(
+            update={"duration_s": 90}),
+    ])
+    svc.providers["ytdlp"] = yt
+    c = env["client"]
+    response = await c.get("/api/listen/stream", params={"ref": "dz:100", "full": "1"})
+    assert response.status_code == 503, response.text
+    assert not any(call.request.url.host == "cdn.test" for call in env["mock"].calls)
+
+    yt.cands.append(cand("match", "https://cdn.test/good.mp3", provider="ytdlp"))
+    response = await c.get("/api/listen", params={"ref": "dz:100"})
+    assert response.json()["source_ref"] == "file:ytdlp:match"
+
+
+async def test_older_cached_automatic_pick_is_checked_again(env):
+    from app.catalog.cache import cache_set
+    from app.listen import Choice, _payload
+
+    ref = "dz:100"
+    old = cand("old", "https://cdn.test/good.mp3", provider="ytdlp")
+    stored = _payload(Choice(ref, "full", old.artist, old.title, 245, candidate=old, verified=True))
+    stored.pop("selection_version")
+    await cache_set(f"listen:{ref}", stored, 86400)
+    env["hm"].cands = [cand("better", "https://cdn.test/good.mp3")]
+    response = await env["client"].get("/api/listen", params={"ref": ref})
+    assert response.json()["source_ref"] == "file:hitmoz:better"
 
 
 async def test_slow_listen_releases_auth_connection_before_resolving_and_allows_likes(env, monkeypatch):
@@ -316,7 +413,7 @@ async def test_prefetch_picks_and_opens_tracks_on_screen(env):
     assert (await c.post("/api/listen/prefetch", json={"refs": []})).json()["queued"] == 0
 
 
-async def test_censored_copy_is_not_downloaded_and_is_picked_again(env):
+async def test_censored_copy_is_rejected_before_playback(env):
     from app import listen
     from app.services import svc
 
@@ -324,13 +421,15 @@ async def test_censored_copy_is_not_downloaded_and_is_picked_again(env):
     svc.deezer.track = svc.deezer.track.model_copy(update={"explicit": True})
     hm.cands = [cand("1", "https://cdn.test/good.mp3"), cand("3", "https://cdn.test/good.mp3", bitrate=256)]
     hm.explicit = {"1": False, "3": True}  # only the track pages tell: "1" is the clean copy
-    url = (await c.get("/api/listen", params={"ref": "dz:100"})).json()["stream_url"]
-    assert (await c.get(url, headers={"Range": "bytes=0-9"})).status_code == 206
-    assert await listen.listened_candidate("dz:100") is None  # a download searches as usual
+    r = await c.get("/api/listen", params={"ref": "dz:100"})
+    assert r.json()["source_ref"] == "file:hitmoz:3"
+    assert (await c.get(r.json()["stream_url"], headers={"Range": "bytes=0-9"})).status_code == 206
+    heard = await listen.listened_candidate("dz:100")
+    assert heard is not None and heard.provider_id == "3"
     await listen.reset()
     r = await c.get("/api/listen", params={"ref": "dz:100"})
-    assert r.json()["page_url"] == "https://hitmoz.test/song/3"  # remembered from the download-grade search
-    assert hm.searched == 2
+    assert r.json()["page_url"] == "https://hitmoz.test/song/3"
+    assert hm.searched == 1
 
 
 async def test_expired_link_is_renewed(env):

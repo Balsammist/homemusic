@@ -10,8 +10,8 @@ search + rank). Picking it is what takes seconds, so it is kept off the tap:
   yt-dlp slot goes to a user request first;
 - a tap that finds nothing ready searches all sources at once and takes the first one in source order that has
   the track. The stream itself opens the file; when it does not open, the next candidate takes over.
-Ranking skips the track page (hitmoz: Explicit/Clean, real bitrate). Once the user has listened, the Hub checks
-the chosen file in the background; a download of that ref tries the heard file first if the check passed.
+Hitmoz track pages supply version and bitrate for automatic ranking. Once the user has listened, the Hub checks
+any remaining unverified choice in the background; a download of that ref tries the heard file first if it fits.
 Owned tracks play from the library; when no source has the track, Deezer's 30 s preview plays (`kind="preview"`).
 
 A provider's file found in the Files tab of the search is listened to the same way, by its ref "file:<provider>:<id>"
@@ -77,8 +77,10 @@ MISS_TTL_S = 30 * 60  # the prefetch skips a track that was not found for this l
 # A source failed (network, site down): a preview picked meanwhile is not remembered and is kept in memory this long
 TRANSIENT_TTL_S = 60
 PREVIEW_S = 30
-# Fewer search results than a download's 15 (when its API fails, YouTube Music looks up each one) and no track pages
+# YouTube Music can look up each result separately when its API fails.
 SEARCH_LIMIT = 4
+HITMOZ_SEARCH_LIMIT = 15
+SELECTION_VERSION = 2
 PROBE_RANGE = "bytes=0-0"
 HEARD_CHECK_WAIT_S = 10  # a download waits this long for the check of the file just heard
 PREFETCH_WORKERS = 3
@@ -249,7 +251,13 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
             assert c.path is not None
             return await _lighten(c, Media(c, path=c.path), c.path, _library_ident(c.path), ahead) if lite                 else Media(c, path=c.path)
         if _downloads_only(c):
-            await _predownload(c)
+            try:
+                await _predownload(c)
+            except ListenError:
+                if retry or not c.pquery:
+                    raise
+                c = await choose(ref, background=ahead, stale=c, full_only=full_only)
+                continue
             _heard(c)
             assert c.local is not None
             media = Media(c, path=c.local, media_type=local_media_type(c.local))
@@ -754,11 +762,9 @@ async def _opens_bounded(choice: Choice) -> bool:
 
 
 async def _search(ref: str, p, pq: TrackQuery, trouble: list[str], *, timeout_s: float | None = None) -> list[Candidate]:
-    try:
-        cands, err = await asyncio.wait_for(search_provider(p, pq, 0, limit=SEARCH_LIMIT, enrich_top_n=0),
-                                          SEARCH_TIMEOUT_S if timeout_s is None else timeout_s)
-    except TimeoutError:
-        cands, err = [], f"{p.name}: превышено время ожидания поиска"
+    limit = HITMOZ_SEARCH_LIMIT if p.name == "hitmoz" else SEARCH_LIMIT
+    cands, err = await search_provider(p, pq, 0, limit=limit, enrich_top_n=0,
+                                      timeout_s=SEARCH_TIMEOUT_S if timeout_s is None else timeout_s)
     if err:
         log.info("listen %s: %s", ref, err)
         trouble.append(err)
@@ -776,6 +782,7 @@ async def _search_all(ref: str, providers: list, pq: TrackQuery, trouble: list[s
     finally:
         for t in tasks:
             t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _resolve_hitmoz(ref: str, id_: str, probe: bool) -> Choice:
@@ -1193,6 +1200,10 @@ async def _after_heard(c: Choice) -> None:
             enriched = None
         if enriched is not None and c.candidate is cand:
             if _still_fits(c, enriched):
+                if cand.download_url and enriched.download_url != cand.download_url:
+                    # The verified variant may be a different bitrate. Keep the current byte stream intact.
+                    await _save(replace(c, candidate=enriched, source=None, heard=False, verified=True, checking=None))
+                    return
                 c.candidate, c.verified = enriched, True
             else:
                 log.info("listen %s: %s does not fit after its track page, picking again", c.ref, cand.page_url)
@@ -1205,16 +1216,16 @@ def _still_fits(c: Choice, enriched: Candidate) -> bool:
     if not c.pquery:
         return True
     q = TrackQuery(**c.pquery)
-    if q.explicit and enriched.explicit is False:
-        return False  # the censored copy of an explicit track
-    return bool(rank_candidates(q, [enriched], get_settings().cfg.matching))
+    return bool(rank_candidates(q, [enriched], get_settings().cfg.matching, automatic=True))
 
 
 async def _repick(c: Choice, provider) -> None:
     """A download-grade search (track pages of the top results) of the source the heard file came from; the best
     file is remembered for the next listen (the one playing now stays: a seek must hit the same file)."""
     assert c.pquery is not None
-    cands, err = await search_provider(provider, TrackQuery(**c.pquery), 0, limit=SEARCH_LIMIT)
+    limit = HITMOZ_SEARCH_LIMIT if provider.name == "hitmoz" else SEARCH_LIMIT
+    cands, err = await search_provider(provider, TrackQuery(**c.pquery), 0, limit=limit,
+                                      timeout_s=SEARCH_TIMEOUT_S)
     if err or not cands:
         await cache_delete(_key(c.ref))
         return
@@ -1238,6 +1249,7 @@ async def _save(c: Choice) -> None:
 
 def _payload(c: Choice) -> dict:
     return {
+        "selection_version": SELECTION_VERSION,
         "kind": c.kind,
         "artist": c.artist,
         "title": c.title,
@@ -1271,6 +1283,8 @@ async def _remembered(ref: str, *, library: bool = True) -> Choice | None:
     try:
         d = await cache_get(_key(ref))
         if not d:
+            return None
+        if ref.startswith("dz:") and d.get("selection_version") != SELECTION_VERSION:
             return None
         cand = Candidate(**d["candidate"]) if d.get("candidate") else None
         c = Choice(ref, d["kind"], d["artist"], d["title"], d.get("duration_s"), candidate=cand,

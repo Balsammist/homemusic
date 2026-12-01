@@ -79,6 +79,21 @@ def test_parse_track_page_explicit():
     assert d["upload_date"] == date(2017, 8, 30)
 
 
+def test_full_download_bitrate_comes_from_the_selected_option():
+    page = """
+        <select class="p-track-select">
+          <option value="/get/music/unknown.mp3">MP3</option>
+          <option value="/get/music/192.mp3">192 Kbps</option>
+          <option value="/get/cuts/clip.mp3">320 Kbps</option>
+        </select>
+        <div class="p-track-info__text">256 Kbps 04:04</div>
+    """
+    d = parse_track_page(page, BASE)
+    assert (d["download_url"], d["bitrate_kbps"]) == (f"{BASE}/get/music/192.mp3", 192)
+    d = parse_track_page(page + '<a class="p-track-download__btn" href="/get/music/main.mp3"></a>', BASE)
+    assert (d["download_url"], d["bitrate_kbps"]) == (f"{BASE}/get/music/main.mp3", 256)
+
+
 def test_detect_canonical():
     assert detect_canonical(fx("album.html")) == f"{BASE}/album/488389"
     assert detect_canonical("<html><head></head></html>") is None

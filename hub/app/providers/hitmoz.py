@@ -280,20 +280,22 @@ def parse_track_page(html: str, base_url: str) -> dict:
                 "size_mb": float(size.group(1).replace(",", ".")) if size else None,
             }
         )
-    full = [o for o in options if _is_full_download(o["url"])]
-    best = max(full, key=lambda o: o["bitrate_kbps"] or 0) if full else None
-    download_url = best["url"] if best else None
-    if download_url is None:
-        btn = tree.css_first("a.p-track-download__btn")
-        href = abs_url(btn.attributes.get("href"), base_url) if btn is not None else None
-        download_url = href if _is_full_download(href) else None
-
     info = tree.css_first(".p-track-info__text")
     info_text = _text(info).replace("\xa0", " ")
-    info_br = _BITRATE_RE.search(info_text)
-    info_size = _SIZE_RE.search(info_text)
-    bitrate = (best or {}).get("bitrate_kbps") or (int(info_br.group(1)) if info_br else None)
-    size_mb = (best or {}).get("size_mb") or (float(info_size.group(1).replace(",", ".")) if info_size else None)
+    full = {o["url"]: o for o in options if _is_full_download(o["url"])}
+    btn = tree.css_first("a.p-track-download__btn")
+    href = abs_url(btn.attributes.get("href"), base_url) if btn is not None else None
+    if _is_full_download(href):
+        main = full.get(href, {})
+        info_br = _BITRATE_RE.search(info_text)
+        info_size = _SIZE_RE.search(info_text)
+        full[href] = {
+            "url": href,
+            "bitrate_kbps": main.get("bitrate_kbps") or (int(info_br.group(1)) if info_br else None),
+            "size_mb": main.get("size_mb") or (float(info_size.group(1).replace(",", ".")) if info_size else None),
+        }
+    best = max(full.values(), key=lambda o: o["bitrate_kbps"] or 0, default={})
+    download_url = best.get("url")
 
     artist_id = None
     artist_link = info.css_first('a[href^="/artist/"]') if info is not None else None
@@ -319,8 +321,8 @@ def parse_track_page(html: str, base_url: str) -> dict:
         "explicit": _explicit_flag(full_title),
         "options": options,
         "download_url": download_url,
-        "bitrate_kbps": bitrate,
-        "size_mb": size_mb,
+        "bitrate_kbps": best.get("bitrate_kbps"),
+        "size_mb": best.get("size_mb"),
         "duration_s": parse_duration(info_text),
         "upload_date": upload_date_from_url(download_url),
         "artist_id": artist_id,
@@ -634,6 +636,8 @@ class HitmozProvider:
         d = parse_track_page(html, base)
         if not d["full_title"] and not d["options"]:
             raise ProviderError("hitmoz: не удалось разобрать страницу трека (вёрстка изменилась?)")
+        if d["id"] and d["id"] != c.provider_id:
+            raise ProviderError("hitmoz: открылась страница другого трека")
         extra = dict(c.extra)
         extra.update(
             full_title=d["full_title"],
@@ -649,8 +653,12 @@ class HitmozProvider:
         if d["download_url"]:
             update["download_url"] = d["download_url"]
             update["upload_date"] = d["upload_date"] or c.upload_date
-        if d["bitrate_kbps"]:
+        if d["download_url"]:
             update["bitrate_kbps"] = d["bitrate_kbps"]
+        if d["artist"]:
+            update["artist"] = d["artist"]
+        if d["title"]:
+            update["title"] = d["title"]
         if d["duration_s"]:
             update["duration_s"] = d["duration_s"]
         if not c.cover_url and d["cover_url"]:
@@ -658,7 +666,7 @@ class HitmozProvider:
         return c.model_copy(update=update)
 
     async def fetch(self, c: Candidate, dest_dir: Path, on_progress: ProgressCb | None = None) -> Path:
-        """Download the 320 kbps `/get/music/` file (302 -> CDN) to `dest_dir/hitmoz_<id>.mp3`."""
+        """Download the selected full `/get/music/` file (302 -> CDN) to `dest_dir/hitmoz_<id>.mp3`."""
         if not _is_full_download(c.download_url):
             c = await self.enrich(c)
         if not _is_full_download(c.download_url):
@@ -682,7 +690,7 @@ class HitmozProvider:
             )
 
     async def stream(self, c: Candidate) -> StreamSource:
-        """The same 320 kbps `/get/music/` file as `fetch` (302 -> CDN), for listening through the Hub."""
+        """The same full `/get/music/` file as `fetch`, for listening through the Hub."""
         if not _is_full_download(c.download_url):
             c = await self.enrich(c)
         if not _is_full_download(c.download_url):

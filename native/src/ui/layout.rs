@@ -232,3 +232,101 @@ impl Ui {
         }
     }
 }
+
+// GtkBox distributes scarce width between labels even when the first is the
+// primary identity. Allocate the leading labels in reading order instead.
+mod priority {
+    use super::*;
+    use gtk::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct Line(pub Cell<i32>);
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Line {
+        const NAME: &'static str = "HomeMusicPriorityLine";
+        type Type = super::PriorityLine;
+        type ParentType = gtk::LayoutManager;
+    }
+
+    impl ObjectImpl for Line {}
+
+    impl LayoutManagerImpl for Line {
+        fn measure(
+            &self, widget: &gtk::Widget, orientation: gtk::Orientation, _: i32,
+        ) -> (i32, i32, i32, i32) {
+            let children = visible_children(widget);
+            let mut minimum = 0;
+            let mut natural = 0;
+            for child in &children {
+                let (min, nat, _, _) = child.measure(orientation, -1);
+                if orientation == gtk::Orientation::Horizontal {
+                    minimum += min;
+                    natural += preferred_width(child, nat);
+                } else {
+                    minimum = minimum.max(min);
+                    natural = natural.max(nat);
+                }
+            }
+            if orientation == gtk::Orientation::Horizontal {
+                let gaps = self.0.get() * children.len().saturating_sub(1) as i32;
+                minimum += gaps;
+                natural += gaps;
+            }
+            (minimum, natural, -1, -1)
+        }
+
+        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, _: i32) {
+            let children = visible_children(widget);
+            let spacing = self.0.get();
+            let gaps = spacing * children.len().saturating_sub(1) as i32;
+            let mut remaining = width - gaps;
+            let measures: Vec<_> = children.iter().map(|child| {
+                let (min, nat, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+                (min, preferred_width(child, nat))
+            }).collect();
+            let mut reserve: i32 = measures.iter().map(|(min, _)| min).sum();
+            let mut x = 0;
+            for (child, (minimum, natural)) in children.iter().zip(measures) {
+                reserve -= minimum;
+                let allocation = natural.min((remaining - reserve).max(minimum)).min(remaining.max(0));
+                let (_, natural_height, _, _) = child.measure(gtk::Orientation::Vertical, allocation);
+                let child_height = natural_height.min(height);
+                let offset = gtk::graphene::Point::new(x as f32, (height - child_height) as f32 * 0.5);
+                child.allocate(allocation, child_height, -1,
+                    Some(gtk::gsk::Transform::new().translate(&offset)));
+                remaining -= allocation;
+                x += allocation + spacing;
+            }
+        }
+    }
+
+    fn visible_children(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+        std::iter::successors(widget.first_child(), |child| child.next_sibling())
+            .filter(|child| child.should_layout())
+            .collect()
+    }
+
+    fn preferred_width(child: &gtk::Widget, fallback: i32) -> i32 {
+        if let Some(label) = child.downcast_ref::<gtk::Label>() {
+            let layout = label.layout().copy();
+            layout.set_width(-1);
+            layout.set_ellipsize(gtk::pango::EllipsizeMode::None);
+            return fallback.max(layout.pixel_size().0 + 1);
+        }
+        fallback
+    }
+}
+
+glib::wrapper! {
+    pub struct PriorityLine(ObjectSubclass<priority::Line>) @extends gtk::LayoutManager;
+}
+
+pub(super) fn priority_line(spacing: i32) -> gtk::Box {
+    use gtk::subclass::prelude::ObjectSubclassIsExt;
+    let row = hbox(0);
+    let manager: PriorityLine = glib::Object::new();
+    manager.imp().0.set(spacing);
+    row.set_layout_manager(Some(manager));
+    row
+}

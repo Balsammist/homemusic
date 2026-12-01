@@ -117,6 +117,7 @@ enum Event {
 struct Ui {
     window: gtk::ApplicationWindow,
     navigation_stage: motion::Stage,
+    home_button: gtk::Button,
     artwork_layer: motion::ArtworkLayer,
     navigation_origin: RefCell<Option<motion::Origin>>,
     pending_origin: RefCell<Option<(u64, motion::Origin)>>,
@@ -784,13 +785,15 @@ pub fn build(app: &gtk::Application, present: bool) {
     let like_button = icon_button("emblem-favorite-symbolic", "В любимое", "flat now-like");
     like_button.set_sensitive(false);
     like_button.set_valign(gtk::Align::Center);
+    like_button.set_widget_name("now-like");
     let track_details = vbox(4);
+    track_details.set_hexpand(true);
     track_identity.add_css_class("now-track-details");
     track_details.append(&now_title);
     track_identity.append(&track_details);
     track_identity.append(&like_button);
     details_panel.append(&track_identity);
-    let now_byline = hbox(6);
+    let now_byline = layout::priority_line(6);
     track_details.append(&now_byline);
     let now_artist = label("", "now-byline-text");
     now_artist.set_visible(false);
@@ -812,12 +815,13 @@ pub fn build(app: &gtk::Application, present: bool) {
     let now_lyrics = lyric_display::NowLyrics::new();
     details_panel.append(now_lyrics.widget());
     let source_label = label("", "small muted now-source");
+    source_label.set_widget_name("now-source-caption");
     source_label.set_single_line_mode(true);
     source_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    source_label.set_max_width_chars(22);
     source_label.set_valign(gtk::Align::Center);
     source_label.set_visible(false);
-    let source_button = button("Источник аудио", None, "now-action");
+    let source_button = button("Источник аудио", None, "now-action now-source-action");
+    set_action_label(&source_button, "Источник аудио");
     let source_row = hbox(8);
     let source_glyph = gtk::Overlay::new();
     source_glyph.set_size_request(24, 24);
@@ -826,9 +830,10 @@ pub fn build(app: &gtk::Application, present: bool) {
     source_glyph.set_child(Some(&source_icon));
     source_row.append(&source_glyph);
     source_row.set_valign(gtk::Align::Center);
-    let source_text = hbox(6);
+    let source_text = layout::priority_line(6);
+    source_text.set_hexpand(true);
     source_text.set_valign(gtk::Align::Center);
-    let source_title = label("Источник аудио", "");
+    let source_title = label("Источник", "");
     source_title.set_valign(gtk::Align::Baseline);
     source_label.set_valign(gtk::Align::Baseline);
     source_text.append(&source_title);
@@ -843,10 +848,8 @@ pub fn build(app: &gtk::Application, present: bool) {
     source_button.set_child(Some(&source_row));
     let about_track = button("О треке", Some("text-x-generic-symbolic"), "now-action");
     let now_artist_card = artist_preview::ArtistCard::new();
-    for button in [&source_button, &about_track] {
-        if let Some(row) = button.child() {
-            row.set_halign(gtk::Align::Start);
-        }
+    if let Some(row) = about_track.child() {
+        row.set_halign(gtk::Align::Start);
     }
     let now_actions = vbox(2);
     now_actions.add_css_class("now-actions");
@@ -888,7 +891,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     mini_text.append(&mini_title);
     let mini_album = label("", "small muted");
     mini_album.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    let mini_byline = hbox(6);
+    let mini_byline = layout::priority_line(6);
     mini_byline.append(&mini_artist);
     let mini_separator = metadata_dot();
     mini_separator.set_visible(false);
@@ -1033,6 +1036,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     let ui = Rc::new(Ui {
         window,
         navigation_stage,
+        home_button: home.clone(),
         artwork_layer,
         navigation_origin: RefCell::new(None),
         pending_origin: RefCell::new(None),
@@ -1674,6 +1678,17 @@ pub fn build(app: &gtk::Application, present: bool) {
             }
         });
     }
+    ui.install_space_shortcut(&ui.window);
+    if let Some(app) = ui.window.application() {
+        let weak = Rc::downgrade(&ui);
+        app.connect_window_added(move |_, window| {
+            if let Some(ui) = weak.upgrade()
+                && window != ui.window.upcast_ref::<gtk::Window>()
+            {
+                ui.install_space_shortcut(window);
+            }
+        });
+    }
     let keys = gtk::EventControllerKey::new();
     {
         let u = ui.clone();
@@ -2009,6 +2024,9 @@ impl Ui {
         let source = ripple::take_source(&self.window);
         let movement = self.history_move.get();
         let origin = self.navigation_origin.borrow_mut().take().or_else(|| {
+            if movement == 0 && key == "home" && motion::container_enabled(self.motion_mode.get()) {
+                return self.navigation_stage.origin(&self.home_button);
+            }
             if movement != 0 || refresh || key.starts_with("search:") || !motion::container_enabled(self.motion_mode.get()) {
                 return None;
             }

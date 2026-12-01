@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from urllib.parse import quote
+import asyncio
+
+from sqlalchemy import select
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -11,7 +14,9 @@ from starlette.background import BackgroundTask
 from app import listen
 from app.api.schemas import ListenOut, ListenPrefetchIn, ListenPrefetchOut
 from app.auth import current_user
-from app.models import User
+from app.models import Track, User
+from app.db import session_scope
+from app.providers.base import file_ref
 
 router = APIRouter(prefix="/api/listen", tags=["listen"])
 
@@ -23,23 +28,64 @@ async def _choose(ref: str) -> listen.Choice:
         raise HTTPException(e.status, str(e)) from e
 
 
-@router.get("", response_model=ListenOut)
-async def resolve(ref: str, user: User = Depends(current_user)):
-    """Picks the file (may take a while: providers are searched), then the client plays `stream_url`."""
-    c = await _choose(ref)
+async def _library_metadata(c: listen.Choice) -> dict:
+    if c.kind != "library" or not c.path:
+        return {}
+    async with session_scope() as session:
+        track = (await session.execute(
+            select(Track).where(Track.path == c.path.relative_to(listen.get_settings().library_dir).as_posix())
+            .limit(1)
+        )).scalar_one_or_none()
+    try:
+        size = (await asyncio.to_thread(c.path.stat)).st_size
+    except OSError:
+        size = None
+    return {
+        "source_ref": f"nd:{c.nd_song_id}" if c.nd_song_id else c.ref,
+        "provider": track.source if track else None,
+        "bitrate_kbps": track.bitrate_kbps if track else None,
+        "codec": track.codec if track else None,
+        "format": c.path.suffix.lstrip(".") or None,
+        "size_bytes": size,
+        "downloaded": True,
+    }
+
+
+async def _listen_info(c: listen.Choice) -> ListenOut:
     cand = c.candidate
+    fields = {
+        "source_ref": file_ref(cand.provider, cand.provider_id) if cand else c.ref,
+        "provider": cand.provider if cand else None,
+        "bitrate_kbps": cand.bitrate_kbps if cand else None,
+        "format": cand.extra.get("audio_ext") if cand else None,
+        "size_bytes": cand.extra.get("size_bytes") if cand else None,
+    }
+    fields.update(await _library_metadata(c))
     return ListenOut(
         ref=c.ref,
         kind=c.kind,
         artist=c.artist,
         title=c.title,
         duration_s=c.duration_s,
-        provider=cand.provider if cand else None,
-        bitrate_kbps=cand.bitrate_kbps if cand else None,
         page_url=cand.page_url if cand else None,
         nd_song_id=c.nd_song_id,
         stream_url=f"/api/listen/stream?ref={quote(c.ref, safe='')}",
+        **fields,
     )
+
+
+@router.get("", response_model=ListenOut)
+async def resolve(ref: str, user: User = Depends(current_user)):
+    """Pick a source and return its playback URL."""
+    return await _listen_info(await _choose(ref))
+
+
+@router.get("/source-info", response_model=ListenOut)
+async def source_info(ref: str, user: User = Depends(current_user)):
+    """Report metadata for an exact library entry without opening an audio stream."""
+    if not ref.startswith("nd:"):
+        raise HTTPException(400, "Требуется ссылка на запись из библиотеки")
+    return await _listen_info(await _choose(ref))
 
 
 @router.post("/prefetch", response_model=ListenPrefetchOut)

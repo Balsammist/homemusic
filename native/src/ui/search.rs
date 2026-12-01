@@ -18,11 +18,13 @@ impl Ui {
         label.set_cursor_from_name(Some("pointer"));
         label.set_focusable(true);
         label.set_can_target(true);
+        label.set_halign(gtk::Align::Start);
+        label.set_valign(gtk::Align::Center);
         let from_now = label == &self.now_title || label == &self.now_album;
         let action: Rc<dyn Fn()> = {
-            let u = self.clone();
+            let weak = Rc::downgrade(self);
             Rc::new(move || {
-                if let Some(t) = track() {
+                if let (Some(u), Some(t)) = (weak.upgrade(), track()) {
                     if artist {
                         u.open_artist(&t)
                     } else {
@@ -31,17 +33,7 @@ impl Ui {
                 }
             })
         };
-        let click = gtk::GestureClick::new();
-        click.set_button(1);
-        click.connect_pressed(|g,_,_,_|{g.set_state(gtk::EventSequenceState::Claimed);});
-        let run = action.clone();
-        click.connect_released(move |g, n, _, _| {
-            if n == 1 {
-                g.set_state(gtk::EventSequenceState::Claimed);
-                run();
-            }
-        });
-        label.add_controller(click);
+        click_on_release(label, { let action = action.clone(); move || action() });
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed(move |_, key, _, _| {
             if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space) {
@@ -429,4 +421,51 @@ pub(super) fn set_metadata_line(row: &gtk::Box, artist: &str, album: &str) {
         .unwrap()
         .set_text(album);
     child(row.upcast_ref(), 2).set_visible(!album.is_empty());
+}
+
+
+pub(super) fn click_inside(widget: &gtk::Widget, x: f64, y: f64) -> bool {
+    if !widget.contains(x, y) {
+        return false;
+    }
+    let Some(label) = widget.downcast_ref::<gtk::Label>() else { return true };
+    let (left, top) = label.layout_offsets();
+    let scale = f64::from(gtk::pango::SCALE);
+    label.layout().xy_to_index(
+        ((x - f64::from(left)) * scale) as i32,
+        ((y - f64::from(top)) * scale) as i32,
+    ).0
+}
+
+// Motion across a link does not activate it. GTK capture on interactive labels
+// prevents the enclosing track row from interpreting the same press.
+pub(super) fn click_on_release(widget: &impl IsA<gtk::Widget>, action: impl Fn() + 'static) {
+    let press = Rc::new(Cell::new(None::<(f64, f64)>));
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_PRIMARY);
+    let at = press.clone();
+    click.connect_pressed(move |gesture, count, x, y| {
+        let inside = gesture.widget().is_some_and(|widget| click_inside(&widget, x, y));
+        at.set((count == 1 && inside).then_some((x, y)));
+        if inside {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+        }
+    });
+    let at = press.clone();
+    click.connect_stopped(move |_| at.set(None));
+    let at = press.clone();
+    click.connect_released(move |gesture, _, x, y| {
+        let started = at.take();
+        if let (Some(widget), Some((start_x, start_y))) = (gesture.widget(), started)
+            && click_inside(&widget, x, y)
+            && (x - start_x).abs() <= 8.
+            && (y - start_y).abs() <= 8.
+        {
+            action();
+        }
+    });
+    widget.add_controller(click);
+    let motion = gtk::EventControllerMotion::new();
+    motion.connect_leave(move |_| press.set(None));
+    widget.add_controller(motion);
 }

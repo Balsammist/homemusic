@@ -11,6 +11,11 @@ use std::{
     time::Duration,
 };
 
+pub(super) fn reader_workers() -> &'static super::Network {
+    static WORKERS: OnceLock<super::Network> = OnceLock::new();
+    WORKERS.get_or_init(|| super::Network::with_capacity(3, 12))
+}
+
 pub(super) const CLIENT: &str = "HomeMusic-Native/0.1 (https://github.com/justman-1/HomeMusic-public)";
 
 thread_local! {
@@ -30,9 +35,10 @@ fn update_test_state(generation: u64, update: impl FnOnce(&mut Value)) {
 }
 
 enum Event {
-    Lyrics(Result<super::lyric_sources::Match, String>, Vec<String>),
+    Lyrics(u64, Result<super::lyric_sources::Match, String>, Vec<String>),
     Translation(u64, Result<Vec<String>, String>),
     Info(Result<Info, String>),
+    Metadata(String),
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -41,6 +47,12 @@ struct Info {
     source: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stats: Option<lastfm::Stats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -211,17 +223,24 @@ pub(super) fn paint_lyric_sample(
     }
 }
 
+pub(super) struct TrackReader {
+    pub audio: gtk::Widget,
+    pub current: Rc<dyn Fn() -> Option<Track>>,
+    pub switch: Rc<dyn Fn(Track, String, bool, bool)>,
+    pub initial_tab: String,
+}
+
 pub fn show(
     parent: &gtk::ApplicationWindow,
-    _api: Api,
+    api: Api,
     track: Track,
     position: impl Fn() -> f64 + 'static,
     seek: impl Fn(f64) + 'static,
-    audio_source: Option<(String, Rc<dyn Fn()>)>,
+    track_reader: Option<TrackReader>,
     info_first: bool,
     navigation: Option<(Rc<dyn Fn()>, Rc<dyn Fn()>)>,
     prefetch: Option<std::sync::Arc<LyricPrefetch>>,
-) {
+) -> Rc<super::viewer::Reader> {
     let artist_only = track.title.trim().is_empty()
         && track
             .album_title
@@ -287,7 +306,7 @@ pub fn show(
     ] {
         let Some(caption) = caption else { continue };
         if byline.first_child().is_some() {
-            byline.append(&super::label("·", "muted"));
+            byline.append(&super::metadata_dot());
         }
         let title = super::label(&caption, "");
         title.set_single_line_mode(true);
@@ -313,50 +332,96 @@ pub fn show(
     root.append(&identity);
     let stack = gtk::Stack::new();
     stack.set_vexpand(true);
+    stack.set_widget_name("track-reader-stack");
+    if test_generation != 0 {
+        stack.connect_visible_child_name_notify(move |stack| {
+            update_test_state(test_generation, |state| {
+                state["tab"] = serde_json::json!(stack.visible_child_name().as_deref());
+            });
+        });
+    }
     stack.set_transition_type(
         if gtk::Settings::default().is_some_and(|settings| settings.is_gtk_enable_animations()) {
-            gtk::StackTransitionType::Crossfade
+            gtk::StackTransitionType::SlideLeftRight
         } else {
             gtk::StackTransitionType::None
         },
     );
-    stack.set_transition_duration(180);
-    let switcher = gtk::StackSwitcher::new();
-    switcher.set_stack(Some(&stack));
-    switcher.add_css_class("panel-tabs");
-    switcher.set_halign(gtk::Align::Start);
+    let motion = crate::config::preference("motion_mode").as_u64().unwrap_or(1);
+    stack.set_transition_duration(if motion == 2 { 260 } else { 180 });
+    let toolbar = super::hbox(8);
+    toolbar.set_widget_name("track-reader-tabs");
+    let tabs = super::hbox(4);
+    tabs.add_css_class("panel-tabs");
+    tabs.set_hexpand(true);
+    toolbar.append(&tabs);
+    let mut previous: Option<gtk::ToggleButton> = None;
+    for (name, title, icon) in [
+        ("lyrics", "Текст песни", "lyrics-follow-symbolic"),
+        ("info", "Информация", "text-x-generic-symbolic"),
+        ("sources", "Источники аудио", "audio-volume-high-symbolic"),
+    ] {
+        if (name == "lyrics" && (album_only || artist_only)) || (name == "sources" && track_reader.is_none()) {
+            continue;
+        }
+        let tab = gtk::ToggleButton::new();
+        let content = super::hbox(8);
+        content.append(&super::symbol(icon));
+        content.append(&super::label(title, ""));
+        tab.set_child(Some(&content));
+        tab.set_widget_name(&format!("reader-tab-{name}"));
+        tab.add_css_class("reader-tab");
+        tab.add_css_class("flat");
+        if let Some(previous) = &previous {
+            tab.set_group(Some(previous));
+        }
+        previous = Some(tab.clone());
+        let target = stack.downgrade();
+        tab.connect_toggled(move |tab| {
+            if tab.is_active() && let Some(stack) = target.upgrade() {
+                stack.set_visible_child_name(name);
+            }
+        });
+        let toggle = tab.downgrade();
+        stack.connect_visible_child_name_notify(move |stack| {
+            if let Some(tab) = toggle.upgrade() {
+                tab.set_active(stack.visible_child_name().as_deref() == Some(name));
+            }
+        });
+        tabs.append(&tab);
+    }
+    let switch_track = super::button("Перейти к текущему треку", Some("go-jump-symbolic"), "tonal");
+    switch_track.set_widget_name("reader-follow-track");
+    switch_track.set_visible(false);
+    switch_track.set_halign(gtk::Align::End);
+    header.insert_child_after(&switch_track, Some(&header_title));
     let sync = gtk::ToggleButton::new();
-    sync.set_child(Some(&super::symbol("lyrics-follow-symbolic")));
+    let sync_content = super::hbox(8);
+    sync_content.append(&super::symbol("audio-wave-symbolic"));
+    sync_content.append(&super::label("Синхронизация", ""));
+    sync.set_child(Some(&sync_content));
     sync.add_css_class("tonal");
     sync.set_widget_name("lyrics-sync");
-    sync.set_tooltip_text(Some("Следить за текущей строкой"));
-    sync.update_property(&[gtk::accessible::Property::Label("Следить за текущей строкой")]);
+    sync.update_property(&[gtk::accessible::Property::Label("Синхронизация")]);
     sync.set_halign(gtk::Align::Center);
     sync.set_valign(gtk::Align::End);
     sync.set_margin_bottom(14);
     sync.set_visible(false);
-    let toolbar = super::hbox(12);
-    toolbar.append(&switcher);
-    if let Some((description, action)) = audio_source {
-        let title = if description.is_empty() {
-            "Источники аудио".to_owned()
-        } else {
-            format!("Источники аудио · {description}")
-        };
-        let sources = super::button(&title, Some("audio-volume-high-symbolic"), "tonal reader-sources");
-        sources.set_widget_name("reader-audio-sources");
-        sources.connect_clicked(move |_| action());
-        sources.set_visible(info_first);
-        stack.connect_visible_child_name_notify({
-            let sources = sources.clone();
-            move |stack| sources.set_visible(stack.visible_child_name().as_deref() == Some("info"))
-        });
-        toolbar.append(&sources);
-    }
     root.append(&toolbar);
     root.append(&stack);
 
+    let mut provider_options = vec!["Автоматически"];
+    provider_options.extend(super::lyric_sources::PROVIDERS.iter().map(|(name, _, _)| *name));
+    let saved_provider = preferred_lyrics_provider(&track).map_or(0, |provider| provider as u32 + 1);
+    let provider_choices = super::ripple::dropdown(&provider_options);
+    provider_choices.set_selected(saved_provider);
+    provider_choices.set_widget_name("reader-lyrics-provider");
+    provider_choices.update_property(&[gtk::accessible::Property::Label("Источник текста")]);
+    provider_choices.set_halign(gtk::Align::End);
+    provider_choices.set_tooltip_text(Some("Источник текста"));
     let lyrics = text("Ищем текст песни…");
+    let lyrics_status = lyrics.downgrade();
+    lyrics.set_widget_name("reader-lyrics-status");
     lyrics.add_css_class("title-3");
     let appearance = super::settings::LyricsAppearance::current();
     sync.set_active(appearance.follow);
@@ -423,7 +488,11 @@ pub fn show(
         ))
     });
     if !album_only && !artist_only {
-        stack.add_titled(&lyrics_page, Some("lyrics"), "Текст песни");
+        let lyrics_content = super::vbox(4);
+        lyrics_content.append(&provider_choices);
+        lyrics_page.set_vexpand(true);
+        lyrics_content.append(&lyrics_page);
+        stack.add_titled(&lyrics_content, Some("lyrics"), "Текст песни");
     }
     let synced: Rc<RefCell<Vec<LyricRow>>> = Rc::default();
     let active = Rc::new(Cell::new(None::<usize>));
@@ -493,6 +562,7 @@ pub fn show(
         let frame = clock.frame_time();
         if test_generation != 0 {
             update_test_state(test_generation, |state| {
+                state["focus_index"] = serde_json::json!(next_focus_index(&lines, current, now));
                 state["active_index"] = serde_json::json!(current);
                 state["position"] = serde_json::json!(seconds.is_finite().then_some(seconds));
                 state["follow"] = serde_json::json!(timer_sync.is_active());
@@ -551,7 +621,7 @@ pub fn show(
         }
         let adjustment = timer_scroll.vadjustment();
         let target = if timer_sync.is_active() {
-            current.and_then(|index| {
+            next_focus_index(&lines, current, now).and_then(|index| {
                 focus_target(&adjustment, &lines[index], &timer_box, &timer_container)
             })
         } else {
@@ -605,11 +675,7 @@ pub fn show(
     });
 
     {
-        let rows = synced.clone();
-        let active = active.clone();
         let scroll = lyrics_scroll.downgrade();
-        let box_widget = lines_box.downgrade();
-        let container_widget = lyrics_box.downgrade();
         let timed = timed.clone();
         sync.connect_toggled(move |sync| {
             if sync.is_active() && sync.has_focus()
@@ -618,18 +684,6 @@ pub fn show(
                 scroll.grab_focus();
             }
             sync.set_visible(timed.get() && !sync.is_active());
-            let Some(i) = active.get().filter(|_| sync.is_active()) else { return };
-            let (Some(scroll), Some(box_widget), Some(container_widget)) =
-                (scroll.upgrade(), box_widget.upgrade(), container_widget.upgrade())
-            else { return };
-            let rows = rows.borrow();
-            let adjustment = scroll.vadjustment();
-            if let Some(target) = rows
-                .get(i)
-                .and_then(|row| focus_target(&adjustment, row, &box_widget, &container_widget))
-            {
-                adjustment.set_value(target);
-            }
         });
     }
 
@@ -638,6 +692,9 @@ pub fn show(
     metadata.set_visible(!metadata.text().is_empty());
     metadata.set_focusable(false);
     info_box.append(&metadata);
+    let tags = text("");
+    tags.set_visible(false);
+    info_box.append(&tags);
     let statistics = text("");
     statistics.set_visible(false);
     info_box.append(&statistics);
@@ -654,7 +711,68 @@ pub fn show(
     attribution.set_visible(false);
     info_box.append(&attribution);
     stack.add_titled(&scroll(&info_box), Some("info"), "Информация");
-    if info_first || album_only || artist_only {
+    if let Some(track_reader) = track_reader {
+        stack.add_titled(&track_reader.audio, Some("sources"), "Источники аудио");
+        stack.set_visible_child_name(&track_reader.initial_tab);
+        if let Some(tab) = std::iter::successors(tabs.first_child(), |child| child.next_sibling())
+            .find(|tab| tab.widget_name() == format!("reader-tab-{}", track_reader.initial_tab))
+            .and_downcast::<gtk::ToggleButton>()
+        {
+            tab.set_active(true);
+        }
+        let reference = track.reference.clone();
+        let current = track_reader.current;
+        let reader_ref = Rc::downgrade(&reader);
+        let change = Rc::new(move |track, tab| {
+            let Some(reader) = reader_ref.upgrade() else { return };
+            let (detached, expanded) = reader.presentation();
+            if detached {
+                reader.close();
+            }
+            (track_reader.switch)(track, tab, detached, expanded);
+        });
+        let observed = current.clone();
+        let action = change.clone();
+        let active_tab = stack.downgrade();
+        let button = switch_track.downgrade();
+        switch_track.connect_clicked(move |_| {
+            if let Some(track) = current() {
+                let tab = active_tab.upgrade().and_then(|stack| stack.visible_child_name())
+                    .map_or_else(|| "info".into(), |name| name.to_string());
+                change(track, tab);
+            }
+        });
+        let stack_ref = stack.downgrade();
+        let last = Cell::new(0);
+        let observed_at_mount = observed().map(|track| track.reference);
+        let mode = crate::config::preference("track_reader_follow").as_u64().unwrap_or(1);
+        let pending = Cell::new(false);
+        toolbar.add_tick_callback(move |_, clock| {
+            if clock.frame_time() - last.get() < 250_000 || pending.get() {
+                return glib::ControlFlow::Continue;
+            }
+            last.set(clock.frame_time());
+            let track = observed().filter(|track| track.reference != reference);
+            if let Some(button) = button.upgrade() {
+                button.set_visible(mode == 1 && track.is_some());
+            }
+            if mode == 2 && let Some(track) = track
+                && observed_at_mount.as_deref() != Some(&track.reference)
+            {
+                pending.set(true);
+                let action = action.clone();
+                let stack = stack_ref.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(stack) = stack.upgrade() && stack.is_mapped() {
+                        let tab = stack.visible_child_name()
+                            .map_or_else(|| "info".into(), |name| name.to_string());
+                        action(track, tab);
+                    }
+                });
+            }
+            glib::ControlFlow::Continue
+        });
+    } else if info_first || album_only || artist_only {
         stack.set_visible_child_name("info");
     }
 
@@ -689,11 +807,19 @@ pub fn show(
         status_label.set_text("Переводим текст…");
         status_label.set_visible(true);
         let tx = translation_sender.clone();
-        std::thread::spawn(move || {
-            let result = super::lyric_translation::translate(&external_agent(), &lines);
-            let _ = tx.send_blocking(Event::Translation(id, result));
+        let queued = reader_workers().run(move || {
+            if !tx.is_closed() {
+                let result = super::lyric_translation::translate(&external_agent(), &lines);
+                let _ = tx.send_blocking(Event::Translation(id, result));
+            }
         });
+        if !queued {
+            button.set_sensitive(true);
+            status_label.set_text("Перевод недоступен. Повторите попытку.");
+        }
     });
+    let lyric_request = Rc::new(Cell::new(0u64));
+    let expected_request = lyric_request.clone();
     let translate = translate_button.clone();
     let focus_control = sync.downgrade();
     let close_rx = rx.clone();
@@ -701,7 +827,7 @@ pub fn show(
     glib::MainContext::default().spawn_local(async move {
         while let Ok(event) = rx.recv().await {
             match event {
-                Event::Lyrics(result, versions) => {
+                Event::Lyrics(id, result, versions) if id == expected_request.get() => {
                     while let Some(child) = lines_box.first_child() {
                         lines_box.remove(&child);
                     }
@@ -714,6 +840,12 @@ pub fn show(
                     translation_id.set(translation_id.get().wrapping_add(1));
                     original_lines.borrow_mut().clear();
                     active.set(None);
+                    update_test_state(test_generation, |state| {
+                        state["synced"] = Value::Bool(false);
+                        state["line_count"] = serde_json::json!(0);
+                        state["active_index"] = Value::Null;
+                        state["focus_index"] = Value::Null;
+                    });
                     let has_timing = matches!(&result, Ok(found) if matches!(&found.lyrics, Lyrics::Synced(lines) if !lines.is_empty()));
                     timed.set(has_timing);
                     if let Some(button) = focus_control.upgrade() {
@@ -770,12 +902,9 @@ pub fn show(
                                     label.add_css_class("seek-lyric");
                                     label.set_focusable(true);
                                     label.set_tooltip_text(Some("Перейти к этой строке"));
-                                    let click = gtk::GestureClick::new();
-                                    click.set_button(1);
                                     let line_seek = seek.clone();
                                     let at = (line.seconds - offset).max(0.);
-                                    click.connect_released(move |_, _, _, _| line_seek(at));
-                                    label.add_controller(click);
+                                    super::search::click_on_release(&label, move || line_seek(at));
                                     let keys = gtk::EventControllerKey::new();
                                     let line_seek = seek.clone();
                                     keys.connect_key_pressed(move |_, key, _, _| {
@@ -858,6 +987,7 @@ pub fn show(
                         translate.emit_clicked();
                     }
                 }
+                Event::Lyrics(..) => {}
                 Event::Translation(id, result) if id == translation_id.get() => {
                     translate.set_sensitive(true);
                     match result {
@@ -878,9 +1008,24 @@ pub fn show(
                     }
                 }
                 Event::Translation(..) => {}
+                Event::Metadata(facts) => {
+                    let basic = metadata.text();
+                    let full = if basic.is_empty() { facts } else { format!("{basic} · {facts}") };
+                    metadata.set_text(&full);
+                    metadata.set_visible(true);
+                }
                 Event::Info(result) => match result {
                     Ok(result) => {
                         info.set_text(&result.text);
+                        let mut facts = Vec::new();
+                        if !result.tags.is_empty() {
+                            facts.push(format!("Теги Last.fm: {}", result.tags.join(", ")));
+                        }
+                        if let Some(date) = &result.published {
+                            facts.push(format!("Опубликовано в Last.fm: {date}"));
+                        }
+                        tags.set_text(&facts.join("\n"));
+                        tags.set_visible(!facts.is_empty());
                         info.select_region(0, 0);
                         if let Some(stats) = result.stats {
                             statistics.set_text(&stats.text());
@@ -912,36 +1057,78 @@ pub fn show(
         "flat",
     );
     lyrics_box.append(&retry);
-    let retry_track = track.clone();
-    let retry_tx = tx.clone();
-    retry.connect_clicked(move |_| {
-        let tx = retry_tx.clone();
-        let track = retry_track.clone();
-        std::thread::spawn(move || {
-            let result = fetch_lyrics(&external_agent(), &track);
-            let _ = tx.send_blocking(lyrics_event(result, appearance, &track));
-        });
-    });
-    if !track.title.trim().is_empty() {
+    let request = {
         let track = track.clone();
         let tx = tx.clone();
-        std::thread::spawn(move || {
-            let agent = external_agent();
-            let result = if let Some(prefetch) = prefetch {
-                // A downloaded companion may have appeared after playback started.
-                saved_lyrics(&track).map(Ok).unwrap_or_else(|| {
-                    prefetch.get_or_init(|| fetch_lyrics(&agent, &track)).clone()
-                })
-            } else {
-                fetch_lyrics(&agent, &track)
-            };
-            let _ = tx.send_blocking(lyrics_event(result, appearance, &track));
+        let loading = lyrics_status;
+        Rc::new(move |provider: u32, use_prefetch: bool| {
+            let Some(status) = loading.upgrade() else { return };
+            status.set_text("Ищем текст песни…");
+            let id = lyric_request.get().wrapping_add(1);
+            lyric_request.set(id);
+            let track = track.clone();
+            let tx = tx.clone();
+            let prefetch = prefetch.clone();
+            let failure = tx.clone();
+            let queued = reader_workers().run(move || {
+                if tx.is_closed() {
+                    return;
+                }
+                let agent = external_agent();
+                let result = if (1..=super::lyric_sources::PROVIDERS.len() as u32).contains(&provider) {
+                    super::lyric_sources::lookup_one(&agent, &track, provider as usize - 1)
+                } else if let Some(prefetch) = prefetch.filter(|_| use_prefetch) {
+                    saved_lyrics(&track).map(Ok).unwrap_or_else(|| {
+                        prefetch.get_or_init(|| fetch_lyrics(&agent, &track)).clone()
+                    })
+                } else {
+                    fetch_lyrics(&agent, &track)
+                };
+                let _ = tx.send_blocking(lyrics_event(id, result, appearance, &track));
+            });
+            if !queued {
+                let _ = failure.try_send(Event::Lyrics(id, Err("Поиск текста занят. Повторите попытку.".into()), vec![]));
+            }
+        })
+    };
+    let provider = provider_choices.downgrade();
+    let again = request.clone();
+    retry.connect_clicked(move |_| {
+        if let Some(provider) = provider.upgrade() {
+            again(provider.selected(), false);
+        }
+    });
+    let change_provider = request.clone();
+    let track_for_provider = track.clone();
+    provider_choices.connect_selected_notify(move |control| {
+        let selection = control.selected();
+        if let Err(error) = save_lyrics_provider(&track_for_provider, selection) {
+            eprintln!("Не удалось сохранить источник текста: {error}");
+        }
+        change_provider(selection, false);
+    });
+    if !track.title.trim().is_empty() {
+        request(saved_provider, true);
+    }
+    let metadata_track = track.clone();
+    let metadata_sender = tx.clone();
+    if !metadata_track.title.is_empty() && !metadata_track.reference.is_empty() {
+        reader_workers().run(move || {
+            if !metadata_sender.is_closed() && let Some(facts) = catalog_facts(&api, &metadata_track) {
+                let _ = metadata_sender.send_blocking(Event::Metadata(facts));
+            }
         });
     }
-    std::thread::spawn(move || {
-        let _ = tx.send_blocking(Event::Info(fetch_info(&external_agent(), &track)));
-    });
+    let failure = tx.clone();
+    if !reader_workers().run(move || {
+        if !tx.is_closed() {
+            let _ = tx.send_blocking(Event::Info(fetch_info(&external_agent(), &track)));
+        }
+    }) {
+        let _ = failure.try_send(Event::Info(Err("Поиск сведений занят. Откройте окно ещё раз.".into())));
+    }
     reader.mount(&root, &close, move || { close_rx.close(); });
+    reader
 }
 
 /// Open album information, falling back to its artist if no appropriate album article exists.
@@ -1005,6 +1192,32 @@ fn track_metadata(track: &Track) -> String {
         let seconds = duration.round() as u64;
         format!("Длительность: {}:{:02}", seconds / 60, seconds % 60)
     })
+}
+
+fn catalog_facts(api: &Api, track: &Track) -> Option<String> {
+    let v = api.get_with_timeout(&format!("/api/catalog/track/{}", track.reference), Duration::from_secs(5)).ok()?;
+    if v["ref"] != track.reference {
+        return None;
+    }
+    let mut facts = Vec::new();
+    if let Some(date) = v["release_date"].as_str().filter(|value| !value.trim().is_empty()) {
+        facts.push(format!("Выпуск {date}"));
+    } else if let Some(year) = v["year"].as_u64().filter(|n| *n >= 1000) {
+        facts.push(format!("{year} г."));
+    }
+    if let Some(genre) = v["genre"].as_str().filter(|value| !value.trim().is_empty()) {
+        facts.push(genre.into());
+    }
+    if let Some(number) = v["track_no"].as_u64().filter(|n| *n > 0) {
+        facts.push(format!("Трек {number}"));
+    }
+    if let Some(value) = v["isrc"].as_str().filter(|value| !value.trim().is_empty()) {
+        facts.push(format!("ISRC {value}"));
+    }
+    if v["explicit"] == true {
+        facts.push("Ненормативная лексика".into());
+    }
+    (!facts.is_empty()).then(|| facts.join(" · "))
 }
 
 fn is_lyric_credit(line: &str) -> bool {
@@ -1080,6 +1293,24 @@ fn focus_target(
     ))
 }
 
+fn next_focus_index(lines: &[LyricRow], active: Option<usize>, now: f64) -> Option<usize> {
+    if !now.is_finite() {
+        return None;
+    }
+    if let Some(i) = active {
+        let line = &lines[i].line;
+        let end = line.end.or_else(|| line.timing.last().and_then(|word| word.end));
+        if !line.words.is_empty() && end.is_none_or(|end| now < end) {
+            return Some(i);
+        }
+    }
+    let next = lines.partition_point(|row| row.line.seconds <= now);
+    lines.iter().enumerate().skip(next)
+        .find_map(|(index, row)| (!row.line.words.is_empty()).then_some(index))
+        .or(active)
+        .or_else(|| lines.len().checked_sub(1))
+}
+
 fn active_line(lines: &[LyricRow], position: f64, real_timing: bool) -> Option<usize> {
     let i = lines
         .partition_point(|row| row.line.seconds <= position)
@@ -1098,7 +1329,7 @@ fn saved_lyrics(track: &Track) -> Option<super::lyric_sources::Match> {
     let found = |lyrics| {
         let source = std::fs::read(directory.join("lyrics-source.json")).ok()
             .and_then(|data| serde_json::from_slice::<super::lyric_sources::Source>(&data).ok());
-        Match { lyrics, source }
+        Match { lyrics, source, duration_s: None }
     };
     if let Ok(data) = std::fs::read_to_string(directory.join("lyrics.json"))
         && let Ok(lines) = serde_json::from_str::<Vec<LyricLine>>(&data)
@@ -1120,11 +1351,38 @@ fn saved_lyrics(track: &Track) -> Option<super::lyric_sources::Match> {
     None
 }
 
+const LYRIC_PROVIDER_PREF: &str = "track_lyrics_providers";
+
+fn preferred_lyrics_provider(track: &Track) -> Option<usize> {
+    let saved = crate::config::preference(LYRIC_PROVIDER_PREF);
+    let name = saved[&track.reference].as_str()?;
+    super::lyric_sources::PROVIDERS.iter().position(|(provider, _, _)| *provider == name)
+}
+
+fn save_lyrics_provider(track: &Track, selection: u32) -> std::io::Result<()> {
+    if track.reference.is_empty() {
+        return Ok(());
+    }
+    let mut saved = crate::config::preference(LYRIC_PROVIDER_PREF)
+        .as_object().cloned().unwrap_or_default();
+    if let Some((provider, _, _)) = selection.checked_sub(1)
+        .and_then(|index| super::lyric_sources::PROVIDERS.get(index as usize))
+    {
+        saved.insert(track.reference.clone(), serde_json::json!(provider));
+    } else {
+        saved.remove(&track.reference);
+    }
+    crate::config::update_settings(&[(LYRIC_PROVIDER_PREF, Value::Object(saved))], &[])
+}
+
 pub(super) fn fetch_lyrics(
     agent: &ureq::Agent,
     track: &Track,
 ) -> Result<super::lyric_sources::Match, String> {
     use super::lyric_sources::Match;
+    if let Some(provider) = preferred_lyrics_provider(track) {
+        return super::lyric_sources::lookup_one(agent, track, provider);
+    }
     if let Some(found) = saved_lyrics(track) {
         return Ok(found);
     }
@@ -1141,6 +1399,7 @@ pub(super) fn fetch_lyrics(
 }
 
 fn lyrics_event(
+    id: u64,
     result: Result<super::lyric_sources::Match, String>,
     appearance: super::settings::LyricsAppearance,
     track: &Track,
@@ -1165,7 +1424,7 @@ fn lyrics_event(
     } else {
         Vec::new()
     };
-    Event::Lyrics(result, versions)
+    Event::Lyrics(id, result, versions)
 }
 
 fn romanize(lines: &[&str], script: usize) -> Vec<String> {
@@ -1353,7 +1612,9 @@ fn wiki_pages(agent: &ureq::Agent, language: &str, query: &str, search: bool) ->
         .header("User-Agent", CLIENT)
         .query("action", "query")
         .query("format", "json")
-        .query("prop", "extracts|info|pageprops|langlinks")
+        .query("prop", "extracts|info|pageprops|langlinks|pageimages")
+        .query("piprop", "thumbnail")
+        .query("pithumbsize", "640")
         .query("lllang", "ru")
         .query("lllimit", "1")
         .query("exintro", "1")
@@ -1449,6 +1710,75 @@ fn article_result(
     ))
 }
 
+fn wiki_thumbnail(page: &Value) -> Option<String> {
+    page["thumbnail"]["source"].as_str()
+        .filter(|url| url.starts_with("https://upload.wikimedia.org/"))
+        .map(str::to_owned)
+}
+
+pub(super) struct ArtistPreview {
+    pub summary: String,
+    pub image: Option<String>,
+    pub listeners: Option<u64>,
+}
+
+pub(super) fn artist_preview(track: &Track) -> Option<ArtistPreview> {
+    let artist = Track { artist: track.artist.clone(), ..Track::default() };
+    let info = fetch_info(&external_agent(), &artist).ok()?;
+    let wiki = info.source.as_ref().is_some_and(|(_, url)| url.contains(".wikipedia.org/"));
+    let summary = info.text.split("\n\n").find(|part| {
+        !part.starts_with("Статья на английском") && !part.starts_with("Об исполнителе:")
+    }).unwrap_or("").trim();
+    Some(ArtistPreview {
+        summary: if wiki { trim_wiki_lead(summary) } else { summary.into() },
+        image: info.image,
+        listeners: info.stats.and_then(|stats| stats.listeners),
+    })
+}
+
+fn trim_wiki_lead(text: &str) -> String {
+    // Wikipedia openings often append a birth date or an alternate spelling to
+    // the subject's name. Keep parentheses in the biography itself.
+    let mut lead = text;
+    let mut name = None;
+    let mut body = None;
+    while let Some(open) = lead.find('(') {
+        if open > 110 || lead[..open].contains(['.', '\n', '—']) {
+            break;
+        }
+        let mut depth = 1u32;
+        let close = lead[open + 1..].char_indices().find_map(|(i, ch)| {
+            if ch == '(' { depth += 1; }
+            if ch == ')' { depth -= 1; }
+            (depth == 0).then_some(open + i + 1)
+        });
+        let Some(close) = close.filter(|close| *close - open < 210) else { break };
+        let trailing = lead[close + 1..].trim_start();
+        let explanation = &lead[open + 1..close];
+        if !trailing.starts_with(['—', '–', '(', ',']) && !explanation.contains(['.', '́']) {
+            break;
+        }
+        if name.is_none() {
+            name = Some(lead[..open].trim_end());
+        }
+        body = Some(trailing);
+        lead = trailing;
+        if !lead.starts_with('(') { break; }
+    }
+    match (name, body) {
+        (Some(name), Some(body)) if !body.is_empty() => format!("{name} {body}"),
+        _ => text.into(),
+    }
+}
+
+pub(super) fn lastfm_track_duration(track: &Track) -> Option<f64> {
+    let key = lastfm::key()?;
+    if crate::config::test() {
+        return None;
+    }
+    lastfm::lookup(&external_agent(), &key, "song", &track.title, &track.artist)?.duration_s
+}
+
 fn fetch_info(agent: &ureq::Agent, track: &Track) -> Result<Info, String> {
     let saved = std::fs::read(companion_directory(track).join("info.json")).ok()
         .and_then(|bytes| serde_json::from_slice::<Info>(&bytes).ok())
@@ -1464,6 +1794,8 @@ fn fetch_info(agent: &ureq::Agent, track: &Track) -> Result<Info, String> {
         return saved.ok_or_else(|| "Для поиска статьи нужен исполнитель.".into());
     }
     let mut stats = None;
+    let mut tags = Vec::new();
+    let mut published = None;
     // Cache English search results used to resolve translated Russian titles. They can
     // only be displayed after all three Russian stages have been exhausted.
     let mut english = std::collections::HashMap::new();
@@ -1476,12 +1808,21 @@ fn fetch_info(agent: &ureq::Agent, track: &Track) -> Result<Info, String> {
                 if stats.is_none() {
                     stats = entry.stats;
                 }
+                if tags.is_empty() && !entry.tags.is_empty() {
+                    tags = entry.tags;
+                }
+                if published.is_none() {
+                    published = entry.published;
+                }
                 if let Some(summary) = entry.summary {
                     let label = article_label(kind);
                     return Ok(Info {
                         text: format!("{label}: {}\n\n{summary}", entry.title),
                         source: Some((entry.title, entry.url)),
                         stats,
+                        image: None,
+                        tags,
+                        published,
                     });
                 }
             }
@@ -1513,7 +1854,7 @@ fn fetch_info(agent: &ureq::Agent, track: &Track) -> Result<Info, String> {
         };
         for page in &pages {
             if let Some((text, source)) = article_result(page, language, name, &track.artist, kind, false) {
-                return Ok(Info { text, source, stats });
+                return Ok(Info { text, source, stats, image: wiki_thumbnail(page), tags, published });
             }
         }
         if language == "ru" {
@@ -1536,7 +1877,7 @@ fn fetch_info(agent: &ureq::Agent, track: &Track) -> Result<Info, String> {
                         if let Some((text, source)) =
                             article_result(&translated, "ru", name, &track.artist, kind, true)
                         {
-                            return Ok(Info { text, source, stats });
+                            return Ok(Info { text, source, stats, image: wiki_thumbnail(&translated).or_else(|| wiki_thumbnail(page)), tags, published });
                         }
                     }
                 }
@@ -1546,11 +1887,13 @@ fn fetch_info(agent: &ureq::Agent, track: &Track) -> Result<Info, String> {
     }
     if let Some(mut saved) = saved {
         saved.stats = stats.or(saved.stats);
+        if !tags.is_empty() { saved.tags = tags; }
+        saved.published = published.or(saved.published);
         return Ok(saved);
     }
     let unavailable = "Подходящая статья о песне, альбоме или исполнителе недоступна.";
     match stats {
-        Some(stats) => Ok(Info { text: unavailable.into(), source: None, stats: Some(stats) }),
+        Some(stats) => Ok(Info { text: unavailable.into(), source: None, stats: Some(stats), image: None, tags, published }),
         None => Err(unavailable.into()),
     }
 }
@@ -1622,7 +1965,7 @@ fn article_kind_matches(extract: &str, kind: &str) -> bool {
     }
 }
 
-fn same(left: &str, right: &str) -> bool {
+pub(super) fn same(left: &str, right: &str) -> bool {
     left.trim().to_lowercase() == right.trim().to_lowercase()
 }
 
@@ -1747,6 +2090,20 @@ mod tests {
         let ends = line.glyph_ends();
         assert_eq!(line.progress(&ends, 0.65, Some(10.), true), (7, 8));
         assert_eq!(line.progress(&ends, 1., Some(10.), true), (9, 0));
+    }
+
+    #[test]
+    fn wikipedia_artist_preview_removes_lead_notes_and_keeps_body_parentheses() {
+        assert_eq!(
+            trim_wiki_lead("Radiohead (англ. Radiohead) — британская рок-группа (с 1985 года)."),
+            "Radiohead — британская рок-группа (с 1985 года)."
+        );
+        assert_eq!(
+            trim_wiki_lead("Кино́ (первое название — «Гарин и гиперболоиды») — советская рок-группа."),
+            "Кино́ — советская рок-группа."
+        );
+        assert_eq!(trim_wiki_lead("Radiohead — группа (Великобритания)."),
+            "Radiohead — группа (Великобритания).");
     }
 
     #[test]

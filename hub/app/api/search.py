@@ -23,7 +23,7 @@ from app.library.owned import annotate_albums, annotate_tracks
 from app.matching.normalize import has_cyrillic, normalize_title
 from app.matching.select import rank_candidates
 from app.models import SearchHistory, Track, User, utcnow
-from app.providers.base import TrackQuery
+from app.providers.base import Candidate, TrackQuery, file_ref
 from app.services import svc
 
 log = logging.getLogger(__name__)
@@ -156,7 +156,7 @@ async def search_tracks(q: str = Query(min_length=1), offset: int = Query(0, ge=
 @router.get("/providers", response_model=ProviderSearchOut)
 async def search_providers(q: str = Query(min_length=1), provider: str | None = None,
                            group: Literal["sources", "reuploads"] | None = None,
-                           user: User = Depends(current_user)):
+                           user: User = Depends(current_user), audio_details: bool = False):
     """Raw downloadable files. "Artist - Title" is split for ranking; otherwise results keep provider order.
     `group`: only the regular sources, or only re-uploads by small channels (slower: SoundCloud takes seconds).
     Each file can then be listened to and downloaded by its ref "file:<provider>:<provider_id>" (`app.listen`)."""
@@ -184,5 +184,31 @@ async def search_providers(q: str = Query(min_length=1), provider: str | None = 
 
     for lst in await asyncio.gather(*(one(n) for n in names)):
         out.candidates.extend(lst)
+    if audio_details and out.candidates:
+        # Enrich a small set of top matches without starting media downloads.
+        # The remaining rows retain the information returned by provider search.
+        limit = asyncio.Semaphore(3)
+        relevant = list(dict.fromkeys(names))
+
+        async def details(candidate: Candidate) -> Candidate:
+            adapter = svc.providers.get(candidate.provider)
+            if adapter is None or candidate.enriched:
+                return candidate
+            async with limit:
+                try:
+                    enriched = await asyncio.wait_for(adapter.enrich(candidate), timeout=5)
+                except Exception:
+                    return candidate
+            if file_ref(enriched.provider, enriched.provider_id) != file_ref(candidate.provider, candidate.provider_id):
+                return candidate
+            return enriched
+
+        lead = {i for name in relevant for i in [
+            index for index, row in enumerate(out.candidates) if row.provider == name
+        ][:3]}
+        indices = sorted(lead)[:12]
+        inspected = await asyncio.gather(*(details(out.candidates[i]) for i in indices))
+        for index, candidate in zip(indices, inspected):
+            out.candidates[index] = candidate
     await listen.remember_files(out.candidates)
     return out

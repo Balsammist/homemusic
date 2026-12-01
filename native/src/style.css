@@ -48,6 +48,7 @@ picture.cover { border-radius: 8px; background: @hm_surface_container; }
 .art-symbol { font-size: 80px; color: @hm_primary; }
 .player { background: @hm_surface; padding: 4px 16px; }
 .status { color: @hm_on_surface_variant; font-size: 12px; }
+#progress-status { padding: 6px 12px; border-radius: 12px; background: @hm_surface_container_high; }
 .error { color: @hm_error; }
 .liked { color: @hm_primary; }
 separator { background: @hm_outline_variant; min-height: 1px; margin: 6px 8px; }
@@ -180,11 +181,6 @@ button:disabled, switch:disabled, scale:disabled { opacity: 0.38; }
   background-color: mix(@hm_primary, @hm_on_primary, 0.12);
   border-radius: 12px;
 }
-.player button.large-play.buffering {
-  background-color: @hm_primary_container;
-  color: @hm_on_primary_container;
-  border-radius: 24px;
-}
 .player button.flat { color: @hm_on_surface_variant; }
 .player button.flat:hover, .player button.flat.liked { color: @hm_primary; }
 .player button.flat:active { border-radius: 12px; }
@@ -307,7 +303,7 @@ dropdown > button { color: @hm_on_surface; }
 .topbar button.panel-toggle .md-icon { color: inherit; }
 .now-track-details { margin-top: 4px; }
 .now-source { font-size: 12px; }
-.now-metadata-divider { margin: 0 1px; }
+.metadata-dot { min-width: 4px; min-height: 4px; border-radius: 999px; background: @hm_on_surface_variant; }
 
 .sidebar > button.nav { padding-left: 16px; }
 
@@ -367,11 +363,21 @@ dropdown > button { color: @hm_on_surface; }
 .player-play-tonal .player button.large-play:active {
   background-color: mix(@hm_primary_container, @hm_on_primary_container, 0.12);
 }
-.player-play-tonal .player button.large-play.buffering {
-  color: @hm_on_primary_container;
-  background-color: @hm_primary_container;
+.player button.flat#player-like { min-height: 22px; min-width: 24px; padding: 0 2px; }
+.player button.flat#player-like .md-icon { font-size: 19px; }
+.transport-mode-dot { min-width: 4px; min-height: 4px; border-radius: 999px; }
+.player button.flat.transport-mode:hover { background-color: transparent; }
+.player button.flat.transport-mode:checked, .player button.flat.transport-mode.selected,
+.player-tonal .player button.flat.transport-mode:checked,
+.player-tonal .player button.flat.transport-mode.selected {
+  color: @hm_primary;
+  background-color: transparent;
 }
-.player-play-rect .player button.large-play.buffering { border-radius: 24px; }
+.transport-mode:checked .transport-mode-dot, .transport-mode.selected .transport-mode-dot {
+  background-color: @hm_primary;
+}
+.topbar button#settings-button.tonal { background: @hm_secondary_container; color: @hm_on_secondary_container; }
+.interface-google-sans .small, .interface-google-sans .status { font-size: 13px; font-weight: 500; letter-spacing: 0.12px; }
 .rounded-artwork .playlist-heading picture, .rounded-artwork .album-heading picture { border-radius: 18px; }
 .square-artwork .playlist-heading picture, .square-artwork .album-heading picture { border-radius: 0; }
 
@@ -402,7 +408,7 @@ button.now-lyric-preview:hover { background: mix(@hm_secondary_container, @hm_on
 .reader-surface.reader-expanded, .reader-surface.reader-detached { border-radius: 0; border: none; box-shadow: none; }
 .lyrics-fade-top { background-image: linear-gradient(to bottom, @hm_surface, alpha(@hm_surface, 0)); }
 .lyrics-fade-bottom { background-image: linear-gradient(to top, @hm_surface, alpha(@hm_surface, 0)); }
-.page-loading-indicator { color: @hm_primary; margin-left: 24px; }
+.page-loading-indicator { color: @hm_primary; }
 .topbar button.panel-toggle { border-radius: 24px; transition: border-radius 320ms cubic-bezier(0.2, 0.9, 0.3, 1.15), background-color 200ms ease-out; }
 .topbar button.panel-toggle:checked, .topbar button.panel-toggle.selected { border-radius: 14px; }
 .motion-off .topbar button.panel-toggle { transition: none; }
@@ -417,7 +423,7 @@ scrollbar slider:active, scrollbar .dragging slider { background: @hm_primary; }
 
 .reader-title { font-size: 30px; font-weight: 720; }
 .reader-byline button { padding: 5px 8px; min-height: 28px; }
-.reader-byline label, .reader-sources { font-size: 14px; }
+.reader-byline label { font-size: 14px; }
 .now-byline-text { font-size: 14px; font-weight: 500; color: @hm_on_surface; }
 .now-byline-album { color: @hm_on_surface_variant; }
 
@@ -425,3 +431,26 @@ scrollbar.vertical slider { min-width: 4px; margin: 0 4px; }
 scrollbar.horizontal slider { min-height: 4px; margin: 4px 0; }
 scrollbar.vertical .dragging slider, scrollbar.vertical slider:active { min-width: 10px; margin: 0 1px; }
 scrollbar.horizontal .dragging slider, scrollbar.horizontal slider:active { min-height: 10px; margin: 1px 0; }
+
+.reader-tab { min-height: 40px; padding: 0 14px; border-radius: 20px; }
+.reader-tab:checked { background: @hm_secondary_container; color: @hm_on_secondary_container; }
+.reader-tab:hover { background-color: alpha(@hm_on_surface, .08); }
+.reader-tab:checked:hover { background: @hm_secondary_container; }
+.source-choice {
+    min-height: 60px;
+    padding: 8px 16px;
+    border-radius: 16px;
+    background: @hm_surface_container;
+}
+.source-choice:hover { background: @hm_surface_container_high; }
+.source-choice.source-selected { background: @hm_secondary_container; color: @hm_on_secondary_container; }
+.audio-source-state { color: @hm_primary; font-weight: 600; }
+.now-artist-card { padding: 0; border-radius: 16px; background: @hm_surface_container; }
+.now-artist-card overlay { border-radius: 16px; }
+.now-artist-card-text {
+    border-radius: 16px;
+    padding: 12px 16px;
+    background: linear-gradient(to bottom, alpha(black, .6), alpha(black, .17) 32%, alpha(black, .86));
+    color: white;
+}
+.now-artist-card-text label { color: inherit; }

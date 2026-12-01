@@ -15,6 +15,7 @@ pub(super) const PROVIDERS: &[(&str, &str, &str)] = &[
 pub(super) struct Match {
     pub(super) lyrics: Lyrics,
     pub(super) source: Option<Source>,
+    pub(super) duration_s: Option<f64>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -43,6 +44,7 @@ impl Match {
         Self {
             lyrics,
             source: None,
+            duration_s: None,
         }
     }
 
@@ -50,6 +52,7 @@ impl Match {
         Self {
             lyrics,
             source: Some(Source { provider, track_url }),
+            duration_s: None,
         }
     }
 }
@@ -121,6 +124,16 @@ pub(super) fn lookup(agent: &ureq::Agent, track: &Track, prefs: &Value) -> Resul
     }
 }
 
+pub(super) fn lookup_one(agent: &ureq::Agent, track: &Track, provider: usize) -> Result<Match, String> {
+    let name = PROVIDERS[provider].0;
+    if crate::config::test() {
+        return Err(format!("{name}: внешний поиск отключён для изолированной проверки."));
+    }
+    from_provider(agent, track, provider)
+        .map_err(|_| format!("{name}: не удалось загрузить текст."))?
+        .ok_or_else(|| format!("{name}: текст для этой записи не найден."))
+}
+
 fn from_provider(
     agent: &ureq::Agent,
     track: &Track,
@@ -159,19 +172,32 @@ fn lrclib(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
             .query("artist_name", &track.artist)
             .query("track_name", &track.title),
     )?;
-    Ok(matches
+    let mut matching: Vec<_> = matches
         .as_ref()
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter(|item| same_track(item, "trackName", "artistName", track))
-        .find_map(lrclib_entry))
+        .filter_map(|item| Some((item, lrclib_entry(item)?)))
+        .collect();
+    matching.sort_by_key(|(item, result)| {
+        let album_match = item["albumName"].as_str().zip(track.album_title.as_deref())
+            .is_some_and(|(found, expected)| super::details::same(found, expected));
+        let difference = result.duration_s.zip(track.duration_s)
+            .map(|(found, expected)| (found - expected).abs());
+        let mismatch = difference.is_some_and(|secs| secs > 3.);
+        let has_timing = matches!(&result.lyrics, Lyrics::Synced(_));
+        (mismatch, !album_match, !has_timing, difference.map_or(u64::MAX, |secs| (secs * 1000.) as u64))
+    });
+    Ok(matching.into_iter().next().map(|(_, result)| result))
 }
 
 fn lrclib_entry(value: &Value) -> Option<Match> {
     let lyrics = from_json_lrc(value)?;
     let location = value["id"].as_u64().map(|id| format!("https://lrclib.net/tracks/{id}"));
-    Some(Match::online(lyrics, 0, location))
+    let mut found = Match::online(lyrics, 0, location);
+    found.duration_s = value["duration"].as_f64().filter(|seconds| *seconds > 0.);
+    Some(found)
 }
 
 fn from_json_lrc(value: &Value) -> Option<Lyrics> {

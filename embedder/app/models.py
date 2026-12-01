@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 from typing import Protocol
 
 import numpy as np
@@ -233,9 +234,24 @@ class MuQMuLan:
             return _l2(self.model(texts=texts).float().cpu().numpy())
 
     def close(self) -> None:
+        import gc
+
         del self.model
+        # The autocast wrappers hold bound methods, so audio modules can
+        # survive in cycles until the next generation-2 collection.
+        gc.collect()
         if self.device == "cuda":
             self._torch.cuda.empty_cache()
+        # The next batch may be hours away. Return free CPU allocator arenas
+        # so the idle worker does not keep them resident or in zram.
+        if sys.platform.startswith("linux"):
+            import ctypes
+
+            trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+            if trim is not None:
+                trim.argtypes = [ctypes.c_size_t]
+                trim.restype = ctypes.c_int
+                trim(0)
 
 
 def load_model(settings: Settings) -> Model:

@@ -22,27 +22,38 @@ impl Ui {
         }
         if let Some(pin) = self.pins.borrow().get(&t.reference) {
             t.playback_ref = Some(pin.reference.clone());
-            if let Some(duration) = pin.duration_s {
-                t.duration_s = Some(duration);
-            }
         }
         t
     }
-    pub(super) fn pin_source(self: &Rc<Self>, track: &Track, pin: Pin) {
-        self.pins
-            .borrow_mut()
-            .insert(track.reference.clone(), pin.clone());
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = pin_path();
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*self.pins.borrow()) {
-                let temp = format!("{path}.new");
-                if std::fs::write(&temp, bytes).is_ok() {
-                    let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
-                    let _ = std::fs::rename(temp, path);
-                }
+    pub(super) fn pin_source(self: &Rc<Self>, track: &Track, pin: Pin) -> bool {
+        let path = crate::config::pin_path();
+        let mut updated = self.pins.borrow().clone();
+        updated.insert(track.reference.clone(), pin);
+        let saved = (|| -> Result<(), String> {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            let bytes = serde_json::to_vec_pretty(&updated).map_err(|error| error.to_string())?;
+            let temporary = path.with_extension(format!("{}.new", unique()));
+            let result = (|| -> std::io::Result<()> {
+                let mut file = std::fs::OpenOptions::new().create_new(true).write(true)
+                    .mode(0o600).open(&temporary)?;
+                crate::config::record_change("CREATE", &temporary, "Audio source pin update");
+                file.write_all(&bytes)?;
+                file.sync_data()?;
+                std::fs::rename(&temporary, &path)?;
+                crate::config::record_change("MOVE", &temporary, "Audio source pin update committed");
+                crate::config::record_change("MODIFY", &path, "Pinned audio source");
+                Ok(())
+            })();
+            if result.is_err() && std::fs::remove_file(&temporary).is_ok() {
+                crate::config::record_change("DELETE", &temporary, "Discard failed audio source pin");
             }
+            result.map_err(|error| error.to_string())
+        })();
+        if let Err(error) = saved {
+            self.notice(&format!("Не удалось закрепить запись: {error}"), true);
+            return false;
         }
+        *self.pins.borrow_mut() = updated;
         for t in self.queue.borrow_mut().iter_mut() {
             if t.reference == track.reference {
                 *t = self.pinned(t.clone());
@@ -53,21 +64,19 @@ impl Ui {
                 *t = self.pinned(t.clone());
             }
         }
-        let items = self.items.borrow().clone();
-        self.set_items(items);
         let index = self.index.get();
-        if self
-            .current
-            .borrow()
-            .as_ref()
-            .is_some_and(|t| t.reference == track.reference)
-            && index < self.queue.borrow().len()
-        {
-            self.play_index(index);
+        let selected = self.current.borrow().as_ref().is_some_and(|t| t.reference == track.reference);
+        if selected && index < self.queue.borrow().len() {
+            let position = self.player.position();
+            let paused = self.resolving_pause.get().unwrap_or_else(|| self.player.flag("pause"));
+            self.open_queue_entry(index, position, paused);
         } else {
-            *self.queue.borrow_mut() = vec![self.pinned(track.clone())];
-            self.play_index(0);
+            self.save_playback();
+            if self.queue_is_visible() {
+                self.fill_queue_panel();
+            }
         }
+        true
     }
 }
 

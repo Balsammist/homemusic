@@ -1,5 +1,6 @@
 //! In-process GStreamer audio pipeline. Remote providers are resolved by HomeMusic.
 use gstreamer::{self as gst, prelude::*};
+use gtk::gio::prelude::FileExt;
 use std::{
     cell::Cell,
     sync::{Arc, Mutex},
@@ -29,6 +30,13 @@ impl Player {
         pipeline.set_property("buffer-duration", 8_000_000_000i64);
         pipeline.set_property("buffer-size", 2_097_152i32);
         pipeline.set_property("volume", 0.04f64);
+        if crate::config::test() {
+            let sink = gst::ElementFactory::make("fakesink")
+                .property("sync", true)
+                .build()
+                .map_err(|error| error.to_string())?;
+            pipeline.set_property("audio-sink", sink);
+        }
         let cookie = Arc::new(Mutex::new(String::new()));
         let header = cookie.clone();
         pipeline.connect("source-setup", false, move |values| {
@@ -197,6 +205,18 @@ impl Player {
         if !url.starts_with(&format!("{}/", crate::config::backend())) {
             return false;
         }
+        self.load_uri(url, cookie, paused, buffer)
+    }
+
+    pub fn load_local(&self, path: &std::path::Path, paused: bool, buffer: u64) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        let uri = gtk::gio::File::for_path(path).uri();
+        self.load_uri(&uri, "", paused, buffer)
+    }
+
+    fn load_uri(&self, url: &str, cookie: &str, paused: bool, buffer: u64) -> bool {
         let _ = self.pipeline.set_state(gst::State::Null);
         self.poll();
         self.band_levels.set([0.; 7]);

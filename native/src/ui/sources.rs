@@ -1,30 +1,38 @@
 use super::*;
 impl Ui {
     pub(super) fn open_details(self: &Rc<Self>, track: Track) {
-        self.open_details_tab(track, false);
+        self.open_details_tab(track, "lyrics");
     }
+
     pub(super) fn open_track_info(self: &Rc<Self>, track: Track) {
-        self.open_details_tab(track, true);
+        self.open_details_tab(track, "info");
     }
-    fn open_details_tab(self: &Rc<Self>, track: Track, info_first: bool) {
-        let weak = Rc::downgrade(self);
-        let seek_weak = weak.clone();
-        let lyrics_track = track.reference.clone();
-        let seek_track = lyrics_track.clone();
-        let source_weak = weak.clone();
-        let source_track = track.clone();
-        let source = Some((
-            if self.current.borrow().as_ref().is_some_and(|current| current.reference == track.reference) {
-                self.source_label.text().trim_start_matches('·').trim().to_owned()
-            } else {
-                String::new()
-            },
-            Rc::new(move || {
-                if let Some(u) = source_weak.upgrade() {
-                    u.source_dialog(&source_track);
+
+    pub(super) fn source_dialog(self: &Rc<Self>, track: &Track) {
+        self.open_details_tab(track.clone(), "sources");
+    }
+
+    fn open_details_tab(self: &Rc<Self>, track: Track, tab: &str) {
+        self.track_reader(track, tab);
+    }
+
+    fn track_reader(self: &Rc<Self>, track: Track, tab: &str) -> Rc<viewer::Reader> {
+        let seek_ui = Rc::downgrade(self);
+        let position_ui = seek_ui.clone();
+        let current_ui = seek_ui.clone();
+        let switch_ui = seek_ui.clone();
+        let seek_track = track.reference.clone();
+        let lyrics_track = seek_track.clone();
+        let reader = details::TrackReader {
+            audio: self.audio_sources(&track).upcast(),
+            current: Rc::new(move || current_ui.upgrade()?.current.borrow().clone()),
+            switch: Rc::new(move |track, tab, detached, expanded| {
+                if let Some(ui) = switch_ui.upgrade() {
+                    ui.track_reader(track, &tab).restore_presentation(detached, expanded);
                 }
-            }) as Rc<dyn Fn()>,
-        ));
+            }),
+            initial_tab: tab.into(),
+        };
         let artist_track = track.clone();
         let album_track = track.clone();
         let artist_ui = Rc::downgrade(self);
@@ -35,20 +43,20 @@ impl Ui {
             self.api.clone(),
             track,
             move || {
-                weak.upgrade()
+                position_ui.upgrade()
                     .filter(|u| u.current.borrow().as_ref().is_some_and(|t| t.reference == lyrics_track))
                     .and_then(|u| u.player.position())
                     .unwrap_or(f64::NAN)
             },
             move |seconds| {
-                if let Some(u) = seek_weak.upgrade()
+                if let Some(u) = seek_ui.upgrade()
                     && u.current.borrow().as_ref().is_some_and(|t| t.reference == seek_track)
                 {
                     u.seek_to(seconds);
                 }
             },
-            source,
-            info_first,
+            Some(reader),
+            tab == "info",
             Some((
                 Rc::new(move || {
                     if let Some(u) = artist_ui.upgrade() {
@@ -62,8 +70,9 @@ impl Ui {
                 }),
             )),
             lyrics_prefetch,
-        );
+        )
     }
+
     pub(super) fn wave_from(self: &Rc<Self>, track: Option<&Track>, continuation: bool) {
         if continuation {
             self.wave_waiting.set(true);
@@ -88,110 +97,7 @@ impl Ui {
             Some(body),
         );
     }
-    pub(super) fn source_dialog(self: &Rc<Self>, track: &Track) {
-        let reader = viewer::Reader::new(&self.window, "Источники аудио", (640, 520));
-        let root = vbox(12);
-        root.set_margin_top(24);
-        root.set_margin_bottom(24);
-        root.set_margin_start(24);
-        root.set_margin_end(24);
-        let header = hbox(8);
-        let heading = label("Источники аудио", "section-title");
-        heading.set_hexpand(true);
-        header.append(&heading);
-        let close = reader.controls(&header);
-        root.append(&header);
-        let title=button(&track.title,None,"media-link section-title");title.set_halign(gtk::Align::Start);
-        let u=self.clone();let t=track.clone();let dialog=reader.clone();title.connect_clicked(move |_|{dialog.close();u.open_album(&t);});root.append(&title);
-        let metadata=hbox(6);
-        for (value,artist) in [(track.artist.as_str(),true),(track.album_title.as_deref().unwrap_or(""),false)] {
-            if value.is_empty(){continue;}
-            let link=button(value,None,"media-link muted");
-            let u=self.clone();let t=track.clone();let dialog=reader.clone();link.connect_clicked(move |_|{dialog.close();if artist{u.open_artist(&t)}else{u.open_album(&t)}});metadata.append(&link);
-        }
-        root.append(&metadata);
-        let list = vbox(4);
-        let state = label("Ищем доступные записи…", "muted");
-        list.append(&state);
-        let scroll = gtk::ScrolledWindow::builder()
-            .vexpand(true)
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .child(&list)
-            .build();
-        root.append(&scroll);
-        let (tx, rx) = async_channel::bounded(1);
-        let api = self.api.clone();
-        let query = format!("{} - {}", track.artist, track.title);
-        self.net.run(move || {
-            let _ = tx.send_blocking(api.query(
-                "/api/search/providers",
-                &[("q", &query), ("group", "sources")],
-            ));
-        });
-        let u = self.clone();
-        let original = track.clone();
-        let weak = Rc::downgrade(&reader);
-        glib::spawn_future_local(async move {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            if weak.upgrade().is_none() {
-                return;
-            }
-            match result {
-                Err(e) => state.set_text(&e),
-                Ok(v) => {
-                    list.remove(&state);
-                    let candidates = v["candidates"].as_array().cloned().unwrap_or_default();
-                    if candidates.is_empty() {
-                        list.append(&label("Доступные записи не найдены", "muted"));
-                    }
-                    for c in candidates {
-                        let b = gtk::Button::new();
-                        b.add_css_class("source-row");
-                        let texts = vbox(4);
-                        texts.append(&label(
-                            &format!("{} — {}", text(&c, "artist"), text(&c, "title")),
-                            "track-title",
-                        ));
-                        texts.append(&label(
-                            &format!(
-                                "{} · {} кбит/с · {}",
-                                text(&c, "provider"),
-                                c["bitrate_kbps"]
-                                    .as_u64()
-                                    .map(|n| n.to_string())
-                                    .unwrap_or_else(|| "—".into()),
-                                time_text(c["duration_s"].as_f64().unwrap_or(0.))
-                            ),
-                            "small muted",
-                        ));
-                        b.set_child(Some(&texts));
-                        let pin = pins::Pin {
-                            reference: format!(
-                                "file:{}:{}",
-                                text(&c, "provider"),
-                                text(&c, "provider_id")
-                            ),
-                            provider: text(&c, "provider"),
-                            duration_s: c["duration_s"].as_f64(),
-                        };
-                        let u = u.clone();
-                        let weak = weak.clone();
-                        let original = original.clone();
-                        b.connect_clicked(move |_| {
-                            u.pin_source(&original, pin.clone());
-                            if let Some(w) = weak.upgrade() {
-                                w.close();
-                            }
-                        });
-                        list.append(&b);
-                    }
-                }
-            }
-        });
-        reader.mount(&root, &close, || {});
-    }
+
 }
 impl Ui {
     pub(super) fn preview_wave_from(self: &Rc<Self>, track: &Track) {

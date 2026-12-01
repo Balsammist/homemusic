@@ -58,7 +58,7 @@ class Engine:
             return self.model
 
     async def unload(self) -> None:
-        async with self._lock, self.busy:
+        async with self.busy, self._lock:
             if self.model:
                 await asyncio.to_thread(self.model.close)
                 self.model = None
@@ -67,8 +67,8 @@ class Engine:
 
     async def run(self, fn: Callable, *args):
         """A model call in a thread, one at a time."""
-        model = await self.ensure()
         async with self.busy:
+            model = await self.ensure()
             self.last_used = time.monotonic()
             try:
                 return await asyncio.to_thread(fn, model, *args)
@@ -181,7 +181,11 @@ class Worker:
                 prepared = await pending
                 nxt = self.store.claim(self.s.batch)
                 pending = asyncio.create_task(self.prepare(nxt)) if nxt else None
-                await self.embed(prepared)
+                try:
+                    await self.embed(prepared)
+                finally:
+                    # Do not keep the previous decoded batch during an idle period.
+                    del prepared
             except asyncio.CancelledError:
                 if pending:
                     pending.cancel()

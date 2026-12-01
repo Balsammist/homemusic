@@ -1,4 +1,6 @@
 mod artist;
+mod artist_preview;
+mod audio_sources;
 mod artwork;
 mod autoscroll;
 mod collection_disk;
@@ -96,6 +98,7 @@ enum Event {
     EnrichedPage(u64, String, Value, Value),
     Resolved(u64, Result<Value, String>),
     NowLyrics(u64, Vec<details::LyricLine>),
+    CurrentDownload(String, Option<Value>),
     Notice(Result<Value, String>, String),
     Cover(String, Result<Option<gdk::Texture>, String>),
     Collection(u64, Result<Value, String>),
@@ -169,6 +172,7 @@ struct Ui {
     subtitle: gtk::Label,
     status: gtk::Label,
     status_loader: gtk::DrawingArea,
+    status_level: Cell<u32>,
     hero: gtk::Box,
     empty: gtk::Box,
     search: gtk::SearchEntry,
@@ -212,9 +216,16 @@ struct Ui {
     timeline: timeline::Timeline,
     now_title: gtk::Label,
     now_artist: gtk::Label,
+    now_artist_card: artist_preview::ArtistCard,
     now_album: gtk::Label,
-    now_separator: gtk::Label,
+    now_separator: gtk::Box,
     source_label: gtk::Label,
+    source_downloading: gtk::DrawingArea,
+    source_downloaded: gtk::Label,
+    source_download: RefCell<Value>,
+    source_download_probe: Cell<Option<Instant>>,
+    source_download_started: Cell<Option<Instant>>,
+    source_selection: RefCell<Value>,
     personal_sidebar: gtk::Box,
     mix_pictures: Vec<gtk::Picture>,
     album_artist: RefCell<Option<Track>>,
@@ -408,6 +419,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     sidebar.append(&sidebar_scroll);
 
     let preferences = icon_button("emblem-system-symbolic", "Настройки", "flat");
+    preferences.set_widget_name("settings-button");
 
     let spacer = vbox(0);
     spacer.set_vexpand(false);
@@ -423,7 +435,10 @@ pub fn build(app: &gtk::Application, present: bool) {
     center.add_css_class("content");
     center.set_hexpand(true);
     let navigation_stage = motion::Stage::new(&center);
-    body.append(&navigation_stage);
+    let page_surface = gtk::Overlay::new();
+    page_surface.set_hexpand(true);
+    page_surface.set_child(Some(&navigation_stage));
+    body.append(&page_surface);
 
     let search = gtk::SearchEntry::new();
     search.add_css_class("search");
@@ -469,11 +484,14 @@ pub fn build(app: &gtk::Application, present: bool) {
     heading.set_valign(gtk::Align::End);
     page_header.append(&heading);
     let title = label("Главная", "page-title");
+    title.set_halign(gtk::Align::Start);
     title.set_wrap(true);
     title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     title.set_max_width_chars(42);
     heading.set_hexpand(true);
     let subtitle = label("", "muted");
+    subtitle.set_halign(gtk::Align::Start);
+    subtitle.set_wrap(true);
     heading.append(&title);
     heading.append(&subtitle);
     page_header.set_margin_start(24);
@@ -511,6 +529,16 @@ pub fn build(app: &gtk::Application, present: bool) {
         .vexpand(true)
         .visible(false)
         .build();
+    let settings_button = preferences.downgrade();
+    settings_view.connect_visible_notify(move |page| {
+        if let Some(button) = settings_button.upgrade() {
+            if page.is_visible() {
+                button.add_css_class("tonal");
+            } else {
+                button.remove_css_class("tonal");
+            }
+        }
+    });
     center.append(&settings_view);
     let artist_body = vbox(24);
     artist_body.set_margin_start(24);
@@ -637,16 +665,24 @@ pub fn build(app: &gtk::Application, present: bool) {
     more_button.set_halign(gtk::Align::Center);
     center.append(&more_button);
     let status = label("Подключаемся к вашему серверу…", "status");
+    status.set_widget_name("progress-status");
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    let status_row = hbox(8);
-    let status_loader = material::loading_indicator(20);
+    status.set_max_width_chars(52);
+    status.set_halign(gtk::Align::End);
+    status.set_valign(gtk::Align::End);
+    status.set_margin_end(12);
+    status.set_margin_bottom(12);
+    status.set_can_target(false);
+    body_overlay.add_overlay(&status);
+    let status_loader = material::loading_indicator(32);
     status_loader.set_widget_name("page-loading-indicator");
     status_loader.add_css_class("page-loading-indicator");
     status_loader.set_visible(false);
-    status_row.append(&status_loader);
-    status_row.append(&status);
-    status.bind_property("visible", &status_row, "visible").sync_create().build();
-    center.insert_child_after(&status_row, Some(&page_header));
+    status_loader.set_halign(gtk::Align::Center);
+    status_loader.set_valign(gtk::Align::Start);
+    status_loader.set_margin_top(16);
+    status_loader.set_can_target(false);
+    page_surface.add_overlay(&status_loader);
     let panel = vbox(15);
     panel.add_css_class("now-panel");
     let panel_revealer = gtk::Revealer::new();
@@ -756,7 +792,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     now_artist.set_max_width_chars(26);
     now_artist.set_valign(gtk::Align::Center);
     now_byline.append(&now_artist);
-    let now_separator = label("·", "muted now-metadata-divider");
+    let now_separator = metadata_dot();
     now_separator.set_visible(false);
     now_separator.set_valign(gtk::Align::Center);
     now_byline.append(&now_separator);
@@ -773,22 +809,35 @@ pub fn build(app: &gtk::Application, present: bool) {
     let source_label = label("", "small muted now-source");
     source_label.set_single_line_mode(true);
     source_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    source_label.set_max_width_chars(15);
+    source_label.set_max_width_chars(22);
     source_label.set_valign(gtk::Align::Center);
     source_label.set_visible(false);
     let source_button = button("Источник аудио", None, "now-action");
     let source_row = hbox(8);
     source_row.append(&symbol("audio-volume-high-symbolic"));
+    source_row.set_valign(gtk::Align::Center);
     let source_text = hbox(6);
+    source_text.set_valign(gtk::Align::Baseline);
     let source_title = label("Источник аудио", "");
-    source_title.set_valign(gtk::Align::Center);
+    source_title.set_valign(gtk::Align::Baseline);
+    source_label.set_valign(gtk::Align::Baseline);
     source_text.append(&source_title);
+    let source_downloading = material::loading_indicator(14);
+    source_downloading.set_visible(false);
+    source_downloading.set_tooltip_text(Some("Скачивается"));
+    source_downloading.set_valign(gtk::Align::Center);
+    let source_downloaded = symbol("folder-download-symbolic");
+    source_downloaded.set_visible(false);
+    source_downloaded.set_valign(gtk::Align::Center);
+    source_downloaded.set_tooltip_text(Some("Скачано в библиотеку"));
+    source_text.append(&source_downloading);
+    source_text.append(&source_downloaded);
     source_text.append(&source_label);
     source_row.append(&source_text);
     source_button.set_child(Some(&source_row));
     let about_track = button("О треке", Some("text-x-generic-symbolic"), "now-action");
-    let about_artist = button("Об исполнителе", Some("avatar-default-symbolic"), "now-action");
-    for button in [&source_button, &about_track, &about_artist] {
+    let now_artist_card = artist_preview::ArtistCard::new();
+    for button in [&source_button, &about_track] {
         if let Some(row) = button.child() {
             row.set_halign(gtk::Align::Start);
         }
@@ -797,19 +846,19 @@ pub fn build(app: &gtk::Application, present: bool) {
     now_actions.add_css_class("now-actions");
     now_actions.append(&source_button);
     now_actions.append(&about_track);
-    now_actions.append(&about_artist);
     details_panel.append(&now_actions);
+    details_panel.append(&now_artist_card.button);
     let panel_space = vbox(0);
     panel_space.set_vexpand(false);
     details_panel.append(&panel_space);
     let lyrics = icon_button("text-x-generic-symbolic", "Текст песни · Ctrl+L", "flat");
     lyrics.set_widget_name("player-lyrics");
-    let player_bar = hbox(22);
+    let player_bar = hbox(12);
     player_bar.add_css_class("player");
-    player_bar.set_spacing(12);
     root.append(&player_bar);
     let mini = hbox(12);
-    mini.set_width_request(180);
+    mini.set_hexpand(false);
+    mini.set_valign(gtk::Align::Center);
     let mini_picture = gtk::Picture::new();
     mini_picture.set_size_request(46, 46);
     mini_picture.set_content_fit(gtk::ContentFit::Cover);
@@ -824,13 +873,19 @@ pub fn build(app: &gtk::Application, present: bool) {
     let mini_title = label("Ничего не играет", "track-title");
     mini_title.set_widget_name("player-track-title");
     mini_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    mini_title.set_width_chars(20);
-    mini_title.set_max_width_chars(20);
+    // Keep room for the heart within the same width as the two metadata lines.
+    mini_title.set_max_width_chars(16);
+    let title_row = hbox(4);
+    title_row.append(&mini_title);
+    let mini_like = icon_button("emblem-favorite-symbolic", "Нравится", "flat");
+    mini_like.set_widget_name("player-like");
+    mini_like.set_sensitive(false);
+    title_row.append(&mini_like);
     let mini_artist = label("", "muted small");
     mini_artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
     mini_artist.set_width_chars(20);
     mini_artist.set_max_width_chars(20);
-    mini_text.append(&mini_title);
+    mini_text.append(&title_row);
     mini_text.append(&mini_artist);
     let mini_album = label("", "small muted");
     mini_album.set_width_chars(20);
@@ -838,9 +893,6 @@ pub fn build(app: &gtk::Application, present: bool) {
     mini_album.set_ellipsize(gtk::pango::EllipsizeMode::End);
     mini_text.append(&mini_album);
     mini.append(&mini_text);
-    let mini_like = icon_button("emblem-favorite-symbolic", "Нравится", "flat");
-    mini_like.set_sensitive(false);
-    mini.append(&mini_like);
     player_bar.append(&mini);
     let transport = vbox(2);
     transport.set_hexpand(true);
@@ -856,14 +908,13 @@ pub fn build(app: &gtk::Application, present: bool) {
     let play_face = material::TransportFace::new(&play_button);
     let next = icon_button("media-skip-forward-symbolic", "Следующий трек", "flat");
     let shuffle_player = gtk::ToggleButton::new();
-    shuffle_player.set_child(Some(&symbol("media-playlist-shuffle-symbolic")));
-    shuffle_player.add_css_class("flat");
-    shuffle_player.set_tooltip_text(Some("Перемешивание"));
+    material::transport_mode_icon(shuffle_player.upcast_ref(), "media-playlist-shuffle-symbolic");
+    shuffle_player.set_widget_name("player-shuffle");
+    set_action_label(shuffle_player.upcast_ref(), "Перемешивание выключено");
     let repeat_player = gtk::Button::new();
-    repeat_player.set_child(Some(&symbol("media-playlist-repeat-symbolic")));
-    repeat_player.set_tooltip_text(Some("Повторять очередь"));
-    repeat_player.add_css_class("flat");
-    shuffle_player.add_css_class("flat");
+    let repeat_icon = material::transport_mode_icon(&repeat_player, "media-playlist-repeat-symbolic");
+    repeat_player.set_widget_name("player-repeat");
+    set_action_label(&repeat_player, "Повтор выключен");
     controls.append(&shuffle_player);
     controls.append(&previous);
     controls.append(&play_button);
@@ -871,6 +922,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     controls.append(&repeat_player);
     transport.append(&controls);
     let timeline = hbox(10);
+    timeline.set_widget_name("player-progress");
     let position = label("0:00", "small muted");
     let duration = label("0:00", "small muted");
     for clock in [&position, &duration] {
@@ -890,8 +942,6 @@ pub fn build(app: &gtk::Application, present: bool) {
     transport.append(&timeline);
     player_bar.append(&transport);
     let volume_row = hbox(4);
-    volume_row.set_width_request(188);
-    volume_row.set_hexpand(false);
     volume_row.set_halign(gtk::Align::End);
     volume_row.set_valign(gtk::Align::Center);
     volume_row.append(&lyrics);
@@ -914,7 +964,16 @@ pub fn build(app: &gtk::Application, present: bool) {
     volume.set_width_request(100);
     volume.set_tooltip_text(Some("Громкость"));
     volume_row.append(&material::volume(&volume));
-    player_bar.append(&volume_row);
+    let volume_side = hbox(0);
+    volume_side.set_hexpand(false);
+    volume_side.append(&volume_row);
+    // Reserve the same space on both sides of the transport, even when the
+    // right-side lyrics control is hidden or the track text changes.
+    let sides = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+    sides.add_widget(&mini);
+    sides.add_widget(&volume_side);
+    volume_row.set_hexpand(true);
+    player_bar.append(&volume_side);
     let player = match Player::new() {
         Ok(p) => p,
         Err(e) => {
@@ -1014,6 +1073,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         subtitle,
         status,
         status_loader,
+        status_level: Cell::new(2),
         hero,
         empty,
         search,
@@ -1057,9 +1117,16 @@ pub fn build(app: &gtk::Application, present: bool) {
         timeline: playback_timeline,
         now_title,
         now_artist,
+        now_artist_card,
         now_album,
         now_separator,
         source_label,
+        source_downloading,
+        source_downloaded,
+        source_download: RefCell::default(),
+        source_download_probe: Cell::new(None),
+        source_download_started: Cell::new(None),
+        source_selection: RefCell::default(),
         personal_sidebar: vbox(2),
         mix_pictures: (0..4)
             .map(|_| {
@@ -1205,9 +1272,18 @@ pub fn build(app: &gtk::Application, present: bool) {
     }
     {
         let u = ui.clone();
-        about_artist.connect_clicked(move |_| {
-            if let Some(t) = u.current.borrow().clone() {
-                u.open_artist(&t);
+        let weak = Rc::downgrade(&u);
+        u.now_artist_card.button.connect_clicked(move |_| {
+            let Some(u) = weak.upgrade() else { return };
+            let track = u.current.borrow().clone();
+            if let Some(t) = track {
+                details::show_artist(&u.window, u.api.clone(), t.artist);
+            }
+        });
+        let weak = Rc::downgrade(&u);
+        u.now_artist_card.button.connect_map(move |_| {
+            if let Some(u) = weak.upgrade() && let Some(track) = u.current.borrow().as_ref() {
+                u.now_artist_card.populate(&u, track);
             }
         });
     }
@@ -1385,29 +1461,31 @@ pub fn build(app: &gtk::Application, present: bool) {
         repeat_player.connect_clicked(move |b| {
             let mode = (u.repeat.get() + 1) % 3;
             u.repeat.set(mode);
-            set_md_icon(
-                b,
-                if mode == 2 {
-                    "repeat-one"
-                } else {
-                    "media-playlist-repeat-symbolic"
-                },
-            );
+            repeat_icon.set_text(glyph(if mode == 2 {
+                "repeat-one"
+            } else {
+                "media-playlist-repeat-symbolic"
+            }));
             if mode == 0 {
                 b.remove_css_class("selected")
             } else {
                 b.add_css_class("selected")
             }
-            b.set_tooltip_text(Some(match mode {
+            set_action_label(b, match mode {
                 1 => "Повтор всей очереди",
                 2 => "Повтор трека",
                 _ => "Повтор выключен",
-            }));
+            });
         });
     }
     {
         let u = ui.clone();
         shuffle_player.connect_toggled(move |b| {
+            set_action_label(b.upcast_ref(), if b.is_active() {
+                "Перемешивание включено"
+            } else {
+                "Перемешивание выключено"
+            });
             u.set_shuffle(b.is_active());
         });
     }
@@ -1589,8 +1667,7 @@ pub fn build(app: &gtk::Application, present: bool) {
 
     {
         let u = ui.clone();
-        let click = gtk::GestureClick::new();
-        click.connect_released(move |_, _, _, _| {
+        search::click_on_release(&ui.title, move || {
             let album = u.album_info.borrow().clone();
             if let Some((title, artist)) = album {
                 details::show_album(&u.window, u.api.clone(), title, artist);
@@ -1598,21 +1675,16 @@ pub fn build(app: &gtk::Application, present: bool) {
                 details::show_artist(&u.window, u.api.clone(), u.title.text().to_string());
             }
         });
-
-        ui.title.add_controller(click);
     }
     {
         let u = ui.clone();
-        let click = gtk::GestureClick::new();
-        click.connect_released(move |_, _, _, _| {
+        search::click_on_release(&ui.subtitle, move || {
             // Drop the RefCell guard before navigation resets album metadata.
             let artist = u.album_artist.borrow().clone();
             if let Some(track) = artist {
                 u.open_artist(&track);
             }
         });
-
-        ui.subtitle.add_controller(click);
     }
 
     // Reserve only the two navigation buttons; do not compete with primary drags.
@@ -1664,13 +1736,26 @@ pub fn build(app: &gtk::Application, present: bool) {
 impl Ui {
     fn notice(&self, text: &str, error: bool) {
         self.status.set_text(text);
-        self.status.set_visible(!text.is_empty());
-        self.status_loader.set_visible(!error && text.starts_with("Загружаем"));
         if error {
             self.status.add_css_class("error");
         } else {
             self.status.remove_css_class("error");
         }
+        self.update_status_visibility();
+    }
+
+    fn update_status_visibility(&self) {
+        let visible = match self.status_level.get() {
+            0 => false,
+            1 => self.status.has_css_class("error"),
+            _ => true,
+        };
+        self.status.set_visible(visible && !self.status.text().is_empty());
+    }
+
+    fn set_page_loading(&self, loading: bool) -> bool {
+        self.status_loader.set_visible(loading);
+        self.page_loading.replace(loading)
     }
     fn load_collection(self: &Rc<Self>, route: &'static str, refresh: bool) {
         let revision = {
@@ -1692,7 +1777,7 @@ impl Ui {
         }) {
             self.collection_cache.borrow_mut().entry(route).or_default().fetching = false;
             if self.page.borrow().as_str() == route {
-                self.page_loading.set(false);
+                self.set_page_loading(false);
                 self.render_items();
                 self.notice("Список занят. Повторите попытку.", true);
             }
@@ -1763,6 +1848,7 @@ impl Ui {
         let generation = self.request.get() + 1;
         self.request.set(generation);
         self.navigation_request.store(generation, Ordering::Relaxed);
+        self.status_loader.set_visible(true);
         self.notice("Загружаем…", false);
         if (post.is_none() || kind.starts_with("wave_preview:"))
             && !matches!(kind.as_str(), "downloads" | "download_jobs")
@@ -1829,7 +1915,7 @@ impl Ui {
                 self.wave_start_request.set(None);
                 self.update_play_control();
             }
-            self.page_loading.set(false);
+            self.set_page_loading(false);
             self.render_items();
             self.notice("Запрос не отправлен. Повторите попытку", true);
         }
@@ -1865,7 +1951,7 @@ impl Ui {
         let source = ripple::take_source(&self.window);
         let movement = self.history_move.get();
         let origin = self.navigation_origin.borrow_mut().take().or_else(|| {
-            if movement != 0 || key == "home" || key.starts_with("search:") || !motion::enabled(self.motion_mode.get()) {
+            if movement != 0 || key == "home" || key.starts_with("search:") || !motion::container_enabled(self.motion_mode.get()) {
                 return None;
             }
             source.as_ref().and_then(|widget| self.navigation_stage.origin(widget))
@@ -1925,10 +2011,10 @@ impl Ui {
         self.request.set(self.request.get() + 1);
         self.navigation_request.store(self.request.get(), Ordering::Relaxed);
         *self.page.borrow_mut() = key.into();
-        self.page_loading.set(!matches!(key, "settings" | "search")
+        self.set_page_loading(!matches!(key, "settings" | "search")
             && !key.starts_with("artist_tracks:") && !key.starts_with("personal:"));
         self.set_items(vec![]);
-        self.subtitle.set_text("Загружаем…");
+        self.subtitle.set_text("");
         self.more_button.set_visible(false);
         self.settings_view.set_visible(false);
         self.artist_view.set_visible(false);
@@ -2086,7 +2172,7 @@ impl Ui {
     }
 
     fn navigate_from(self: &Rc<Self>, key: &str, title: &str, source: &gtk::Button, artwork: &gtk::Picture) {
-        if motion::enabled(self.motion_mode.get()) {
+        if motion::container_enabled(self.motion_mode.get()) {
             self.navigation_origin.replace(self.navigation_stage.origin(source));
         }
         self.navigate(key, false);
@@ -2289,7 +2375,7 @@ impl Ui {
         if self.page.borrow().as_str() != page {
             self.navigation_stage.transition(motion::Transition::Section, self.motion_mode.get());
         }
-        self.page_loading.set(true);
+        self.set_page_loading(true);
         self.home_scroll.set_visible(false);
         self.settings_view.set_visible(false);
         self.artist_view.set_visible(false);
@@ -2424,6 +2510,13 @@ impl Ui {
             self.fill_queue_panel();
         }
         self.source_label.set_visible(false);
+        *self.source_selection.borrow_mut() = Value::Null;
+        *self.source_download.borrow_mut() = Value::Null;
+        self.source_download_probe.set(None);
+        self.source_download_started.set(None);
+        self.source_downloaded.set_visible(false);
+        self.source_downloading.set_visible(false);
+        self.probe_current_download();
         self.notice("Находим лучший файл…", false);
         let generation = self.resolve.get() + 1;
         self.resolve.set(generation);
@@ -2451,7 +2544,11 @@ impl Ui {
         let tx = self.tx.clone();
         if !self.net.run(move || {
             let selected = track.playback_ref.as_deref().unwrap_or(&track.reference);
-            let mut r = api.query("/api/listen", &[("ref", selected)]);
+            let mut r = if selected.starts_with("local-file:") {
+                audio_sources::resolve_local(selected)
+            } else {
+                api.query("/api/listen", &[("ref", selected)])
+            };
             if r.is_err() && track.playback_ref.is_some() && selected.starts_with("file:") {
                 if let Some(provider) = selected.split(':').nth(1) {
                     let query = format!("{} - {}", track.artist, track.title);
@@ -2522,6 +2619,8 @@ impl Ui {
         self.now_title.set_text(&t.title);
         self.refresh_track_rows();
         self.now_artist.set_text(&t.artist);
+        self.now_artist_card.reset(t);
+        self.now_artist_card.populate(self, t);
         let album = t.album_title.as_deref().map(str::trim).unwrap_or("");
         self.now_album.set_text(album);
         self.now_album.set_visible(!album.is_empty());
@@ -2529,6 +2628,7 @@ impl Ui {
         self.now_separator.set_visible(!album.is_empty() && self.now_artist.is_visible());
         self.source_label.set_text("");
         self.mini_title.set_text(&t.title);
+        self.mini_title.set_tooltip_text(Some(&t.title));
         self.mini_artist.set_text(&t.artist);
         self.mini_album
             .set_text(t.album_title.as_deref().unwrap_or(""));
@@ -2587,12 +2687,19 @@ impl Ui {
         let extras = ["download_artwork", "download_lyrics", "download_info"]
             .map(|key| read_pref(key).as_bool().unwrap_or(true));
         self.net.run(move || {
-            let r = api
-                .post("/api/downloads", json!({"track_refs":[reference]}))
-                .and_then(|value| {
-                    details::save_extras(&api, &track, extras[0], extras[1], extras[2])
-                        .map(|_| value)
-                });
+            let r = api.post("/api/downloads", json!({"track_refs":[reference]}));
+            if let Ok(batch) = &r {
+                let mut download = audio_sources::latest_download(&api, &reference);
+                if batch["expanding"] == true
+                    && download.as_ref().is_none_or(|value| !audio_sources::download_pending(value))
+                {
+                    download = Some(json!({"status":"queued", "expanding_batch":true}));
+                }
+                let _ = tx.send_blocking(Event::CurrentDownload(reference, download));
+            }
+            let r = r.and_then(|value| {
+                details::save_extras(&api, &track, extras[0], extras[1], extras[2]).map(|_| value)
+            });
             let _ = tx.send_blocking(Event::Notice(r, "Трек добавлен в загрузки".into()));
         });
     }
@@ -2652,12 +2759,13 @@ impl Ui {
     }
 
     fn update_play_control(&self) {
-        let requested_play = self.resolving_pause.get().map_or_else(
+        let wave_pending = self.wave_start_request.get() == Some(self.request.get());
+        let requested_play = wave_pending || self.resolving_pause.get().map_or_else(
             || !self.player.flag("idle-active") && !self.player.flag("pause"),
             |paused| !paused,
         );
         let busy = self.resolving_pause.get().is_some()
-            || self.wave_start_request.get() == Some(self.request.get())
+            || wave_pending
             || self.player.loading();
         if !requested_play || busy {
             self.now_lyrics.set_playing(false);
@@ -2674,6 +2782,7 @@ impl Ui {
             self.play_button.remove_css_class("buffering");
         }
         let label = match (busy, requested_play) {
+            _ if wave_pending => "Подбираем треки…",
             (true, true) => "Загрузка · Пауза",
             (true, false) => "Загрузка · Воспроизвести",
             (false, true) => "Пауза",
@@ -2702,6 +2811,11 @@ impl Ui {
         self.update_panel_button();
     }
     fn tick(self: &Rc<Self>) {
+        if audio_sources::download_pending(&self.source_download.borrow())
+            && self.source_download_probe.get().is_none_or(|last| last.elapsed() > Duration::from_secs(3))
+        {
+            self.probe_current_download();
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -3063,7 +3177,8 @@ impl Ui {
                     self.wave_start_request.set(None);
                     self.update_play_control();
                 }
-                if kind == *self.page.borrow() && self.page_loading.replace(false) && result.is_ok() {
+                self.status_loader.set_visible(false);
+                if kind == *self.page.borrow() && self.set_page_loading(false) && result.is_ok() {
                     self.navigation_stage.transition(motion::Transition::Content, self.motion_mode.get());
                 }
                 match result {
@@ -3484,6 +3599,25 @@ impl Ui {
                     }
                 }
             }
+            Event::CurrentDownload(reference, value) => {
+                if self.current.borrow().as_ref().is_some_and(|track| track.reference == reference) {
+                    if let Some(download) = value {
+                        let mut current = self.source_download.borrow_mut();
+                        let expanding = current["expanding_batch"].as_bool() == Some(true);
+                        if download["expanding_batch"] == true {
+                            self.source_download_started.set(Some(Instant::now()));
+                            *current = download;
+                        } else if !expanding || !download.is_null()
+                            || self.source_download_started.get()
+                                .is_none_or(|started| started.elapsed() > Duration::from_secs(90))
+                        {
+                            self.source_download_started.set(None);
+                            *current = download;
+                        }
+                    }
+                    self.update_audio_source_badge();
+                }
+            }
             Event::Resolved(generation, result) => {
                 if generation != self.resolve.get() {
                     return;
@@ -3492,7 +3626,15 @@ impl Ui {
                 match result {
                     Err(e) => self.notice(&e, true),
                     Ok(v) => {
-                        if let Some(path) = v["stream_url"].as_str() {
+                        if let Some(path) = v["local_path"].as_str() {
+                            let buffer = read_pref("audio_buffer").as_u64().unwrap_or(0);
+                            if self.player.load_local(std::path::Path::new(path), paused, buffer) {
+                                self.receive_audio_source(&v);
+                                self.notice("", false);
+                            } else {
+                                self.notice("Не удалось открыть выбранный файл", true);
+                            }
+                        } else if let Some(path) = v["stream_url"].as_str() {
                             let mut url = format!("{}{path}", self.api.base);
                             let require_full = self.current.borrow().as_ref()
                                 .is_some_and(|track| track.require_full_audio);
@@ -3505,24 +3647,13 @@ impl Ui {
                                 url.push_str("&q=mobile");
                             }
                             let buffer = read_pref("audio_buffer").as_u64().unwrap_or(0);
-                            if self.player.load(&url, &self.api.cookie(), paused, buffer) {
+                            let loaded = self.player.load(&url, &self.api.cookie(), paused, buffer);
+                            if loaded {
+                                self.receive_audio_source(&v);
                                 self.notice(
                                     if v["kind"] == "preview" && !require_full { "Доступно превью 30 секунд" } else { "" },
                                     false,
                                 );
-                                self.source_label.set_visible(true);
-                                self.source_label.set_text(&format!(
-                                    "· {}{}",
-                                    if v["kind"] == "library" {
-                                        "Локально"
-                                    } else {
-                                        v["provider"].as_str().unwrap_or("HomeMusic")
-                                    },
-                                    v["bitrate_kbps"]
-                                        .as_u64()
-                                        .map(|n| format!(" · {n} кбит/с"))
-                                        .unwrap_or_default()
-                                ));
                                 let refs: Vec<_> = self
                                     .queue
                                     .borrow()
@@ -3693,7 +3824,9 @@ impl Ui {
                     }
                     let mut cache = self.cover_cache.borrow_mut();
                     cache.push_back((url, texture));
-                    while cache.len() > 80 {
+                    while cache.len() > 80 || cache.iter().map(|(_, image)| {
+                        image.width() as usize * image.height() as usize * 4
+                    }).sum::<usize>() > 18 * 1024 * 1024 {
                         cache.pop_front();
                     }
                 }
@@ -4235,6 +4368,15 @@ fn button(text: &str, icon: Option<&str>, classes: &str) -> gtk::Button {
     }
     b
 }
+fn metadata_dot() -> gtk::Box {
+    let dot = hbox(0);
+    dot.add_css_class("metadata-dot");
+    dot.set_valign(gtk::Align::Center);
+    dot.set_can_target(false);
+    dot.set_accessible_role(gtk::AccessibleRole::Presentation);
+    dot
+}
+
 fn icon_button(icon: &str, tip: &str, classes: &str) -> gtk::Button {
     let b = gtk::Button::new();
     set_md_icon(&b, icon);
@@ -4642,6 +4784,22 @@ fn install_test_control(ui: &Rc<Ui>) {
             value["reader_inline"] = json!(viewer::inline_active());
             value["reader"] = viewer::test_state();
             value["page_loader_visible"] = json!(u.status_loader.is_mapped());
+            let window = u.window.clone().upcast::<gtk::Widget>();
+            for name in [
+                "page-loading-indicator", "player-loading-indicator",
+                "player-progress", "player-like", "settings-button", "progress-status",
+            ] {
+                value[name] = json!(named_test_bounds(&window, &u.window, name));
+            }
+            if let Some(name) = cmd["probe_widget"].as_str() {
+                value["widget_rect"] = json!(named_test_bounds(&window, &u.window, name));
+            }
+            value["source_selected"] = json!(u.source_selection.borrow()["source_ref"]);
+            value["source_download_active"] = json!(u.source_downloading.is_visible());
+            value["page_stage_rect"] = json!(u.navigation_stage.compute_bounds(&u.window)
+                .map(|b| (b.x(), b.y(), b.width(), b.height())));
+            value["settings_button_tonal"] = json!(settings::test_widget("settings-button")
+                .is_some_and(|widget| widget.has_css_class("tonal")));
             value["interface_font"] = json!(u.title.pango_context().font_description()
                 .and_then(|description| description.family()).map(|family| family.to_string()));
             value["renderer"] = json!(u.window.renderer().map(|renderer| renderer.type_().name().to_string()));
@@ -4660,6 +4818,8 @@ fn install_test_control(ui: &Rc<Ui>) {
                 "playing_shape": u.play_button.has_css_class("transport-playing"),
             });
             value["preview_motion"] = json!(settings::test_widget("motion-preview-pages").as_ref().map(motion::state));
+            value["preview_container"] = settings::test_widget("motion-preview-stage")
+                .and_downcast::<motion::Stage>().map(|stage| stage.probe()).unwrap_or(Value::Null);
             value["player_lyrics_visible"] = json!(u.lyrics_button.is_visible());
             value["player_live_lyrics_visible"] = json!(u.now_lyrics.widget().is_visible());
             value["player_cover_fit"] = json!(u.mini_picture.content_fit() == gtk::ContentFit::Cover);
@@ -4860,6 +5020,11 @@ fn glyph(name: &str) -> &'static str {
         "zoom-fit-best-symbolic" => "\u{e56b}",
         "view-fullscreen-symbolic" => "\u{e5d0}",
         "window-new-symbolic" => "\u{e89e}",
+        "audio-wave-symbolic" => "\u{e1b8}",
+        "object-select-symbolic" => "\u{e5ca}",
+        "folder-symbolic" => "\u{e2c7}",
+        "document-open-symbolic" => "\u{e2c8}",
+        "go-jump-symbolic" => "\u{e5c8}",
         "lyrics-follow-symbolic" => "\u{e55c}",
         "view-restore-symbolic" => "\u{e5d1}",
         "preferences-desktop-locale-symbolic" => "\u{e894}",

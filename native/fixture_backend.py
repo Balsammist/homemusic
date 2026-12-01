@@ -85,13 +85,16 @@ class Fixture:
             return 200, {'session_id':path.split('/')[3], 'tracks':[t for t in WAVE_TRACKS if t['ref'] not in excluded][:5], 'pending':False}
         if method != 'GET':
             return 405, {'detail': 'Unexpected fixture mutation'}
-        if path == '/api/listen':
+        if path in ('/api/listen', '/api/listen/source-info'):
             refs = query.get('ref', [])
-            if len(refs) != 1 or refs[0] not in PLAYABLE_REFS:
+            if len(refs) != 1 or refs[0] not in PLAYABLE_REFS | {"file:fixture:0", "file:fixture:1"}:
                 return 422, {'detail': 'Unknown fixture track reference'}
             return 200, {
                 'stream_url': f'/api/listen/stream?ref={quote(refs[0], safe="")}' if self.listen_stream else '/fixture/audio.wav',
-                'kind': 'library', 'provider': 'Fixture',
+                'kind': 'full' if refs[0].startswith('file:') else 'library',
+                'source_ref': refs[0], 'provider': 'Fixture',
+                'codec': 'pcm_s16le', 'bitrate_kbps': 256, 'size_bytes': len(self.audio),
+                'duration_s': 45.0, 'downloaded': refs[0].startswith('nd:'),
             }
         if path == '/api/search' and query.get('q') == ['all']:
             return 200, {'tracks':TRACKS,'library':[{'id':401,'nd_song_id':'fixture-1','title':'Fixture Track 1','artist':'Fixture Artist','album':'Fixture Album','duration_s':45}],'albums':[{'ref':'dz:fixture-album','title':'Search Album','artist':'Fixture Artist','year':2001}], 'artists':[{'ref':'dz:fixture-artist','name':'Search Artist','picture_url':'/fixture/cover.png?id=9000'}]}
@@ -121,7 +124,8 @@ class Fixture:
             '/api/playlists/large': {'name':'Large artwork fixture','tracks':LARGE_TRACKS},
             '/api/playlists': [PLAYLIST],
             '/api/playlists/fixture-playlist': {**PLAYLIST, 'tracks': TRACKS},
-            '/api/search/providers': {'candidates':[{'provider':'fixture','provider_id':str(i),'title':f'Provider Track {i}','artist':'Provider Artist','duration_s':45} for i in range(2)],'errors':[]},
+            '/api/search/providers': {'candidates':[{'provider':'fixture','provider_id':str(i),'title':f'Provider Track {i}','artist':'Provider Artist','duration_s':45-i*10,
+                'bitrate_kbps': 256, 'extra':{'size_mb': 1.4, 'audio_ext':'wav'}} for i in range(2)],'errors':[]},
             '/api/search': {'tracks': TRACKS, 'albums': [], 'artists': []},
             '/api/downloads': [
                 {'id': 709, 'status': 'done', 'track_ref': 'dz:saved', 'nd_song_id': 'fixture-1',

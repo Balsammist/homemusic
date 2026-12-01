@@ -274,6 +274,18 @@ impl Reader {
         }
     }
 
+    pub(super) fn presentation(&self) -> (bool, bool) {
+        (self.detached.upgrade().is_some(), self.expanded.get())
+    }
+
+    pub(super) fn restore_presentation(self: &Rc<Self>, detached: bool, expanded: bool) {
+        if detached {
+            self.detach();
+        } else if expanded {
+            self.set_expanded(true);
+        }
+    }
+
     fn detach(self: &Rc<Self>) {
         let Some((parent, content)) = self.parent.upgrade().zip(self.content.upgrade()) else {
             return;
@@ -391,7 +403,14 @@ impl Reader {
             if !resize && target == 0. { self.dismiss_now(); }
             return;
         }
-        let duration = if resize { 300_000. } else if target == 0. { 190_000. } else { 270_000. };
+        let duration = match (mode, resize, target == 0.) {
+            (2, true, _) => 340_000.,
+            (2, false, true) => 225_000.,
+            (2, false, false) => 320_000.,
+            (_, true, _) => 300_000.,
+            (_, false, true) => 190_000.,
+            (_, false, false) => 270_000.,
+        };
         let time = glib::monotonic_time();
         let reader = self.clone();
         content.add_tick_callback(move |_, clock| {

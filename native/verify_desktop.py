@@ -406,7 +406,7 @@ def run(output):
                 ((p.stat().st_ino, p.stat().st_mtime_ns) if p.exists() else None) for p in protected]
     before = protected_state()
     instances, checks, captures = [], [], []
-    report = dict(status='failed', build_profile='release' if '/release/' in os.environ.get('HOMEMUSIC_VERIFY_BINARY','') else 'debug', audio='muted generated silence; audible playback not assessed')
+    report = dict(status='failed', build_profile='release' if '/release/' in os.environ.get('HOMEMUSIC_VERIFY_BINARY','') else 'debug', audio='generated fixture audio decoded to a synchronized GStreamer test sink')
     requests = []
     display = test_display(output)
     try:
@@ -467,6 +467,7 @@ def run(output):
             first.until(lambda s: not s['reader_inline'])
             checks.append('reader_remains_mounted_for_exit_animation_then_releases_focus')
             checks.append('album_cover_pointer_opens_inline_viewer_with_rotation_zoom_reset_and_detach')
+            first.rpc('motion', mode=2)
             display.pointer(album, album['subtitle_rect'], 0)
             artist = first.until(lambda s: s['artist_visible'] and s['artist_more_rect'])
             expanded = first.until(lambda s: s['navigation_motion']['progress'] is None)['navigation_motion']
@@ -479,6 +480,7 @@ def run(output):
             display.pointer(collapsed, collapsed['subtitle_rect'], 0)
             artist = first.until(lambda s: s['artist_visible'] and s['artist_more_rect'])
             checks.append('actual_hit_expands_container_and_history_collapses_to_origin')
+            first.rpc('motion', mode=1)
             captures.append(first.screenshot('artist'))
             display.pointer(artist, artist['artist_more_rect'], 0)
             first.until(lambda s: s['page'].startswith('artist_tracks:') and s['items'] == 6)
@@ -550,6 +552,11 @@ def run(output):
             first.rpc('quick', kind='mix')
             pending = first.until(lambda s: s['resolving'] and 'Находим' in s['status'])
             assert pending['transport_face'] == {'loading': True, 'playing_shape': True}, pending['transport_face']
+            pending = first.until(lambda s: s['player-loading-indicator'])
+            bx, by, bw, bh = pending['play_button_rect']
+            lx, ly, lw, lh = pending['player-loading-indicator']
+            assert abs(lx + lw / 2 - bx - bw / 2) <= 1 and abs(ly + lh / 2 - by - bh / 2) <= 1
+            assert lx > bx and ly > by and lx + lw < bx + bw and ly + lh < by + bh
             display.pointer(pending, pending['play_button_rect'], 0)
             paused = first.until(lambda s: not s['resolving'] and s['paused'] and s['queue'] == 6)
             assert paused['transport_face'] == {'loading': False, 'playing_shape': False}, paused['transport_face']
@@ -563,6 +570,9 @@ def run(output):
             first.rpc('quick', kind='mix')
             failed = first.until(lambda s: 'Ошибка воспроизведения' in s['status'])
             assert not failed['playing'] and failed['queue'] == 6
+            sx, sy, sw, sh = failed['progress-status']
+            assert 0 < failed['width'] - sx - sw <= 16
+            assert 0 < failed['height'] - failed['chrome']['bottom'] - sy - sh <= 16
             captures.append(first.screenshot('audio-error'))
             fixture.fail('/fixture/audio.wav', False)
             display.pointer(failed, failed['play_button_rect'], 0)
@@ -729,6 +739,17 @@ def run(output):
             hd = first.until(lambda s: s['width'] == 1920 and s['height'] == 1080)
             cover,text=hd['player_alignment']
             assert abs(cover[1]+cover[3]/2-text[1]-text[3]/2) < 1.5, hd['player_alignment']
+            for name in ('player-progress', 'timeline_rect', 'play_button_rect'):
+                x, _, width, _ = hd[name]
+                assert abs(x + width / 2 - hd['width'] / 2) <= 1, (name, hd[name])
+            tx, ty, tw, th = hd['mini_title_rect']
+            lx, ly, _, lh = hd['player-like']
+            assert 0 <= lx - tx - tw <= 6 and abs(ly + lh / 2 - ty - th / 2) <= 1
+            display.pointer(hd, hd['settings-button'], 0)
+            settings = first.until(lambda s: s['settings_visible'] and s['settings_button_tonal'])
+            first.rpc('history_back')
+            hd = first.until(lambda s: s['page'] == 'home' and not s['settings_button_tonal'])
+            checks.append('physical_settings_click_tonal_until_navigation_and_centered_transport')
             captures.append(first.screenshot('full-hd-home'))
             first.rpc('navigate', page='likes')
             first.until(lambda s: s['items'] == 6)
@@ -906,10 +927,21 @@ def run(output):
             second.rpc('clear_fixture_playback')
             second.rpc('navigate',page='likes')
             second.until(lambda s:s['items']==6)
+            second.rpc('preferences')
+            second.rpc('fixture_select_settings', widget='settings-sections', index=0)
+            second.rpc('fixture_select_settings', widget='pref-progress_status', index=0)
+            second.rpc('history_back')
+            second.until(lambda s: s['page'] == 'likes' and s['items'] == 6)
             fixture.delays['/api/wave/start'] = .6
             second.rpc('toggle_play')
-            second.until(lambda s: s['page'] == 'wave' and s['page_loader_visible'])
-            checks.append('material_loading_indicator_is_shown_on_wave_page')
+            loading = second.until(lambda s: s['page'] == 'wave' and s['page_loader_visible']
+                                   and s.get('page-loading-indicator') and s['page-loading-indicator'][2] >= 32)
+            sx, sy, sw, _ = loading['page_stage_rect']
+            lx, ly, lw, _ = loading['page-loading-indicator']
+            assert abs(lx + lw / 2 - sx - sw / 2) <= 1 and 0 <= ly - sy <= 24, (
+                loading['page_stage_rect'], loading['page-loading-indicator'])
+            assert loading['progress-status'] is None
+            checks.append('centered_wave_loading_indicator_independent_of_hidden_progress_status')
             wave = second.until(lambda s:s['wave_id'] and s['queue'] >= 20 and s['playing'])
             fixture.delays.pop('/api/wave/start', None)
             assert len(wave['queue_refs']) == len(set(wave['queue_refs'])), wave
@@ -946,6 +978,7 @@ def run(output):
             first.rpc('fixture_select_settings', widget='pref-motion_mode', index=2)
             moving = first.rpc('fixture_click_settings', widget='motion-preview-replay')
             assert moving['preview_motion'][0] < .8 and moving['preview_motion'][1] > 16, moving['preview_motion']
+            assert moving['preview_container']['origin'], moving['preview_container']
             first.until(lambda s: s['preview_motion'] == [1., 0.])
             moving = first.rpc('fixture_select_settings', widget='settings-sections', index=1)
             assert moving['settings_container']['lateral'], moving['settings_container']
@@ -955,8 +988,12 @@ def run(output):
             first.rpc('fixture_select_settings', widget='pref-motion_mode', index=0)
             stationary = first.rpc('fixture_click_settings', widget='motion-preview-replay')
             assert stationary['preview_motion'] == [1., 0.]
+            assert stationary['preview_container']['progress'] is None
             first.rpc('fixture_select_settings', widget='pref-motion_mode', index=1)
-            checks.append('expressive_settings_transition_and_preview_use_motion_and_honor_off')
+            standard = first.rpc('fixture_click_settings', widget='motion-preview-replay')
+            assert 0 < standard['preview_motion'][1] <= 12, standard['preview_motion']
+            assert standard['preview_container']['origin'] is None
+            checks.append('motion_presets_preview_control_states_and_distinct_container_motion')
             first.rpc('fixture_select_settings', widget='pref-theme_mode', index=1)
             first.until(lambda s: s.get('pref-theme_mode') == 1 and s['primary'] != original_primary)
             captures.append(first.screenshot('settings-appearance-light'))

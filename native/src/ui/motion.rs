@@ -218,6 +218,7 @@ mod stage {
         pub(super) bounds: Cell<Option<graphene::Rect>>,
         pub(super) running: Cell<bool>,
         pub(super) origin: Cell<Option<graphene::Rect>>,
+        pub(super) layer: glib::WeakRef<ContainerLayer>,
     }
 
     #[glib::object_subclass]
@@ -279,50 +280,11 @@ mod stage {
                 return;
             }
             if let Transition::Container(origin, reverse) = &passage.pattern {
-                let amount = if *reverse { 1. - spatial } else { spatial };
-                let mix = |start: f32, end: f32| start + (end - start) * amount;
-                let bounds = graphene::Rect::new(
-                    mix(origin.bounds.x(), area.x()),
-                    mix(origin.bounds.y(), area.y()),
-                    mix(origin.bounds.width(), area.width()),
-                    mix(origin.bounds.height(), area.height()),
-                );
-                self.bounds.set(Some(bounds));
                 let backdrop = if *reverse { &node } else { &passage.previous };
-                let detail = if *reverse { &passage.previous } else { &node };
                 snapshot.append_node(backdrop);
-                let (start, finish) = if *reverse {
-                    (24., origin.radius)
-                } else {
-                    (origin.radius, 24.)
-                };
-                let corner = start + (finish - start) * spatial;
-                snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(bounds, corner));
-                let background = stage.surface_color();
-                snapshot.append_color(&background, &bounds);
-                let reveal = ((amount - 0.13) / 0.53).clamp(0., 1.);
-                if reveal > 0. {
-                    snapshot.append_node(detail);
-                    if reveal < 1. {
-                        let mut veil = background;
-                        veil.set_alpha(1. - reveal);
-                        snapshot.append_color(&veil, &bounds);
-                    }
+                if self.layer.upgrade().is_none() {
+                    stage.paint_container(snapshot, &node, passage, origin, *reverse);
                 }
-                if let Some(content) = origin.content.as_ref() {
-                    let opacity = (1. - amount / 0.54).clamp(0., 1.);
-                    if opacity > 0. {
-                        snapshot.save();
-                        snapshot.translate(&graphene::Point::new(bounds.x(), bounds.y()));
-                        let grow = 1. + amount * 0.25;
-                        snapshot.scale(grow, grow);
-                        snapshot.push_opacity(f64::from(opacity));
-                        snapshot.append_node(content);
-                        snapshot.pop();
-                        snapshot.restore();
-                    }
-                }
-                snapshot.pop();
                 snapshot.pop();
                 return;
             }
@@ -406,6 +368,72 @@ impl Stage {
             .unwrap_or(area)
     }
 
+    pub(super) fn overlay(&self) -> ContainerLayer {
+        let layer: ContainerLayer = glib::Object::new();
+        layer.set_can_target(false);
+        layer.set_accessible_role(gtk::AccessibleRole::Presentation);
+        layer.imp().stage.set(Some(self));
+        self.imp().layer.set(Some(&layer));
+        layer
+    }
+
+    fn paint_container(
+        &self, snapshot: &gtk::Snapshot, node: &gtk::gsk::RenderNode,
+        passage: &Passage, origin: &Origin, reverse: bool,
+    ) {
+        let area = self.visible_area();
+        let spatial = 1. - (1. - passage.progress).powi(3);
+        let amount = if reverse { 1. - spatial } else { spatial };
+        let mix = |start: f32, end: f32| start + (end - start) * amount;
+        let bounds = graphene::Rect::new(
+            mix(origin.bounds.x(), area.x()),
+            mix(origin.bounds.y(), area.y()),
+            mix(origin.bounds.width(), area.width()),
+            mix(origin.bounds.height(), area.height()),
+        );
+        self.imp().bounds.set(Some(bounds));
+        let detail = if reverse { &passage.previous } else { node };
+        let (start, finish) = if reverse {
+            (24., origin.radius)
+        } else {
+            (origin.radius, 24.)
+        };
+        let corner = start + (finish - start) * spatial;
+        snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(bounds, corner));
+        let background = self.surface_color();
+        snapshot.append_color(&background, &bounds);
+        let reveal = ((amount - 0.13) / 0.53).clamp(0., 1.);
+        if reveal > 0. {
+            snapshot.append_node(detail);
+            if reveal < 1. {
+                let mut veil = background;
+                veil.set_alpha(1. - reveal);
+                snapshot.append_color(&veil, &bounds);
+            }
+        }
+        if let Some(content) = origin.content.as_ref() {
+            let opacity = (1. - amount / 0.54).clamp(0., 1.);
+            if opacity > 0. {
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(bounds.x(), bounds.y()));
+                let grow = 1. + amount * 0.25;
+                snapshot.scale(grow, grow);
+                snapshot.push_opacity(f64::from(opacity));
+                snapshot.append_node(content);
+                snapshot.pop();
+                snapshot.restore();
+            }
+        }
+        snapshot.pop();
+    }
+
+    fn redraw(&self) {
+        self.queue_draw();
+        if let Some(layer) = self.imp().layer.upgrade() {
+            layer.queue_draw();
+        }
+    }
+
     #[allow(deprecated)] // The named CSS palette also supports GTK 4.16.
     fn surface_color(&self) -> gtk::gdk::RGBA {
         let role = if self.has_css_class("panel-motion-stage") {
@@ -424,7 +452,9 @@ impl Stage {
         if bounds.width() <= 0. || bounds.height() <= 0. || !widget.is_mapped() {
             return None;
         }
-        bounds.intersection(&self.visible_area())?;
+        if self.imp().layer.upgrade().is_none() {
+            bounds.intersection(&self.visible_area())?;
+        }
         let snapshot = gtk::Snapshot::new();
         let full = bounds;
         let mut cropped = false;
@@ -489,7 +519,7 @@ impl Stage {
             imp.active.take();
             imp.origin.set(None);
             imp.bounds.set(None);
-            self.queue_draw();
+            self.redraw();
             return;
         }
         let pattern = match pattern {
@@ -503,8 +533,7 @@ impl Stage {
             Transition::Home => 380_000.,
             Transition::Container(_, true) => 280_000.,
             Transition::Container(..) => 360_000.,
-            _ if mode == 2 => 300_000.,
-            _ => 220_000.,
+            _ => 300_000.,
         };
         let previous = imp
             .active
@@ -528,7 +557,7 @@ impl Stage {
         }));
         imp.frame_gaps.borrow_mut().clear();
         imp.bounds.set(None);
-        self.queue_draw();
+        self.redraw();
         if imp.running.replace(true) {
             return;
         }
@@ -548,7 +577,7 @@ impl Stage {
                 imp.frame_gaps.borrow_mut().push(delta);
             }
             passage.progress += delta as f32 / passage.duration_us;
-            stage.queue_draw();
+            stage.redraw();
             if passage.progress >= 1. || !enabled(mode) || !stage.is_mapped() {
                 *active = None;
                 imp.running.set(false);
@@ -590,6 +619,46 @@ impl Stage {
             "lateral": imp.active.borrow().as_ref().is_some_and(|p| matches!(p.pattern, Transition::Lateral(_))),
         })
     }
+}
+
+mod containers {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Layer {
+        pub(super) stage: glib::WeakRef<Stage>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Layer {
+        const NAME: &'static str = "HomeMusicContainerOverlay";
+        type Type = super::ContainerLayer;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Layer {}
+    impl WidgetImpl for Layer {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let Some(stage) = self.stage.upgrade() else { return };
+            let imp = stage.imp();
+            let active = imp.active.borrow();
+            let Some(passage) = active.as_ref().filter(|_| stage.settings().is_gtk_enable_animations())
+                else { return };
+            let Transition::Container(origin, reverse) = &passage.pattern else { return };
+            let node = imp.last.borrow();
+            let Some(node) = node.as_ref() else { return };
+            let Some(position) = stage.compute_point(&self.obj().clone(), &graphene::Point::new(0., 0.))
+                else { return };
+            snapshot.translate(&position);
+            stage.paint_container(snapshot, node, passage, origin, *reverse);
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct ContainerLayer(ObjectSubclass<containers::Layer>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
 pub(super) fn reveal(revealer: &gtk::Revealer, visible: bool, mode: u32) {

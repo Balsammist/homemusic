@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+import asyncio
+import hashlib
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import AlbumOut, ArtistPageOut, TrackOut
@@ -71,6 +75,37 @@ async def artist(ref: str, user: User = Depends(current_user), s: AsyncSession =
 async def album(ref: str, user: User = Depends(current_user), s: AsyncSession = Depends(get_session, scope="function")):
     a = await get_album(ref)
     return (await annotate_albums(s, [a], user.id))[0]
+
+
+@router.get("/youtube-views")
+async def youtube_views(artist: str = Query(min_length=1, max_length=300),
+                        title: str = Query(min_length=1, max_length=300),
+                        duration_s: int | None = Query(None, gt=0),
+                        user: User = Depends(current_user)) -> dict[str, int | str] | None:
+    from app.catalog.cache import cached
+    from app.providers.base import ProviderError, TrackQuery
+    from app.providers.ytdlp import YtdlpProvider
+
+    provider = svc.providers.get("ytdlp")
+    if not isinstance(provider, YtdlpProvider):
+        return None
+    query = TrackQuery(artist=artist.strip(), title=title.strip(), duration_s=duration_s)
+    if not query.artist or not query.title:
+        return None
+    identity = json.dumps([query.artist.casefold(), query.title.casefold(), duration_s], ensure_ascii=False)
+    key = f"metadata:youtube-views:v1:{hashlib.sha256(identity.encode()).hexdigest()}"
+
+    async def lookup() -> dict[str, int | str] | None:
+        result = await asyncio.wait_for(provider.official_view_count(query), timeout=12)
+        if result is None:
+            return None
+        url, views = result
+        return {"url": url, "view_count": views}
+
+    try:
+        return await cached(key, 6 * 60 * 60, lookup)
+    except (TimeoutError, ProviderError):
+        return None
 
 
 @router.get("/track/{ref}", response_model=TrackOut)

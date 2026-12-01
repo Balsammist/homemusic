@@ -1,9 +1,11 @@
 use super::*;
 
 pub(super) struct ArtistCard {
+    pub widget: gtk::Overlay,
     pub button: gtk::Button,
+    pub name: gtk::Button,
     picture: gtk::Picture,
-    name: gtk::Label,
+    name_label: gtk::Label,
     description: gtk::Label,
     statistics: gtk::Label,
     request: RefCell<String>,
@@ -12,10 +14,14 @@ pub(super) struct ArtistCard {
 impl ArtistCard {
     pub(super) fn new() -> Self {
         let button = gtk::Button::new();
-        button.add_css_class("now-artist-card");
-        button.set_widget_name("now-artist-card");
+        button.add_css_class("now-artist-about");
+        button.set_halign(gtk::Align::Start);
+        button.set_widget_name("now-artist-about");
+        set_action_label(&button, "Об исполнителе");
         let body = gtk::Overlay::new();
         body.set_overflow(gtk::Overflow::Hidden);
+        body.add_css_class("now-artist-card");
+        body.set_widget_name("now-artist-card");
         let picture = gtk::Picture::new();
         picture.set_content_fit(gtk::ContentFit::Cover);
         picture.set_can_shrink(true);
@@ -25,16 +31,21 @@ impl ArtistCard {
         let copy = vbox(5);
         copy.add_css_class("now-artist-card-text");
         copy.set_valign(gtk::Align::Fill);
-        copy.set_can_target(false);
         let title = hbox(8);
         title.append(&symbol("avatar-default-symbolic"));
         title.append(&label("Об исполнителе", ""));
-        copy.append(&title);
+        button.set_child(Some(&title));
+        copy.append(&button);
         let spacer = vbox(0);
         spacer.set_vexpand(true);
         copy.append(&spacer);
-        let name = label("", "track-title");
-        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let name = gtk::Button::new();
+        name.add_css_class("now-artist-name");
+        name.set_widget_name("now-artist-name");
+        name.set_halign(gtk::Align::Start);
+        let name_label = label("", "track-title");
+        name_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        name.set_child(Some(&name_label));
         copy.append(&name);
         let statistics = label("", "");
         statistics.set_visible(false);
@@ -43,17 +54,18 @@ impl ArtistCard {
         let description = label("", "");
         description.set_wrap(true);
         description.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        description.set_lines(3);
+        description.set_lines(2);
         description.set_ellipsize(gtk::pango::EllipsizeMode::End);
         description.set_visible(false);
         copy.append(&description);
         body.add_overlay(&copy);
-        button.set_child(Some(&body));
-        button.set_visible(false);
+        body.set_visible(false);
         Self {
+            widget: body,
             button,
             picture,
             name,
+            name_label,
             description,
             statistics,
             request: RefCell::default(),
@@ -61,9 +73,10 @@ impl ArtistCard {
     }
 
     pub(super) fn reset(&self, track: &Track) {
-        self.button.set_visible(!track.artist.trim().is_empty());
+        self.widget.set_visible(!track.artist.trim().is_empty());
         if *self.request.borrow() != track.artist {
-            self.name.set_text(&track.artist);
+            self.name_label.set_text(&track.artist);
+            set_action_label(&self.name, &track.artist);
             self.description.set_visible(false);
             self.statistics.set_visible(false);
             self.picture.set_paintable(None::<&gdk::Texture>);
@@ -71,7 +84,7 @@ impl ArtistCard {
     }
 
     pub(super) fn populate(&self, ui: &Rc<Ui>, track: &Track) {
-        if !self.button.is_mapped()
+        if !self.widget.is_mapped()
             || track.artist.trim().is_empty()
             || *self.request.borrow() == track.artist
         {
@@ -87,7 +100,7 @@ impl ArtistCard {
                 .clone()
                 .or_else(|| data.nd_artist_id.as_ref().map(|id| format!("nd:{id}")));
             let portrait = catalog_portrait(&api, &data, reference.as_deref());
-            let preview = details::artist_preview(&data);
+            let preview = details::artist_preview(&data, portrait.is_none());
             let image = portrait.or_else(|| preview.as_ref()?.image.clone());
             let _ = sender.send_blocking((image, preview));
         }) {
@@ -115,8 +128,9 @@ impl ArtistCard {
                 ui.load_cover(&image, &card.picture);
             }
             if let Some(preview) = preview {
-                card.description.set_text(&preview.summary);
-                card.description.set_visible(!preview.summary.is_empty());
+                let summary = without_repeated_artist(&preview.summary, &artist);
+                card.description.set_text(summary);
+                card.description.set_visible(!summary.is_empty());
                 if let Some(listeners) = preview.listeners {
                     card.statistics.set_text(&artist::count_label(
                         listeners as usize,
@@ -130,6 +144,19 @@ impl ArtistCard {
                 }
             }
         });
+    }
+}
+
+fn without_repeated_artist<'a>(summary: &'a str, artist: &str) -> &'a str {
+    let count = artist.trim().chars().count();
+    let boundary = summary.char_indices().nth(count).map_or(summary.len(), |(i, _)| i);
+    let (lead, rest) = summary.split_at(boundary);
+    if count > 0 && details::same(lead, artist)
+        && rest.starts_with(|ch: char| ch.is_whitespace() || matches!(ch, '-' | '–' | '—' | ':' | ',' | '.'))
+    {
+        rest.trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '-' | '–' | '—' | ':' | ',' | '.'))
+    } else {
+        summary
     }
 }
 

@@ -38,7 +38,9 @@ enum Event {
     Lyrics(u64, Result<super::lyric_sources::Match, String>, Vec<String>),
     Translation(u64, Result<Vec<String>, String>),
     Info(Result<Info, String>),
-    Metadata(String),
+    Metadata(TrackFacts),
+    LastFm(lastfm::Entry),
+    YoutubeViews(String, u64),
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -268,12 +270,10 @@ pub fn show(
     } else {
         0
     };
-    let reader = super::viewer::Reader::new(parent, heading_label, (940, 680));
+    let reader = super::viewer::Reader::new(parent, heading_label, (848, 680));
     let root = super::vbox(16);
     root.set_margin_top(24);
     root.set_margin_bottom(24);
-    root.set_margin_start(24);
-    root.set_margin_end(24);
     let header = super::hbox(8);
     let header_title = super::label(heading_label, "overline");
     header_title.set_hexpand(true);
@@ -357,7 +357,7 @@ pub fn show(
     toolbar.append(&tabs);
     let mut previous: Option<gtk::ToggleButton> = None;
     for (name, title, icon) in [
-        ("lyrics", "Текст песни", "lyrics-follow-symbolic"),
+        ("lyrics", "Текст песни", "lyrics-text-symbolic"),
         ("info", "Информация", "text-x-generic-symbolic"),
         ("sources", "Источники аудио", "audio-volume-high-symbolic"),
     ] {
@@ -366,7 +366,7 @@ pub fn show(
         }
         let tab = gtk::ToggleButton::new();
         let content = super::hbox(8);
-        content.append(&super::symbol(icon));
+        content.append(&super::icon_widget(icon));
         content.append(&super::label(title, ""));
         tab.set_child(Some(&content));
         tab.set_widget_name(&format!("reader-tab-{name}"));
@@ -407,6 +407,10 @@ pub fn show(
     sync.set_valign(gtk::Align::End);
     sync.set_margin_bottom(14);
     sync.set_visible(false);
+    for section in [&header, &identity, &toolbar] {
+        section.set_margin_start(24);
+        section.set_margin_end(24);
+    }
     root.append(&toolbar);
     root.append(&stack);
 
@@ -429,8 +433,8 @@ pub fn show(
     let lyrics_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
     lyrics_box.set_margin_top(24);
     lyrics_box.set_margin_bottom(62);
-    lyrics_box.set_margin_start(10);
-    lyrics_box.set_margin_end(10);
+    lyrics_box.set_margin_start(24);
+    lyrics_box.set_margin_end(24);
     appearance.decorate(&lyrics_box);
     lyrics_box.append(&lyrics);
     let plain_lyrics = text("");
@@ -444,18 +448,49 @@ pub fn show(
     plain_translation.set_visible(false);
     lyrics_box.append(&plain_translation);
     let source = gtk::LinkButton::with_label("", "");
+    source.set_widget_name("reader-lyrics-link");
     source.set_visible(false);
+    if let Some(label) = source.child().and_downcast::<gtk::Label>() {
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    }
+    let source_name = super::label("", "muted");
+    source_name.set_visible(false);
+    let retry = super::icon_button("view-refresh-symbolic", "Повторить загрузку текста", "flat");
+    retry.set_widget_name("reader-lyrics-retry");
+    retry.set_visible(false);
+    let provider_row = super::hbox(8);
+    provider_row.set_widget_name("reader-lyrics-toolbar");
+    provider_row.add_css_class("reader-lyrics-toolbar");
+    provider_row.append(&super::label("Источник текста", "muted"));
+    provider_row.append(&provider_choices);
+    provider_row.append(&source);
+    provider_row.append(&source_name);
+    provider_row.append(&retry);
+    let translate_button = super::button(
+        "Перевести через DeepL",
+        Some("preferences-desktop-locale-symbolic"),
+        "tonal",
+    );
+    translate_button.set_visible(false);
+    translate_button.set_halign(gtk::Align::Start);
+    lyrics_box.append(&translate_button);
+    let translation_status = text("");
+    translation_status.add_css_class("lyrics-subtitle");
+    translation_status.set_visible(false);
+    lyrics_box.append(&translation_status);
     let status = lyrics.downgrade();
     reader.connect_expand(move |active| {
         if let Some(status) = status.upgrade() {
-            status.set_visible(!(appearance.hide_status && active));
+            let has_text = status.has_css_class("lyrics-ready");
+            status.set_visible(!has_text && !(appearance.hide_status && active));
         }
     });
     source.set_halign(gtk::Align::Start);
-    lyrics_box.append(&source);
     let lines_box = gtk::Box::new(gtk::Orientation::Vertical, appearance.spacing());
     lyrics_box.insert_child_after(&lines_box, Some(&lyrics));
-    let lyrics_scroll = scroll(&lyrics_box);
+    let text_column = super::lyric_display::LyricsColumn::new(&lyrics_box);
+    let lyrics_scroll = scroll(&text_column);
+    lyrics_scroll.set_overlay_scrolling(false);
     lyrics_scroll.set_focusable(true);
     lyrics_scroll.set_widget_name("lyrics-viewport");
     lyrics_scroll.set_overflow(gtk::Overflow::Hidden);
@@ -475,25 +510,18 @@ pub fn show(
         column.add_overlay(&fade);
     }
     column.add_overlay(&sync);
-    let lyrics_page = gtk::Overlay::new();
-    lyrics_page.set_overflow(gtk::Overflow::Hidden);
-    lyrics_page.add_overlay(&column);
-    lyrics_page.connect_get_child_position(|page, _| {
-        let width = page.width().min(780);
-        Some(gtk::gdk::Rectangle::new(
-            (page.width() - width) / 2,
-            0,
-            width,
-            page.height(),
-        ))
-    });
     if !album_only && !artist_only {
         let lyrics_content = super::vbox(4);
-        lyrics_content.append(&provider_choices);
-        lyrics_page.set_vexpand(true);
-        lyrics_content.append(&lyrics_page);
+        lyrics_content.append(&provider_row);
+        column.set_vexpand(true);
+        lyrics_content.append(&column);
         stack.add_titled(&lyrics_content, Some("lyrics"), "Текст песни");
     }
+    let current_track = track_reader.as_ref().map(|reader| reader.current.clone());
+    let reference = track.reference.clone();
+    let is_current = Rc::new(move || current_track.as_ref().is_some_and(|current| {
+        current().is_some_and(|track| track.reference == reference)
+    }));
     let synced: Rc<RefCell<Vec<LyricRow>>> = Rc::default();
     let active = Rc::new(Cell::new(None::<usize>));
     let timed = Rc::new(Cell::new(false));
@@ -544,6 +572,7 @@ pub fn show(
     let scroll_animation = Cell::new(None::<(i64, f64, f64)>);
     let previous_target = Cell::new(None::<f64>);
     let previous_paint = Cell::new(None);
+    let timer_current = is_current.clone();
     lyrics_scroll.add_tick_callback(move |timer_scroll, clock| {
         let lines = timer_lines.borrow();
         if lines.is_empty() {
@@ -551,6 +580,11 @@ pub fn show(
         }
         let seconds = position();
         let now = seconds + offset;
+        let follows_track = timer_current();
+        let show_sync = follows_track && !timer_sync.is_active();
+        if show_sync != timer_sync.is_visible() {
+            timer_sync.set_visible(show_sync);
+        }
         let current = if seconds.is_finite() && seconds >= 0.0 {
             active_line(&lines, now, appearance.real_timing)
         } else {
@@ -569,6 +603,7 @@ pub fn show(
                 state["sync_visible"] = serde_json::json!(timer_sync.is_mapped());
                 state["scroll"] = serde_json::json!(timer_scroll.vadjustment().value());
                 state["viewport_width"] = serde_json::json!(timer_scroll.width());
+                state["lyric_column_width"] = serde_json::json!(timer_container.width());
                 if let Some(window) = timer_scroll.root().and_downcast::<gtk::Window>() {
                     let rect = |widget: &gtk::Widget| {
                         widget.compute_bounds(&window).map(|b| (b.x(), b.y(), b.width(), b.height()))
@@ -620,7 +655,7 @@ pub fn show(
             });
         }
         let adjustment = timer_scroll.vadjustment();
-        let target = if timer_sync.is_active() {
+        let target = if follows_track && timer_sync.is_active() {
             next_focus_index(&lines, current, now).and_then(|index| {
                 focus_target(&adjustment, &lines[index], &timer_box, &timer_container)
             })
@@ -677,18 +712,22 @@ pub fn show(
     {
         let scroll = lyrics_scroll.downgrade();
         let timed = timed.clone();
+        let is_current = is_current.clone();
         sync.connect_toggled(move |sync| {
             if sync.is_active() && sync.has_focus()
                 && let Some(scroll) = scroll.upgrade()
             {
                 scroll.grab_focus();
             }
-            sync.set_visible(timed.get() && !sync.is_active());
+            sync.set_visible(timed.get() && is_current() && !sync.is_active());
         });
     }
 
     let info_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
-    let metadata = text(&track_metadata(&track));
+    info_box.set_margin_start(24);
+    info_box.set_margin_end(24);
+    let mut track_facts = TrackFacts::from_track(&track);
+    let metadata = text(&track_facts.text());
     metadata.set_visible(!metadata.text().is_empty());
     metadata.set_focusable(false);
     info_box.append(&metadata);
@@ -696,6 +735,7 @@ pub fn show(
     tags.set_visible(false);
     info_box.append(&tags);
     let statistics = text("");
+    statistics.set_widget_name("reader-statistics");
     statistics.set_visible(false);
     info_box.append(&statistics);
     let stats_link = gtk::LinkButton::with_label("https://www.last.fm", "Статистика Last.fm");
@@ -712,6 +752,8 @@ pub fn show(
     info_box.append(&attribution);
     stack.add_titled(&scroll(&info_box), Some("info"), "Информация");
     if let Some(track_reader) = track_reader {
+        track_reader.audio.set_margin_start(24);
+        track_reader.audio.set_margin_end(24);
         stack.add_titled(&track_reader.audio, Some("sources"), "Источники аудио");
         stack.set_visible_child_name(&track_reader.initial_tab);
         if let Some(tab) = std::iter::successors(tabs.first_child(), |child| child.next_sibling())
@@ -778,18 +820,6 @@ pub fn show(
 
     let (tx, rx) = async_channel::bounded(4);
     let translation_mode = super::read_pref("lyrics_translation").as_u64().unwrap_or(0);
-    let translate_button = super::button(
-        "Перевести через DeepL",
-        Some("preferences-desktop-locale-symbolic"),
-        "tonal",
-    );
-    translate_button.set_visible(false);
-    translate_button.set_halign(gtk::Align::Start);
-    lyrics_box.insert_child_after(&translate_button, Some(&source));
-    let translation_status = text("");
-    translation_status.add_css_class("lyrics-subtitle");
-    translation_status.set_visible(false);
-    lyrics_box.insert_child_after(&translation_status, Some(&translate_button));
     let translation_id = Rc::new(Cell::new(0u64));
     let original_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let translation_sender = tx.clone();
@@ -822,6 +852,9 @@ pub fn show(
     let expected_request = lyric_request.clone();
     let translate = translate_button.clone();
     let focus_control = sync.downgrade();
+    let retry_result = retry.clone();
+    let source_loading = source.clone();
+    let source_name_loading = source_name.clone();
     let close_rx = rx.clone();
     let seek: Rc<dyn Fn(f64)> = Rc::new(seek);
     glib::MainContext::default().spawn_local(async move {
@@ -849,14 +882,24 @@ pub fn show(
                     let has_timing = matches!(&result, Ok(found) if matches!(&found.lyrics, Lyrics::Synced(lines) if !lines.is_empty()));
                     timed.set(has_timing);
                     if let Some(button) = focus_control.upgrade() {
-                        button.set_visible(has_timing && !button.is_active());
+                        button.set_visible(has_timing && is_current() && !button.is_active());
                     }
+                    retry_result.set_visible(!matches!(&result, Ok(found)
+                        if matches!(&found.lyrics, Lyrics::Synced(_) | Lyrics::Plain(_))));
                     source.set_visible(false);
+                    source_name.set_visible(false);
                     let result = result.map(|found| {
-                        if let Some((name, url)) = found.source.as_ref().and_then(|source| source.link()) {
-                            source.set_uri(url);
-                            source.set_label(&format!("Источник текста: {name}"));
-                            source.set_visible(true);
+                        if let Some(provider) = found.source.as_ref()
+                            && let Some(name) = provider.name()
+                        {
+                            if let Some(url) = provider.link() {
+                                source.set_uri(url);
+                                source.set_label(name);
+                                source.set_visible(true);
+                            } else {
+                                source_name.set_text(name);
+                                source_name.set_visible(true);
+                            }
                         }
                         found.lyrics
                     });
@@ -980,6 +1023,10 @@ pub fn show(
                         }
                         Ok(Lyrics::Notice(message)) | Err(message) => lyrics.set_text(&message),
                     }
+                    if !original_lines.borrow().is_empty() {
+                        lyrics.add_css_class("lyrics-ready");
+                        lyrics.set_visible(false);
+                    }
                     let can_translate =
                         translation_mode != 0 && !original_lines.borrow().is_empty();
                     translate.set_visible(can_translate);
@@ -1008,33 +1055,30 @@ pub fn show(
                     }
                 }
                 Event::Translation(..) => {}
-                Event::Metadata(facts) => {
-                    let basic = metadata.text();
-                    let full = if basic.is_empty() { facts } else { format!("{basic} · {facts}") };
-                    metadata.set_text(&full);
-                    metadata.set_visible(true);
+                Event::Metadata(mut facts) => {
+                    facts.duration_s = facts.duration_s.or(track_facts.duration_s);
+                    track_facts = facts;
+                    update_metadata(&metadata, &track_facts);
+                }
+                Event::LastFm(entry) => {
+                    if track_facts.duration_s.is_none() {
+                        track_facts.duration_s = entry.duration_s;
+                        update_metadata(&metadata, &track_facts);
+                    }
+                    show_lastfm(&tags, &statistics, &stats_link, &entry.tags, entry.published.as_deref(), entry.stats.as_ref());
+                }
+                Event::YoutubeViews(url, count) => {
+                    statistics.set_text(&format!("Просмотры на YouTube: {}", lastfm::grouped(count)));
+                    statistics.set_visible(true);
+                    stats_link.set_uri(&url);
+                    stats_link.set_label("Открыть на YouTube");
+                    stats_link.set_visible(true);
                 }
                 Event::Info(result) => match result {
                     Ok(result) => {
                         info.set_text(&result.text);
-                        let mut facts = Vec::new();
-                        if !result.tags.is_empty() {
-                            facts.push(format!("Теги Last.fm: {}", result.tags.join(", ")));
-                        }
-                        if let Some(date) = &result.published {
-                            facts.push(format!("Опубликовано в Last.fm: {date}"));
-                        }
-                        tags.set_text(&facts.join("\n"));
-                        tags.set_visible(!facts.is_empty());
+                        show_lastfm(&tags, &statistics, &stats_link, &result.tags, result.published.as_deref(), result.stats.as_ref());
                         info.select_region(0, 0);
-                        if let Some(stats) = result.stats {
-                            statistics.set_text(&stats.text());
-                            statistics.set_visible(true);
-                            if let Some(url) = lastfm::public_url(&stats.url) {
-                                stats_link.set_uri(&url);
-                                stats_link.set_visible(true);
-                            }
-                        }
                         if let Some((title, url)) = result.source {
                             let provider = if lastfm::public_url(&url).is_some() {
                                 "Last.fm"
@@ -1051,19 +1095,27 @@ pub fn show(
             }
         }
     });
-    let retry = super::button(
-        "Повторить загрузку текста",
-        Some("view-refresh-symbolic"),
-        "flat",
-    );
-    lyrics_box.append(&retry);
     let request = {
         let track = track.clone();
         let tx = tx.clone();
         let loading = lyrics_status;
+        let retry = retry.downgrade();
+        let source = source_loading.downgrade();
+        let source_name = source_name_loading.downgrade();
         Rc::new(move |provider: u32, use_prefetch: bool| {
             let Some(status) = loading.upgrade() else { return };
             status.set_text("Ищем текст песни…");
+            status.remove_css_class("lyrics-ready");
+            status.set_visible(true);
+            if let Some(retry) = retry.upgrade() {
+                retry.set_visible(false);
+            }
+            if let Some(source) = source.upgrade() {
+                source.set_visible(false);
+            }
+            if let Some(source_name) = source_name.upgrade() {
+                source_name.set_visible(false);
+            }
             let id = lyric_request.get().wrapping_add(1);
             lyric_request.set(id);
             let track = track.clone();
@@ -1113,6 +1165,7 @@ pub fn show(
     let metadata_track = track.clone();
     let metadata_sender = tx.clone();
     if !metadata_track.title.is_empty() && !metadata_track.reference.is_empty() {
+        let api = api.clone();
         reader_workers().run(move || {
             if !metadata_sender.is_closed() && let Some(facts) = catalog_facts(&api, &metadata_track) {
                 let _ = metadata_sender.send_blocking(Event::Metadata(facts));
@@ -1121,9 +1174,32 @@ pub fn show(
     }
     let failure = tx.clone();
     if !reader_workers().run(move || {
-        if !tx.is_closed() {
-            let _ = tx.send_blocking(Event::Info(fetch_info(&external_agent(), &track)));
+        if tx.is_closed() {
+            return;
         }
+        let agent = external_agent();
+        let key = lastfm::key().filter(|_| !crate::config::test());
+        let recording = lastfm_recording(&agent, key.as_deref(), &track);
+        let saved = saved_info(&track);
+        if let Some(entry) = &recording {
+            let _ = tx.send_blocking(Event::LastFm(entry.clone()));
+        }
+        if !track.title.trim().is_empty() && !track.artist.trim().is_empty()
+            && recording.as_ref().map_or_else(
+                || saved.as_ref().is_none_or(|info| info.stats.is_none()),
+                |entry| entry.stats.is_none(),
+            )
+        {
+            let tx = tx.clone();
+            let track = track.clone();
+            let fallback_duration = recording.as_ref().and_then(|entry| entry.duration_s);
+            reader_workers().run(move || {
+                if !tx.is_closed() && let Some((url, count)) = youtube_views(&api, &track, fallback_duration) {
+                    let _ = tx.send_blocking(Event::YoutubeViews(url, count));
+                }
+            });
+        }
+        let _ = tx.send_blocking(Event::Info(fetch_info_with_recording(&agent, &track, key.as_deref(), recording, saved)));
     }) {
         let _ = failure.try_send(Event::Info(Err("Поиск сведений занят. Откройте окно ещё раз.".into())));
     }
@@ -1187,37 +1263,115 @@ fn scroll(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
         .build()
 }
 
-fn track_metadata(track: &Track) -> String {
-    track.duration_s.filter(|n| n.is_finite() && *n > 0.0).map_or_else(String::new, |duration| {
-        let seconds = duration.round() as u64;
-        format!("Длительность: {}:{:02}", seconds / 60, seconds % 60)
-    })
+struct TrackFacts {
+    release: Option<String>,
+    album: Option<String>,
+    duration_s: Option<f64>,
+    other: Vec<String>,
 }
 
-fn catalog_facts(api: &Api, track: &Track) -> Option<String> {
+impl TrackFacts {
+    fn from_track(track: &Track) -> Self {
+        Self {
+            release: None,
+            album: track.album_title.clone().filter(|title| !title.trim().is_empty() && !track.title.trim().is_empty()),
+            duration_s: valid_duration(track.duration_s),
+            other: Vec::new(),
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(date) = &self.release {
+            lines.push(format!("Дата релиза: {date}"));
+        }
+        if let Some(album) = &self.album {
+            lines.push(format!("Альбом: {album}"));
+        }
+        if let Some(duration) = self.duration_s {
+            let seconds = duration.round() as u64;
+            lines.push(format!("Длительность: {}:{:02}", seconds / 60, seconds % 60));
+        }
+        if !self.other.is_empty() {
+            lines.push(self.other.join(" · "));
+        }
+        lines.join("\n")
+    }
+}
+
+fn valid_duration(duration: Option<f64>) -> Option<f64> {
+    duration.filter(|n| n.is_finite() && *n > 0.0)
+}
+
+fn update_metadata(label: &gtk::Label, facts: &TrackFacts) {
+    let text = facts.text();
+    label.set_text(&text);
+    label.set_visible(!text.is_empty());
+}
+
+fn show_lastfm(tags: &gtk::Label, statistics: &gtk::Label, link: &gtk::LinkButton,
+               names: &[String], published: Option<&str>, stats: Option<&lastfm::Stats>) {
+    let mut facts = Vec::new();
+    if !names.is_empty() {
+        facts.push(format!("Теги Last.fm: {}", names.join(", ")));
+    }
+    if let Some(date) = published {
+        facts.push(format!("Опубликовано в Last.fm: {date}"));
+    }
+    tags.set_text(&facts.join("\n"));
+    tags.set_visible(!facts.is_empty());
+    if let Some(stats) = stats {
+        statistics.set_text(&stats.text());
+        statistics.set_visible(true);
+        if let Some(url) = lastfm::public_url(&stats.url) {
+            link.set_uri(&url);
+            link.set_label("Статистика Last.fm");
+            link.set_visible(true);
+        }
+    }
+}
+
+fn catalog_facts(api: &Api, track: &Track) -> Option<TrackFacts> {
     let v = api.get_with_timeout(&format!("/api/catalog/track/{}", track.reference), Duration::from_secs(5)).ok()?;
+    catalog_track_facts(track, &v)
+}
+
+fn catalog_track_facts(track: &Track, v: &Value) -> Option<TrackFacts> {
     if v["ref"] != track.reference {
         return None;
     }
-    let mut facts = Vec::new();
-    if let Some(date) = v["release_date"].as_str().filter(|value| !value.trim().is_empty()) {
-        facts.push(format!("Выпуск {date}"));
-    } else if let Some(year) = v["year"].as_u64().filter(|n| *n >= 1000) {
-        facts.push(format!("{year} г."));
-    }
-    if let Some(genre) = v["genre"].as_str().filter(|value| !value.trim().is_empty()) {
-        facts.push(genre.into());
+    let attribute = |key: &str| v[key].as_str().map(str::trim).filter(|value| !value.is_empty());
+    let mut facts = TrackFacts::from_track(track);
+    facts.release = attribute("release_date").map(str::to_owned)
+        .or_else(|| v["year"].as_u64().filter(|year| *year >= 1000).map(|year| year.to_string()));
+    facts.album = attribute("album_title").map(str::to_owned).or(facts.album);
+    facts.duration_s = facts.duration_s.or_else(|| valid_duration(v["duration_s"].as_f64()));
+    if let Some(genre) = attribute("genre") {
+        facts.other.push(genre.into());
     }
     if let Some(number) = v["track_no"].as_u64().filter(|n| *n > 0) {
-        facts.push(format!("Трек {number}"));
-    }
-    if let Some(value) = v["isrc"].as_str().filter(|value| !value.trim().is_empty()) {
-        facts.push(format!("ISRC {value}"));
+        facts.other.push(format!("Трек {number}"));
     }
     if v["explicit"] == true {
-        facts.push("Ненормативная лексика".into());
+        facts.other.push("Ненормативная лексика".into());
     }
-    (!facts.is_empty()).then(|| facts.join(" · "))
+    Some(facts)
+}
+
+fn youtube_views(api: &Api, track: &Track, fallback_duration: Option<f64>) -> Option<(String, u64)> {
+    let mut params = vec![("artist", track.artist.as_str()), ("title", track.title.as_str())];
+    let duration = valid_duration(track.duration_s).or(fallback_duration)
+        .map(|seconds| (seconds.round() as u64).to_string());
+    if let Some(duration) = duration.as_deref() {
+        params.push(("duration_s", duration));
+    }
+    let value = api.query_with_timeout("/api/catalog/youtube-views", &params, Duration::from_secs(15)).ok()?;
+    let url = value["url"].as_str()?;
+    let id = url.strip_prefix("https://www.youtube.com/watch?v=")?;
+    if id.len() != 11 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) {
+        return None;
+    }
+    Some((url.into(), value["view_count"].as_u64()?))
 }
 
 fn is_lyric_credit(line: &str) -> bool {
@@ -1410,6 +1564,12 @@ fn lyrics_event(
             Lyrics::Plain(words) => Lyrics::Plain(sanitize_plain_metadata(&words, track)),
             notice => notice,
         };
+        if matches!(&found.lyrics, Lyrics::Synced(lines) if lines.is_empty())
+            || matches!(&found.lyrics, Lyrics::Plain(text) if text.trim().is_empty())
+        {
+            found.lyrics = Lyrics::Notice("В источнике нет строк песни.".into());
+            found.source = None;
+        }
         found
     });
     let versions = if let Ok(found) = &result
@@ -1576,6 +1736,9 @@ pub(super) fn external_agent() -> ureq::Agent {
         .or_else(|_| std::env::var("https_proxy"))
         .or_else(|_| std::env::var("ALL_PROXY"))
         .unwrap_or_else(|_| "http://127.0.0.1:2080".into());
+    // Let the proxy resolve provider domains as well as transport HTTPS.
+    let proxy = proxy.strip_prefix("socks5://")
+        .map_or_else(|| proxy.clone(), |address| format!("socks5h://{address}"));
     ureq::Agent::config_builder()
         .proxy(Some(ureq::Proxy::new(&proxy).unwrap_or_else(|_| {
             ureq::Proxy::new("http://127.0.0.1:2080").unwrap()
@@ -1722,16 +1885,29 @@ pub(super) struct ArtistPreview {
     pub listeners: Option<u64>,
 }
 
-pub(super) fn artist_preview(track: &Track) -> Option<ArtistPreview> {
+pub(super) fn artist_preview(track: &Track, needs_image: bool) -> Option<ArtistPreview> {
     let artist = Track { artist: track.artist.clone(), ..Track::default() };
-    let info = fetch_info(&external_agent(), &artist).ok()?;
+    let agent = external_agent();
+    let info = fetch_info(&agent, &artist).ok()?;
     let wiki = info.source.as_ref().is_some_and(|(_, url)| url.contains(".wikipedia.org/"));
     let summary = info.text.split("\n\n").find(|part| {
         !part.starts_with("Статья на английском") && !part.starts_with("Об исполнителе:")
     }).unwrap_or("").trim();
+    let image = info.image.or_else(|| {
+        if wiki || !needs_image || crate::config::test() {
+            return None;
+        }
+        let name = &artist.artist;
+        ["ru", "en"].into_iter().find_map(|language| {
+            wiki_pages(&agent, language, name, false).iter().find_map(|page| {
+                article_result(page, language, name, name, "artist", false)?;
+                wiki_thumbnail(page)
+            })
+        })
+    });
     Some(ArtistPreview {
         summary: if wiki { trim_wiki_lead(summary) } else { summary.into() },
-        image: info.image,
+        image,
         listeners: info.stats.and_then(|stats| stats.listeners),
     })
 }
@@ -1780,39 +1956,73 @@ pub(super) fn lastfm_track_duration(track: &Track) -> Option<f64> {
 }
 
 fn fetch_info(agent: &ureq::Agent, track: &Track) -> Result<Info, String> {
-    let saved = std::fs::read(companion_directory(track).join("info.json")).ok()
+    let key = lastfm::key().filter(|_| !crate::config::test());
+    let recording = lastfm_recording(agent, key.as_deref(), track);
+    fetch_info_with_recording(agent, track, key.as_deref(), recording, saved_info(track))
+}
+
+fn saved_info(track: &Track) -> Option<Info> {
+    let mut info = std::fs::read(companion_directory(track).join("info.json")).ok()
         .and_then(|bytes| serde_json::from_slice::<Info>(&bytes).ok())
-        .filter(|info| !info.text.trim().is_empty());
+        .filter(|info| !info.text.trim().is_empty())?;
+    // Older companions sometimes stored fallback album or artist statistics for a track.
+    if !track.title.trim().is_empty() && !info.stats.as_ref().is_some_and(|stats| {
+        same(&stats.title, &track.title)
+            && lastfm::public_url(&stats.url).is_some_and(|url| url.contains("/_/"))
+    }) {
+        info.stats = None;
+        info.tags.clear();
+        info.published = None;
+    }
+    Some(info)
+}
+
+fn lastfm_recording(agent: &ureq::Agent, key: Option<&str>, track: &Track) -> Option<lastfm::Entry> {
+    if track.title.trim().is_empty() || track.artist.trim().is_empty() {
+        return None;
+    }
+    lastfm::lookup(agent, key?, "song", &track.title, &track.artist)
+}
+
+fn fetch_info_with_recording(agent: &ureq::Agent, track: &Track, key: Option<&str>,
+                             mut recording: Option<lastfm::Entry>, saved: Option<Info>) -> Result<Info, String> {
     if crate::config::test() {
         return saved.ok_or_else(|| "Articles unavailable in isolated fixture tests".into());
-    }
-    let key = lastfm::key();
-    if key.is_none() && saved.is_some() {
-        return Ok(saved.unwrap());
     }
     if track.artist.trim().is_empty() {
         return saved.ok_or_else(|| "Для поиска статьи нужен исполнитель.".into());
     }
-    let mut stats = None;
-    let mut tags = Vec::new();
-    let mut published = None;
+    let is_recording = !track.title.trim().is_empty();
+    let allow_cached_stats = recording.is_none();
+    let mut stats = recording.as_ref().and_then(|entry| entry.stats.clone());
+    let mut tags = recording.as_ref().map_or_else(Vec::new, |entry| entry.tags.clone());
+    let mut published = recording.as_ref().and_then(|entry| entry.published.clone());
+    if is_recording && allow_cached_stats && let Some(info) = &saved {
+        stats = info.stats.clone();
+        tags.clone_from(&info.tags);
+        published.clone_from(&info.published);
+    }
+    if key.is_none() && let Some(saved) = saved {
+        return Ok(saved);
+    }
     // Cache English search results used to resolve translated Russian titles. They can
     // only be displayed after all three Russian stages have been exhausted.
     let mut english = std::collections::HashMap::new();
     let allow_english = crate::config::preference("wiki_english").as_bool().unwrap_or(true);
     for (language, name, kind) in article_attempts(track) {
         if language == "lastfm" {
-            if let Some(key) = &key
-                && let Some(entry) = lastfm::lookup(agent, key, kind, name, &track.artist)
-            {
-                if stats.is_none() {
-                    stats = entry.stats;
-                }
-                if tags.is_empty() && !entry.tags.is_empty() {
-                    tags = entry.tags;
-                }
-                if published.is_none() {
-                    published = entry.published;
+            let entry = if kind == "song" {
+                recording.take()
+            } else {
+                key.and_then(|key| lastfm::lookup(agent, key, kind, name, &track.artist))
+            };
+            if let Some(entry) = entry {
+                if !is_recording {
+                    stats = stats.or(entry.stats);
+                    if tags.is_empty() {
+                        tags = entry.tags;
+                    }
+                    published = published.or(entry.published);
                 }
                 if let Some(summary) = entry.summary {
                     let label = article_label(kind);
@@ -1886,15 +2096,18 @@ fn fetch_info(agent: &ureq::Agent, track: &Track) -> Result<Info, String> {
         }
     }
     if let Some(mut saved) = saved {
-        saved.stats = stats.or(saved.stats);
-        if !tags.is_empty() { saved.tags = tags; }
-        saved.published = published.or(saved.published);
+        saved.stats = if allow_cached_stats { stats.or(saved.stats) } else { stats };
+        if !tags.is_empty() || !allow_cached_stats {
+            saved.tags = tags;
+        }
+        saved.published = if allow_cached_stats { published.or(saved.published) } else { published };
         return Ok(saved);
     }
     let unavailable = "Подходящая статья о песне, альбоме или исполнителе недоступна.";
-    match stats {
-        Some(stats) => Ok(Info { text: unavailable.into(), source: None, stats: Some(stats), image: None, tags, published }),
-        None => Err(unavailable.into()),
+    if stats.is_some() || !tags.is_empty() || published.is_some() {
+        Ok(Info { text: unavailable.into(), source: None, stats, image: None, tags, published })
+    } else {
+        Err(unavailable.into())
     }
 }
 
@@ -2243,13 +2456,19 @@ mod tests {
     }
 
     #[test]
-    fn track_metadata_uses_real_track_duration() {
+    fn track_metadata_uses_catalog_release_and_album_without_exposing_isrc() {
         let track = Track {
+            reference: "dz:7".into(),
+            title: "Hello".into(),
             artist: "Adele".into(),
             duration_s: Some(211.0),
             ..Track::default()
         };
-        assert!(track_metadata(&track).contains("Длительность: 3:31"));
+        let catalog = serde_json::json!({"ref": "dz:7", "album_title": "25",
+            "release_date": "2015-11-20", "duration_s": 212, "isrc": "EXAMPLE"});
+        assert_eq!(catalog_track_facts(&track, &catalog).unwrap().text(),
+            "Дата релиза: 2015-11-20\nАльбом: 25\nДлительность: 3:31");
+        assert!(catalog_track_facts(&track, &serde_json::json!({"ref": "dz:8"})).is_none());
     }
 }
 
@@ -2358,6 +2577,24 @@ fn companion_directory(track: &Track) -> std::path::PathBuf {
 #[cfg(test)]
 mod live_proxy_checks {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the authorized local proxy and configured Last.fm key"]
+    fn live_lastfm_track_statistics_via_configured_proxy() {
+        let track = Track {
+            title: "Believe".into(),
+            artist: "Cher".into(),
+            ..Track::default()
+        };
+        let key = lastfm::key().expect("configured Last.fm API key");
+        let entry = lastfm_recording(&external_agent(), Some(&key), &track)
+            .expect("Last.fm returned metadata for Cher's Believe");
+        let stats = entry.stats.expect("Last.fm track counters");
+        assert!(stats.plays.is_some_and(|count| count > 0));
+        assert!(stats.listeners.is_some_and(|count| count > 0));
+        assert!(!entry.tags.is_empty());
+    }
+
     #[test]
     #[ignore = "requires the authorized local proxy and LRCLIB"]
     fn live_lyrics_via_configured_socks_proxy() {

@@ -617,7 +617,8 @@ def run(output):
             first.resize(1920,1080)
             q = first.until(lambda s: len(s['queue_rows']) == 10)
             assert all(row['height'] >= 64 and not row['title_link']
-                       and row['artist_link'] and not row['has_album'] for row in q['queue_rows']), q['queue_rows']
+                       and row['artist_link'] and not row['has_album'] and not row['title_ellipsized']
+                       and not row['artist_ellipsized'] for row in q['queue_rows']), q['queue_rows']
             source = next(r for r in q['queue_rows'] if r['index']==2)
             target = next(r for r in q['queue_rows'] if r['index']==6)
             rect = [source['x']+8,source['y'],44,source['height']]
@@ -742,9 +743,9 @@ def run(output):
             for name in ('player-progress', 'timeline_rect', 'play_button_rect'):
                 x, _, width, _ = hd[name]
                 assert abs(x + width / 2 - hd['width'] / 2) <= 1, (name, hd[name])
-            tx, ty, tw, th = hd['mini_title_rect']
             lx, ly, _, lh = hd['player-like']
-            assert 0 <= lx - tx - tw <= 6 and abs(ly + lh / 2 - ty - th / 2) <= 1
+            assert 0 <= lx - text[0] - text[2] <= 12
+            assert abs(ly + lh / 2 - text[1] - text[3] / 2) <= 1
             display.pointer(hd, hd['settings-button'], 0)
             settings = first.until(lambda s: s['settings_visible'] and s['settings_button_tonal'])
             first.rpc('history_back')
@@ -909,8 +910,14 @@ def run(output):
                     checks.append('lyrics_scrollbar_enters_drag_state_with_real_pointer')
             second.rpc('fixture_click_settings', widget='reader-expand')
             expanded_lyrics = second.until(lambda s: s['reader']['expanded']
-                                           and s['lyrics']['viewport_width'] <= 780)
+                                           and s['lyrics']['lyric_column_width'] <= 780
+                                           and s['lyrics']['viewport_width'] > s['lyrics']['lyric_column_width'])
             assert not expanded_lyrics['reader']['fullscreen']
+            vx, _, vw, _ = expanded_lyrics['lyrics']['viewport_rect']
+            sx, _, sw, _ = expanded_lyrics['lyrics']['scrollbar_rect']
+            assert sw > 0 and abs((sx + sw) - (vx + vw)) <= 2
+            assert second.rpc(probe_widget='reader-lyrics-toolbar')['widget_rect']
+            assert second.rpc(probe_widget='reader-lyrics-retry')['widget_rect'] is None
             captures.append(second.screenshot('expanded-lyrics'))
             second.rpc('seek', position=1.65)
             second.until(lambda s: s['lyrics'].get('highlight_glyph', 0) > len('Saved '))

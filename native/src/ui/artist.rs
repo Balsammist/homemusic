@@ -145,7 +145,7 @@ impl Ui {
             more.set_widget_name("artist-all-tracks");
             let u = self.clone();
             let artist_name = name.clone();
-            more.connect_clicked(move |_| {
+            more.connect_clicked(move |source| {
                 let route = format!("artist_tracks:{artist_name}");
                 {
                     let mut cache = u.cache.borrow_mut();
@@ -155,7 +155,7 @@ impl Ui {
                         cache.pop_front();
                     }
                 }
-                u.navigate(&route, false);
+                u.navigate_from_widget(&route, source);
             });
             self.artist_body.append(&more);
         }
@@ -273,6 +273,7 @@ impl Ui {
             let reference = track.reference.clone();
             self.request.set(self.request.get() + 1);
             let generation = self.request.get();
+            self.defer_navigation_source(generation);
             self.net.run(move || {
                 let result = api.get(&format!("/api/catalog/track/{reference}"));
                 let _ = tx.send_blocking(Event::AlbumMetadata(generation, from_now.then_some(reference), result));
@@ -295,6 +296,7 @@ impl Ui {
         } else {
             self.request.set(self.request.get() + 1);
             let generation = self.request.get();
+            self.defer_navigation_source(generation);
             let api = self.api.clone();
             let tx = self.tx.clone();
             let track = t.clone();

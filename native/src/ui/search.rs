@@ -18,13 +18,15 @@ impl Ui {
         label.set_cursor_from_name(Some("pointer"));
         label.set_focusable(true);
         label.set_can_target(true);
-        label.set_halign(gtk::Align::Start);
+        label.set_halign(gtk::Align::Fill);
         label.set_valign(gtk::Align::Center);
         let from_now = label == &self.now_title || label == &self.now_album;
         let action: Rc<dyn Fn()> = {
             let weak = Rc::downgrade(self);
+            let source = label.downgrade();
             Rc::new(move || {
-                if let (Some(u), Some(t)) = (weak.upgrade(), track()) {
+                if let (Some(u), Some(t), Some(source)) = (weak.upgrade(), track(), source.upgrade()) {
+                    u.capture_navigation_source(&source);
                     if artist {
                         u.open_artist(&t)
                     } else {
@@ -56,7 +58,6 @@ impl Ui {
         for (i, text) in ["", "·", ""].iter().enumerate() {
             let label = label(text, "small muted");
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            label.set_max_width_chars(if i == 0 { 24 } else { 40 });
             if i != 1 {
                 let getter = track.clone();
                 self.link_track_field(&label, move || getter(), i == 0);
@@ -373,8 +374,15 @@ impl Ui {
         texts.append(&self.metadata_line(move || Some(metadata.clone())));
         row.append(&texts);
         let activate = Rc::new(activate);
-        let play = icon_button("media-playback-start-symbolic", "Слушать", "flat");
+        let play = material::row_play_button(&row);
         play.add_css_class("row-action");
+        let active = self.current.borrow().as_ref().is_some_and(|current| current.reference == track.reference);
+        material::set_row_playing(&play, active && self.playing.get());
+        {
+            let mut rows = self.static_row_plays.borrow_mut();
+            rows.retain(|(widget, _)| widget.upgrade().is_some());
+            rows.push((play.downgrade(), track.reference.clone()));
+        }
         let start = activate.clone();
         play.connect_clicked(move |_| start());
         row.append(&play);

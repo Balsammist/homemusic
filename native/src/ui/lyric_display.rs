@@ -5,6 +5,74 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+mod column {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Column(pub RefCell<Option<gtk::Widget>>);
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Column {
+        const NAME: &'static str = "HomeMusicLyricsColumn";
+        type Type = super::LyricsColumn;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Column {
+        fn dispose(&self) {
+            if let Some(child) = self.0.borrow_mut().take() {
+                child.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for Column {
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            let child = self.0.borrow();
+            let Some(child) = child.as_ref() else { return (0, 0, -1, -1) };
+            if orientation == gtk::Orientation::Horizontal {
+                let (minimum, natural, _, _) = child.measure(orientation, for_size);
+                (minimum.min(780), natural.min(780), -1, -1)
+            } else {
+                child.measure(orientation, for_size.min(780))
+            }
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            if let Some(child) = self.0.borrow().as_ref() {
+                let column = width.min(780);
+                let offset = gtk::graphene::Point::new((width - column) as f32 * 0.5, 0.);
+                child.allocate(column, height, baseline, Some(gtk::gsk::Transform::new().translate(&offset)));
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            if let Some(child) = self.0.borrow().as_ref() {
+                self.obj().snapshot_child(child, snapshot);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct LyricsColumn(ObjectSubclass<column::Column>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl LyricsColumn {
+    pub(super) fn new(content: &impl IsA<gtk::Widget>) -> Self {
+        let column: Self = glib::Object::new();
+        content.set_parent(&column);
+        column.imp().0.replace(Some(content.as_ref().clone()));
+        column
+    }
+}
+
 mod visual {
     use super::*;
 

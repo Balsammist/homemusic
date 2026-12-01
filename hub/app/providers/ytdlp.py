@@ -16,6 +16,7 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -47,6 +48,11 @@ _DURATION_RE = re.compile(r"^\d+(?::\d{2}){1,2}$")
 _YTM_ROW_TYPES = {"Song", "Video"}  # a leading type label (unfiltered results)
 _TOPIC_SUFFIX = re.compile(r"\s*-\s*Topic$", re.IGNORECASE)
 _VEVO_SUFFIX = re.compile(r"VEVO$")
+_VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+_OFFICIAL_TITLE_SUFFIX = re.compile(
+    r"\s*\((?:official(?: music)? video|official audio)\)"
+    r"(?:\s*\[(?:[248]k|hd)(?: remaster(?:ed)?)?\])?$", re.IGNORECASE,
+)
 _PREFIX_RE = re.compile(r"^([a-z]+?)(\d+|all)?:$")
 _AUDIO_EXTS = {".opus", ".m4a", ".mp3", ".ogg", ".flac", ".wav", ".aac", ".webm", ".mka"}
 LISTEN_FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
@@ -322,6 +328,36 @@ def entry_to_candidate(entry: dict, source: str = "ytsearch") -> Candidate | Non
         year=int(year) if year else None,
         extra={k: v for k, v in extra.items() if v is not None},
     )
+
+
+def _recording_name(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).casefold()
+    return " ".join(re.findall(r"[^\W_]+", value))
+
+
+def _official_views(q: TrackQuery, c: Candidate) -> tuple[str, int] | None:
+    channel = c.extra.get("channel") or ""
+    views = c.extra.get("view_count")
+    artist = _recording_name(q.artist)
+    title = _recording_name(q.title)
+    accepted_titles = {title, f"{artist} {title}"}
+    display_title = c.extra.get("original_title") or c.title
+    if (c.provider != "ytdlp" or not _VIDEO_ID_RE.fullmatch(c.provider_id)
+            or type(views) is not int or views < 0 or not artist or not title
+            or _recording_name(c.artist) != artist
+            or _recording_name(_OFFICIAL_TITLE_SUFFIX.sub("", c.title)) not in accepted_titles
+            or _recording_name(_OFFICIAL_TITLE_SUFFIX.sub("", display_title)) not in accepted_titles):
+        return None
+    if q.duration_s and (not c.duration_s or abs(c.duration_s - q.duration_s) > 6):
+        return None
+    channel_artist = _VEVO_SUFFIX.sub("", clean_artist(channel))
+    if _recording_name(channel_artist) != artist:
+        return None
+    if c.extra.get("channel_is_verified") is not True:
+        # A Topic name alone can be imitated. Require music metadata from a full extraction.
+        if not (_TOPIC_SUFFIX.search(channel) and c.extra.get("structured_music")):
+            return None
+    return WATCH_URL.format(id=c.provider_id), views
 
 
 def listen_format(info: dict) -> dict | None:
@@ -685,6 +721,29 @@ class YtdlpProvider:
             if e and (c := entry_to_candidate(e, source="ytsearch")):
                 out.append(c)
         return out
+
+    async def official_view_count(self, q: TrackQuery) -> tuple[str, int] | None:
+        """Use YouTube's per-video count from a confidently matched artist upload."""
+        rows = await self._search_youtube(q, limit=8)
+        for candidate in rows:
+            if result := _official_views(q, candidate):
+                return result
+        # Topic rows may have a count but no verified badge in the flat search response.
+        for candidate in [row for row in rows if _TOPIC_SUFFIX.search(row.extra.get("channel") or "")
+                          and _recording_name(row.title) == _recording_name(q.title)
+                          and _recording_name(row.artist) == _recording_name(q.artist)][:2]:
+            if not _VIDEO_ID_RE.fullmatch(candidate.provider_id):
+                continue
+            try:
+                info = await self._metadata_info(candidate.provider_id)
+            except ProviderError:
+                continue
+            full = entry_to_candidate(info)
+            if full and full.provider_id == candidate.provider_id:
+                full.extra["structured_music"] = bool(info.get("track") and (info.get("artist") or info.get("artists")))
+                if result := _official_views(q, full):
+                    return result
+        return None
 
     async def enrich(self, c: Candidate) -> Candidate:
         if c.enriched:

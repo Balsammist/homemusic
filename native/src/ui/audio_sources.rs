@@ -292,8 +292,13 @@ impl Ui {
         let pending = download_pending(&download);
         let remote_download = value["downloaded"] == true;
         self.source_downloading.set_visible(pending);
-        self.source_downloaded
-            .set_visible(!pending && (remote_download || download["status"] == "done"));
+        let downloaded = remote_download || download["status"] == "done";
+        self.source_icon.set_text(glyph(if downloaded {
+            "folder-download-symbolic"
+        } else {
+            "audio-volume-high-symbolic"
+        }));
+        self.source_icon.set_opacity(if pending { 0. } else { 1. });
         let caption = Source::from_value(&value)
             .map(|source| source.caption())
             .or_else(|| {

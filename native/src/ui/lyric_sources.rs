@@ -25,18 +25,22 @@ pub(super) struct Source {
 }
 
 impl Source {
-    pub(super) fn link(&self) -> Option<(&'static str, &str)> {
-        let &(name, homepage, _) = PROVIDERS.get(self.provider)?;
+    pub(super) fn name(&self) -> Option<&'static str> {
+        PROVIDERS.get(self.provider).map(|(name, _, _)| *name)
+    }
+
+    pub(super) fn link(&self) -> Option<&str> {
+        let &(_, homepage, _) = PROVIDERS.get(self.provider)?;
         let origin = if self.provider == 3 {
             "https://api-lyrics.simpmusic.org"
         } else {
             homepage
         };
-        let track_url = self.track_url.as_deref().filter(|url| {
-            url.strip_prefix(origin).is_some_and(|path| path.starts_with('/'))
-        });
-        Some((name, track_url.unwrap_or(homepage)))
+        self.track_url.as_deref().filter(|url| {
+            url.strip_prefix(origin).is_some_and(|path| path.starts_with('/') && path.len() > 1)
+        })
     }
+
 }
 
 impl Match {

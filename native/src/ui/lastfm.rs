@@ -2,7 +2,7 @@
 use serde_json::Value;
 use std::time::Duration;
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(super) struct Stats {
     pub(super) title: String,
     pub(super) url: String,
@@ -23,6 +23,7 @@ impl Stats {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Entry {
     pub(super) title: String,
     pub(super) url: String,
@@ -125,7 +126,7 @@ fn count(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
-fn grouped(value: u64) -> String {
+pub(super) fn grouped(value: u64) -> String {
     let digits = value.to_string();
     let mut result = String::new();
     for (index, digit) in digits.chars().enumerate() {

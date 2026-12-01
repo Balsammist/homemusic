@@ -67,6 +67,42 @@ def test_entry_topic_channel() -> None:
     assert c.extra["source"] == "ytsearch" and c.extra["channel"] == "Кино - Topic"
 
 
+def test_official_views_requires_the_same_recording_and_trusted_channel() -> None:
+    q = TrackQuery(artist="Cher", title="Believe", duration_s=240)
+    entry = {"id": "nZXRV4MezEw", "title": "Cher - Believe (Official Music Video) [4K Remaster]",
+             "duration": 237, "channel": "Cher", "channel_is_verified": True, "view_count": 137}
+    assert ytdlp_mod._official_views(q, entry_to_candidate(entry)) == (
+        "https://www.youtube.com/watch?v=nZXRV4MezEw", 137)
+    for fields in (
+        {"channel": "Official Music Video"},
+        {"channel_is_verified": None},
+        {"channel": "Cher - Topic", "channel_is_verified": None},
+        {"duration": 210},
+        {"title": "Cher - Believe (Live)"},
+        {"title": "Cher - Believe (Live)", "track": "Believe", "artist": "Cher"},
+        {"title": "Cher - Believe (Radio Edit)"},
+        {"view_count": None},
+    ):
+        assert ytdlp_mod._official_views(q, entry_to_candidate({**entry, **fields})) is None
+    assert ytdlp_mod._official_views(q, entry_to_candidate({**entry, "view_count": 0}))[1] == 0
+
+
+async def test_official_views_can_confirm_a_music_topic_with_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = YtdlpProvider(YtdlpCfg())
+    q = TrackQuery(artist="Кино", title="Группа крови", duration_s=284)
+
+    async def search(query, limit):
+        return [entry_to_candidate(FLAT_TOPIC)]
+
+    async def metadata(video_id):
+        return {**FULL_MUSIC, "id": video_id, "view_count": 1200}
+
+    monkeypatch.setattr(provider, "_search_youtube", search)
+    monkeypatch.setattr(provider, "_metadata_info", metadata)
+    assert await provider.official_view_count(q) == ("https://www.youtube.com/watch?v=abc123def45", 1200)
+    await provider.aclose()
+
+
 def test_entry_dashed_title() -> None:
     c = entry_to_candidate(FLAT_DASHED)
     assert c is not None

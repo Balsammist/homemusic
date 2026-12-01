@@ -426,6 +426,7 @@ scrollbar slider:active, scrollbar .dragging slider { background: @hm_primary; }
 .reader-byline label { font-size: 14px; }
 .now-byline-text { font-size: 14px; font-weight: 500; color: @hm_on_surface; }
 .now-byline-album { color: @hm_on_surface_variant; }
+button.flat.now-like { min-width: 24px; padding: 4px; }
 
 scrollbar.vertical slider { min-width: 4px; margin: 0 4px; }
 scrollbar.horizontal slider { min-height: 4px; margin: 4px 0; }
@@ -445,8 +446,12 @@ scrollbar.horizontal .dragging slider, scrollbar.horizontal slider:active { min-
 .source-choice:hover { background: @hm_surface_container_high; }
 .source-choice.source-selected { background: @hm_secondary_container; color: @hm_on_secondary_container; }
 .audio-source-state { color: @hm_primary; font-weight: 600; }
-.now-artist-card { padding: 0; border-radius: 16px; background: @hm_surface_container; }
-.now-artist-card overlay { border-radius: 16px; }
+.now-artist-card { border-radius: 16px; background: @hm_surface_container; }
+button.now-artist-about { padding: 0; color: white; border-radius: 8px; }
+button.now-artist-about:hover label { text-decoration-line: underline; }
+button.now-artist-name { padding: 2px 0; min-height: 28px; color: white; border-radius: 8px; }
+button.now-artist-name label { font-size: 19px; font-weight: 700; }
+button.now-artist-name:hover label { text-decoration-line: underline; }
 .now-artist-card-text {
     border-radius: 16px;
     padding: 12px 16px;
@@ -454,3 +459,19 @@ scrollbar.horizontal .dragging slider, scrollbar.horizontal slider:active { min-
     color: white;
 }
 .now-artist-card-text label { color: inherit; }
+
+/* The queue list item itself stays inert. Its inset track row owns the hit area. */
+.queue-list .queue-row { margin: 0 8px; padding: 0 8px; }
+.queue-list .queue-section { padding-left: 16px; padding-right: 16px; }
+.queue-playing-level { color: @hm_primary; }
+button.track-play .track-play-level { color: @hm_primary; opacity: 0; }
+button.track-play.playing-level .track-play-level { opacity: 1; }
+button.track-play.playing-level .md-icon { opacity: 0; }
+.track-list-row:hover button.track-play.playing-level .track-play-level,
+.track-list-row:focus-within button.track-play.playing-level .track-play-level { opacity: 0; }
+.track-list-row:hover button.track-play.playing-level .md-icon,
+.track-list-row:focus-within button.track-play.playing-level .md-icon { opacity: 1; }
+.artist-track button.track-play.playing-level { opacity: 1; }
+
+.reader-lyrics-toolbar { padding: 0 24px; }
+.reader-lyrics-toolbar link { color: @hm_primary; }

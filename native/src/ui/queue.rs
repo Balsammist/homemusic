@@ -411,13 +411,11 @@ impl Ui {
             texts.set_valign(gtk::Align::Center);
             let title = label("", "track-title");
             title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            title.set_max_width_chars(20);
             title.set_widget_name("queue-track-title");
             title.set_can_target(false);
             let artist = label("", "small muted");
             artist.set_widget_name("queue-track-artist");
             artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            artist.set_max_width_chars(24);
             let weak = item.downgrade();
             u.link_track_field(&artist, move || {
                 let object = weak
@@ -666,10 +664,10 @@ impl Ui {
             row.append(&cover_frame(&picture, 44));
             self.defer_cover(&t.cover(), &picture);
             let texts = vbox(2);
+            texts.set_hexpand(true);
             let title = label(&t.title, "track-title");
             let link_track = t.clone();
             self.link_track_title(&title, move || Some(link_track.clone()));
-            title.set_max_width_chars(20);
             title.set_ellipsize(gtk::pango::EllipsizeMode::End);
             texts.append(&title);
             let metadata = t.clone();
@@ -747,15 +745,13 @@ impl Ui {
                 row.remove_css_class("playing")
             }
             if let Ok(button) = child(&row, 0).downcast::<gtk::Button>() {
-                set_md_icon(
-                    &button,
-                    if active && self.playing.get() {
-                        "media-playback-pause-symbolic"
-                    } else {
-                        "media-playback-start-symbolic"
-                    },
-                );
+                material::set_row_playing(&button, active && self.playing.get());
             }
+            true
+        });
+        self.static_row_plays.borrow_mut().retain(|(widget, reference)| {
+            let Some(button) = widget.upgrade() else { return false };
+            material::set_row_playing(&button, reference == &current && self.playing.get());
             true
         });
     }

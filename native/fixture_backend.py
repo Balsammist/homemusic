@@ -102,6 +102,10 @@ class Fixture:
             title = query.get('q', [''])[0].casefold()
             return 200, {'tracks': [track for track in [*TRACKS, PREVIEW_TRACK, UNAVAILABLE_TRACK]
                                     if title == track['title'].casefold()]}
+        if path == '/api/catalog/youtube-views':
+            if query.get('title') == ['Fixture Track 1']:
+                return 200, {'view_count': 12345, 'url': 'https://www.youtube.com/watch?v=fixture_001'}
+            return 200, {}
         if method == 'GET' and path.startswith('/api/catalog/track/'):
             reference = unquote(path.rsplit('/', 1)[-1])
             track = next((t for t in [*TRACKS, PREVIEW_TRACK, UNAVAILABLE_TRACK] if t['ref'] == reference), TRACKS[0])

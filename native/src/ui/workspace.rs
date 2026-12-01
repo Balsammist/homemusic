@@ -49,11 +49,12 @@ impl Ui {
             row.append(&label(title, "mix-label"));
             b.set_child(Some(&row));
             let u = self.clone();
-            b.connect_clicked(move |_| {
+            b.connect_clicked(move |source| {
                 if path == "wave" {
+                    u.capture_navigation_source(source);
                     u.start_wave()
                 } else {
-                    u.navigate("mix", false)
+                    u.navigate_from_widget("mix", source)
                 }
             });
             self.sidebar_items.append(&b);
@@ -70,7 +71,7 @@ impl Ui {
             "library-item",
         );
         let u = self.clone();
-        likes.connect_clicked(move |_| u.navigate("likes", false));
+        likes.connect_clicked(move |source| u.navigate_from_widget("likes", source));
         self.sidebar_items.append(&likes);
         for p in value.as_array().unwrap_or(&vec![]) {
             let b = button(
@@ -82,7 +83,7 @@ impl Ui {
             let path = format!("/api/playlists/{}", text(p, "id"));
             let u = self.clone();
             let page_path = path.clone();
-            b.connect_clicked(move |_| u.navigate(&page_path, false));
+            b.connect_clicked(move |source| u.navigate_from_widget(&page_path, source));
             let gesture = gtk::GestureClick::new();
             gesture.set_button(3);
             let u = self.clone();
@@ -119,7 +120,7 @@ impl Ui {
                 b.set_child(Some(&row));
                 let path = format!("personal:{}", group["id"].as_str().unwrap_or(""));
                 let u = self.clone();
-                b.connect_clicked(move |_| u.navigate(&path, false));
+                b.connect_clicked(move |source| u.navigate_from_widget(&path, source));
                 self.personal_sidebar.append(&b);
             }
         }
@@ -197,11 +198,14 @@ impl Ui {
                 b.set_child(Some(&content));
             }
             let u = self.clone();
-            b.connect_clicked(move |_| match path {
-                "wave" => u.start_wave(),
+            b.connect_clicked(move |source| match path {
+                "wave" => {
+                    u.capture_navigation_source(source);
+                    u.start_wave();
+                },
                 "mix" => u.request("mix_play".into(), "/api/mixes/today".into(), vec![], None),
                 "likes" => u.request("likes_play".into(), "/api/nd/liked".into(), vec![], None),
-                _ => u.navigate(path, false),
+                _ => u.navigate_from_widget(path, source),
             });
             quick.insert(&b, -1);
         }
@@ -240,7 +244,7 @@ impl Ui {
                 tile.set_child(Some(&column));
                 let path = format!("personal:{}", group["id"].as_str().unwrap_or(""));
                 let u = self.clone();
-                tile.connect_clicked(move |_| u.navigate(&path, false));
+                tile.connect_clicked(move |source| u.navigate_from_widget(&path, source));
                 grid.insert(&tile, -1);
             }
             self.shelves.append(&grid);
@@ -473,19 +477,23 @@ impl Ui {
                     4 => "avatar-default-symbolic",
                     5 => "emblem-favorite-symbolic",
                     6 => "folder-download-symbolic",
-                    7 => "text-x-generic-symbolic",
+                    7 => "lyrics-text-symbolic",
                     12 => "media-playlist-shuffle-symbolic",
                     13 => "audio-volume-high-symbolic",
                     _ => "view-list-symbolic",
                 };
-                row.append(&symbol(icon));
+                row.append(&icon_widget(icon));
                 row.append(&label(title, ""));
                 b.set_child(Some(&row));
                 let u = self.clone();
                 let track = t.clone();
                 let menu = pop.clone();
+                let origin = anchor.downgrade();
 
                 b.connect_clicked(move |_| {
+                    if matches!(action, 3 | 4) && let Some(origin) = origin.upgrade() {
+                        u.capture_navigation_source(&origin);
+                    }
                     menu.popdown();
                     match action {
                         0 | 1 => {

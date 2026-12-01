@@ -150,6 +150,123 @@ impl TransportFace {
         }
     }
 }
+pub(super) fn lyrics_icon() -> gtk::DrawingArea {
+    let icon = gtk::DrawingArea::new();
+    icon.set_size_request(24, 24);
+    icon.set_can_target(false);
+    icon.set_accessible_role(gtk::AccessibleRole::Presentation);
+    icon.set_draw_func(|widget, cr, width, height| {
+        let color = widget.color();
+        cr.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(), color.alpha().into());
+        cr.translate((f64::from(width) - 24.) / 2., (f64::from(height) - 24.) / 2.);
+        cr.set_line_width(1.9);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        for (x1, y1, x2, y2) in [
+            (3.5, 6., 12., 6.),
+            (7.75, 6., 7.75, 18.),
+            (13.5, 10., 19.5, 10.),
+            (13.5, 14., 20.5, 14.),
+            (13.5, 18., 18., 18.),
+        ] {
+            cr.move_to(x1, y1);
+            cr.line_to(x2, y2);
+        }
+        let _ = cr.stroke();
+    });
+    icon
+}
+
+pub(super) fn row_play_button(row: &gtk::Box) -> gtk::Button {
+    row.add_css_class("track-list-row");
+    let button = icon_button("media-playback-start-symbolic", "Слушать трек", "flat track-play");
+    let glyph = button.child().unwrap();
+    let face = gtk::Overlay::new();
+    button.set_child(gtk::Widget::NONE);
+    face.set_child(Some(&glyph));
+    let level = row_play_level();
+    level.set_visible(false);
+    face.add_overlay(&level);
+    button.set_child(Some(&face));
+    button
+}
+
+pub(super) fn set_row_playing(button: &gtk::Button, playing: bool) {
+    let Some(face) = button.child().and_downcast::<gtk::Overlay>() else { return };
+    let (Some(icon), Some(level)) = (face.child().and_downcast::<gtk::Label>(), face.last_child()) else { return };
+    let name = if playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" };
+    icon.set_text(glyph(name));
+    let action = if playing { "Пауза" } else { "Слушать трек" };
+    set_action_label(button, action);
+    if playing {
+        button.add_css_class("playing-level");
+    } else {
+        button.remove_css_class("playing-level");
+    }
+    level.set_visible(playing);
+}
+
+pub(super) fn row_play_level() -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.add_css_class("track-play-level");
+    area.set_size_request(24, 24);
+    area.set_halign(gtk::Align::Center);
+    area.set_valign(gtk::Align::Center);
+    area.set_can_target(false);
+    area.set_accessible_role(gtk::AccessibleRole::Presentation);
+    let elapsed = Rc::new(Cell::new(0.));
+    let paint = elapsed.clone();
+    area.set_draw_func(move |widget, cr, width, height| {
+        let color = widget.color();
+        cr.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(), color.alpha().into());
+        cr.set_line_width(2.5);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        let x = f64::from(width) / 2.;
+        let y = f64::from(height) / 2.;
+        let phase = if widget.settings().is_gtk_enable_animations() { paint.get() } else { 0. };
+        for (index, (height, speed)) in [(4., 7.), (7., 9.), (5., 8.)].into_iter().enumerate() {
+            let wave = ((phase * speed + index as f64 * 1.6).sin() + 1.) * 0.5;
+            let half = 1. + height * (0.25 + 0.75 * wave);
+            let line = x + (index as f64 - 1.) * 5.;
+            cr.move_to(line, y - half);
+            cr.line_to(line, y + half);
+        }
+        let _ = cr.stroke();
+    });
+    let ticking = Rc::new(RefCell::new(None::<gtk::TickCallbackId>));
+    let active = ticking.clone();
+    area.connect_map(move |widget| {
+        if !widget.settings().is_gtk_enable_animations() {
+            return;
+        }
+        let elapsed = elapsed.clone();
+        let start = Cell::new(None);
+        let last = Cell::new(0);
+        let active_tick = active.clone();
+        active.replace(Some(widget.add_tick_callback(move |widget, clock| {
+            if !widget.settings().is_gtk_enable_animations() {
+                active_tick.borrow_mut().take();
+                widget.queue_draw();
+                return glib::ControlFlow::Break;
+            }
+            let now = clock.frame_time();
+            if now - last.get() >= 33_000 {
+                last.set(now);
+                let origin = start.get().unwrap_or(now);
+                start.set(Some(origin));
+                elapsed.set((now - origin) as f64 / 1_000_000.);
+                widget.queue_draw();
+            }
+            glib::ControlFlow::Continue
+        })));
+    });
+    area.connect_unmap(move |_| {
+        if let Some(tick) = ticking.borrow_mut().take() {
+            tick.remove();
+        }
+    });
+    area
+}
+
 pub(super) fn loading_indicator(size: i32) -> gtk::DrawingArea {
     let indicator = gtk::DrawingArea::new();
     indicator.set_content_width(size);

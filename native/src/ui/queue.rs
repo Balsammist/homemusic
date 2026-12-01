@@ -352,8 +352,10 @@ impl Ui {
             let group = vbox(0);
             let heading = hbox(8);
             heading.add_css_class("queue-section");
+            heading.set_widget_name("queue-section-header");
             heading.set_visible(false);
             let section = label("", "queue-section-title");
+            section.set_can_target(false);
             section.set_ellipsize(gtk::pango::EllipsizeMode::End);
             section.set_hexpand(true);
             heading.append(&section);
@@ -364,6 +366,41 @@ impl Ui {
             group.append(&heading);
             let row = hbox(12);
             row.add_css_class("queue-row");
+            let play = gtk::GestureClick::new();
+            play.set_button(gdk::BUTTON_PRIMARY);
+            let owner = Rc::downgrade(&u);
+            let row_item = item.downgrade();
+            play.connect_pressed(move |gesture, count, x, y| {
+                if count != 2 || !gesture.widget().is_some_and(|widget| widget.contains(x, y)) {
+                    return;
+                }
+                let Some(ui) = owner.upgrade() else { return };
+                let Some(object) = row_item.upgrade().and_then(|item| item.item())
+                    .and_downcast::<glib::BoxedAnyObject>() else { return };
+                if let QueueRow::Track(index, _) = *object.borrow::<QueueRow>() {
+                    ui.play_index(index);
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                }
+            });
+            row.add_controller(play);
+            row.set_focusable(true);
+            let keys = gtk::EventControllerKey::new();
+            let owner = Rc::downgrade(&u);
+            let row_item = item.downgrade();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space) {
+                    return glib::Propagation::Proceed;
+                }
+                let Some(ui) = owner.upgrade() else { return glib::Propagation::Proceed };
+                let Some(object) = row_item.upgrade().and_then(|item| item.item())
+                    .and_downcast::<glib::BoxedAnyObject>() else { return glib::Propagation::Proceed };
+                if let QueueRow::Track(index, _) = *object.borrow::<QueueRow>() {
+                    ui.play_index(index);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            row.add_controller(keys);
             let picture = gtk::Picture::new();
             picture.set_can_shrink(true);
             picture.set_size_request(48, 48);
@@ -479,7 +516,7 @@ impl Ui {
             let group = item.child().and_downcast::<gtk::Box>().unwrap();
             let row = child(group.upcast_ref(), 1);
             let is_track = matches!(*data, QueueRow::Track(..));
-            item.set_activatable(is_track);
+            item.set_activatable(false);
             row.set_visible(is_track);
             let more = row.next_sibling();
             if let Some(more) = &more {
@@ -538,18 +575,7 @@ impl Ui {
         let list = gtk::ListView::new(Some(selection), Some(factory));
         list.add_css_class("queue-list");
         list.set_single_click_activate(false);
-        let u = self.clone();
-        list.connect_activate(move |l, p| {
-            if let Some(obj) = l
-                .model()
-                .and_then(|m| m.item(p))
-                .and_downcast::<glib::BoxedAnyObject>()
-            {
-                if let QueueRow::Track(index, _) = *obj.borrow::<QueueRow>() {
-                    u.play_index(index);
-                }
-            }
-        });
+        // Activate from the actual track row below its section header.
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)

@@ -17,6 +17,7 @@ const APPEARANCE: &[&str] = &[
     "interface_font",
     "compact",
     "motion_mode",
+    "progress_status",
     "shape",
     "slider",
     "accent",
@@ -464,6 +465,7 @@ impl Ui {
         let cover = settings["cover_style"].as_u64().unwrap_or_default();
         for (class, active) in [
             ("compact", settings["compact"].as_bool().unwrap_or(false)),
+            ("interface-google-sans", settings["interface_font"].as_u64().unwrap_or(0) == 0),
             ("expressive", settings["shape"].as_u64() == Some(1)),
             ("md-slider", progress == 3),
             ("progress-line", progress == 1),
@@ -497,6 +499,8 @@ impl Ui {
         let motion_mode = settings["motion_mode"].as_u64().unwrap_or(1).min(2) as u32;
         self.motion_mode.set(motion_mode);
         motion::apply(&self.window.clone().upcast(), motion_mode);
+        self.status_level.set(settings["progress_status"].as_u64().unwrap_or(2).min(2) as u32);
+        self.update_status_visibility();
         let framed = settings["system_window_frame"].as_bool().unwrap_or(false);
         self.window.set_decorated(framed);
         let close = self
@@ -603,39 +607,17 @@ impl Ui {
             |index| json!(index),
             changes,
         );
-        let motion_sample = vbox(6);
-        motion_sample.set_halign(gtk::Align::Start);
-        motion_sample.set_width_request(260);
-        let stack = gtk::Stack::new();
-        stack.set_widget_name("motion-preview-pages");
-        for (name, icon, title) in [
-            ("albums", "folder-music-symbolic", "Альбомы"),
-            ("artists", "system-users-symbolic", "Исполнители"),
-        ] {
-            let panel = hbox(10);
-            panel.add_css_class("motion-sample-panel");
-            panel.append(&symbol(icon));
-            panel.append(&label(title, "settings-row-title"));
-            stack.add_named(&panel, Some(name));
-        }
-        motion_sample.append(&motion::surface(&stack));
-        let replay = button("Показать переход", None, "tonal");
-        replay.set_widget_name("motion-preview-replay");
-        replay.set_halign(gtk::Align::Start);
-        let u = Rc::downgrade(self);
-        replay.connect_clicked(move |_| {
-            let page = if stack.visible_child_name().as_deref() == Some("albums") {
-                "artists"
-            } else {
-                "albums"
-            };
-            stack.set_visible_child_name(page);
-            if let Some(u) = u.upgrade() {
-                motion::page(&stack, u.motion_mode.get());
-            }
-        });
-        motion_sample.append(&replay);
-        append_preview(&interface, "Предпросмотр анимации", &motion_sample);
+        self.motion_preview(&interface);
+        self.choice(
+            &interface,
+            "Статус в правом нижнем углу",
+            "Сообщения о ходе операций и их результате.",
+            "progress_status",
+            &["Скрыт", "Только ошибки", "Все сообщения"],
+            pref_index("progress_status", 2, 3),
+            |index| json!(index),
+            changes,
+        );
         self.toggle(
             &interface,
             "Плотные списки",
@@ -774,6 +756,83 @@ impl Ui {
                 u.update_panels();
             },
         );
+    }
+
+    fn motion_preview(self: &Rc<Self>, group: &gtk::Box) {
+        let sample = vbox(8);
+        sample.set_halign(gtk::Align::Start);
+        sample.set_width_request(280);
+        let pages = gtk::Stack::new();
+        let overview = hbox(8);
+        overview.set_valign(gtk::Align::Center);
+        let entry = hbox(8);
+        entry.add_css_class("motion-sample-panel");
+        entry.append(&symbol("folder-music-symbolic"));
+        entry.append(&label("Альбом", "settings-row-title"));
+        overview.append(&entry);
+        let album = hbox(12);
+        album.add_css_class("motion-sample-panel");
+        album.append(&symbol("folder-music-symbolic"));
+        let captions = vbox(2);
+        captions.append(&label("Альбом", "settings-row-title"));
+        captions.append(&label("Трек · 3:24", "small"));
+        album.append(&captions);
+        pages.add_named(&overview, Some("overview"));
+        pages.add_named(&album, Some("album"));
+        let stage = motion::Stage::wrap(&pages);
+        stage.set_widget_name("motion-preview-stage");
+        sample.append(&stage);
+
+        let actions = hbox(8);
+        actions.set_widget_name("motion-preview-pages");
+        actions.add_css_class("player");
+        actions.add_css_class("player-preview");
+        let play = icon_button("media-playback-start-symbolic", "Воспроизвести", "primary large-play");
+        let face = material::TransportFace::new(&play);
+        let shuffle = gtk::ToggleButton::new();
+        material::transport_mode_icon(shuffle.upcast_ref(), "media-playlist-shuffle-symbolic");
+        set_action_label(shuffle.upcast_ref(), "Перемешивание");
+        let toggle = |play: &gtk::Button, face: &material::TransportFace, playing| {
+            if playing {
+                play.add_css_class("transport-playing");
+            } else {
+                play.remove_css_class("transport-playing");
+            }
+            face.update(playing, false);
+            set_action_label(play, if playing { "Пауза" } else { "Воспроизвести" });
+        };
+        let face = Rc::new(face);
+        let action_face = face.clone();
+        play.connect_clicked(move |play| {
+            toggle(play, &action_face, !play.has_css_class("transport-playing"));
+        });
+        actions.append(&play);
+        actions.append(&shuffle);
+        sample.append(&motion::surface(&actions));
+
+        let replay = button("Показать переход", None, "tonal");
+        replay.set_widget_name("motion-preview-replay");
+        replay.set_halign(gtk::Align::Start);
+        let ui = Rc::downgrade(self);
+        let origin = RefCell::new(None::<motion::Origin>);
+        replay.connect_clicked(move |_| {
+            let Some(ui) = ui.upgrade() else { return };
+            let mode = ui.motion_mode.get();
+            let opening = pages.visible_child_name().as_deref() == Some("overview");
+            if opening {
+                origin.replace(if motion::container_enabled(mode) { stage.origin(&entry) } else { None });
+            }
+            let transition = origin.borrow().clone().map_or(motion::Transition::Section, |origin| {
+                motion::Transition::Container(origin, !opening)
+            });
+            stage.transition(transition, mode);
+            pages.set_visible_child_name(if opening { "album" } else { "overview" });
+            toggle(&play, &face, opening);
+            shuffle.set_active(opening);
+            motion::page(&actions, mode);
+        });
+        sample.append(&replay);
+        append_preview(group, "Предпросмотр анимации", &sample);
     }
 
     fn palette_settings(self: &Rc<Self>, colors: &gtk::Box) {
@@ -1298,6 +1357,18 @@ impl Ui {
     }
 
     fn playback_settings(self: &Rc<Self>, page: &gtk::Box) {
+        let reader = group(page, "О треке");
+        self.choice(
+            &reader,
+            "При смене играющего трека",
+            "Поведение открытого окна «О треке».",
+            "track_reader_follow",
+            &["Оставить открытый трек", "Предложить перейти", "Открывать текущий трек"],
+            pref_index("track_reader_follow", 1, 3),
+            |index| json!(index),
+            |_| {},
+        );
+
         let queue = group(page, "Очередь");
         let limit = gtk::SpinButton::with_range(1., MAX_QUEUE_DISPLAY_LIMIT as f64, 1.);
         limit.set_widget_name("pref-queue_display_limit");
@@ -1450,6 +1521,7 @@ impl Ui {
                 "keep_paused_on_skip",
                 "prevent_queue_duplicates",
                 "queue_display_limit",
+                "track_reader_follow",
                 "seek_step",
             ],
             |u| {

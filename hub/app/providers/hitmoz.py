@@ -641,6 +641,7 @@ class HitmozProvider:
             options=d["options"],
             artist_id=d["artist_id"],
             size_mb=d["size_mb"],
+            audio_ext="mp3" if d["download_url"] else None,
         )
         update: dict = {"enriched": True, "extra": extra, "page_url": abs_url(f"/song/{c.provider_id}", base)}
         if d["explicit"] is not None:

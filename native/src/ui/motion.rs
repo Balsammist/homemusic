@@ -12,6 +12,10 @@ pub(super) fn enabled(mode: u32) -> bool {
     mode != 0 && gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations())
 }
 
+pub(super) fn container_enabled(mode: u32) -> bool {
+    mode == 2 && enabled(mode)
+}
+
 pub(super) fn apply(window: &gtk::Window, mode: u32) {
     let mode = mode.min(2);
     if let Some(settings) = gtk::Settings::default() {
@@ -200,6 +204,7 @@ struct Passage {
     previous: gtk::gsk::RenderNode,
     pattern: Transition,
     progress: f32,
+    duration_us: f32,
 }
 
 mod stage {
@@ -482,9 +487,25 @@ impl Stage {
         }
         if !enabled(mode) || !self.is_mapped() {
             imp.active.take();
+            imp.origin.set(None);
+            imp.bounds.set(None);
             self.queue_draw();
             return;
         }
+        let pattern = match pattern {
+            Transition::Container(_, true) if mode != 2 => Transition::History(-1),
+            Transition::Container(..) if mode != 2 => Transition::Section,
+            pattern => pattern,
+        };
+        let duration_us = match pattern {
+            Transition::Content => 170_000.,
+            Transition::Lateral(_) => 240_000.,
+            Transition::Home => 380_000.,
+            Transition::Container(_, true) => 280_000.,
+            Transition::Container(..) => 360_000.,
+            _ if mode == 2 => 300_000.,
+            _ => 220_000.,
+        };
         let previous = imp
             .active
             .borrow()
@@ -503,6 +524,7 @@ impl Stage {
             previous,
             pattern,
             progress: 0.,
+            duration_us,
         }));
         imp.frame_gaps.borrow_mut().clear();
         imp.bounds.set(None);
@@ -522,19 +544,10 @@ impl Stage {
                 imp.running.set(false);
                 return glib::ControlFlow::Break;
             };
-            let duration = match passage.pattern {
-                Transition::Content => 170_000.,
-                Transition::Lateral(_) => 240_000.,
-                Transition::Home => 380_000.,
-                Transition::Container(_, true) => 280_000.,
-                Transition::Container(..) => 360_000.,
-                _ if mode == 2 => 300_000.,
-                _ => 220_000.,
-            };
             if delta > 0 && crate::config::test() {
                 imp.frame_gaps.borrow_mut().push(delta);
             }
-            passage.progress += delta as f32 / duration;
+            passage.progress += delta as f32 / passage.duration_us;
             stage.queue_draw();
             if passage.progress >= 1. || !enabled(mode) || !stage.is_mapped() {
                 *active = None;

@@ -703,6 +703,12 @@ class YtdlpProvider:
             "year": full.year or c.year,
             "extra": {**c.extra, **full.extra, "source": c.extra.get("source", full.extra.get("source"))},
         }
+        if audio := listen_format(info):
+            update["bitrate_kbps"] = round(audio["abr"]) if audio.get("abr") else update["bitrate_kbps"]
+            update["extra"]["audio_ext"] = audio.get("ext")
+            update["extra"]["size_bytes"] = audio.get("filesize")
+            if audio.get("filesize") is None:
+                update["extra"]["size_estimate_bytes"] = audio.get("filesize_approx")
         # real music metadata (artist/track fields) beats names guessed from the channel/title
         if info.get("track") or info.get("artists") or info.get("artist"):
             update["artist"] = full.artist

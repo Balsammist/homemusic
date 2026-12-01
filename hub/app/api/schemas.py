@@ -392,6 +392,11 @@ class ListenOut(BaseModel):
     bitrate_kbps: int | None = None
     page_url: str | None = None
     nd_song_id: str | None = None  # "library": the Navidrome song (♥, the app's player)
+    source_ref: str | None = None  # exact provider audio / library identity for selection
+    codec: str | None = None
+    format: str | None = None
+    size_bytes: int | None = None
+    downloaded: bool = False  # permanent Hub library file, never a stream cache
     stream_url: str  # audio with Range support, same session cookie
 
 

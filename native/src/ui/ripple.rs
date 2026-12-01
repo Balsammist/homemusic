@@ -241,16 +241,26 @@ fn press_target(
         if target.is::<gtk::Range>() || target.has_css_class("audio-control") {
             return None;
         }
+        if target.has_css_class("queue-section")
+            || (target.css_name() == "row"
+                && target.parent().is_some_and(|p| p.has_css_class("queue-list")))
+        {
+            return None;
+        }
         if target.is::<gtk::Button>()
             || target.is::<gtk::Switch>()
             || target.is::<gtk::CheckButton>()
             || target.css_name() == "row"
             || target.has_css_class("artist-track")
+            || target.has_css_class("queue-row")
             || target.has_css_class("media-link")
             || target.has_css_class("artwork-link")
             || target.has_css_class("seek-lyric")
         {
-            return Some((target.clone(), overlay.compute_point(&target, &point)?));
+            let point = overlay.compute_point(&target, &point)?;
+            if super::search::click_inside(&target, point.x().into(), point.y().into()) {
+                return Some((target, point));
+            }
         }
         target = target.parent()?;
     }
@@ -275,6 +285,7 @@ fn corner_radius(target: &gtk::Widget) -> f64 {
     } else if target.css_name() == "row"
         || [
             "queue-track",
+            "queue-row",
             "artist-track",
             "library-item",
             "now-action",

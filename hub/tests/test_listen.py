@@ -116,6 +116,7 @@ async def test_listen_picks_the_ranked_file_and_streams_ranges(env):
     out = r.json()
     assert out["kind"] == "full" and out["provider"] == "hitmoz" and out["page_url"] == "https://hitmoz.test/song/1"
     assert out["title"] == "Группа крови" and out["duration_s"] == 245
+    assert out["source_ref"] == "file:hitmoz:1" and out["bitrate_kbps"] == 320 and not out["downloaded"]
     assert out["stream_url"] == "/api/listen/stream?ref=dz%3A100"
 
     r = await c.get(out["stream_url"], headers={"Range": "bytes=100-199"})
@@ -640,7 +641,8 @@ async def test_library_song_of_a_mix_plays_its_file(env):
     f.write_bytes(AUDIO)
     async with session_scope() as s:
         s.add(Track(uid="u2", path=rel, artist="Кино", title="Закрой за мной дверь", duration_s=260,
-                    nd_song_id="nd9", fingerprint=fingerprint("Кино", "Закрой за мной дверь")))
+                    nd_song_id="nd9", fingerprint=fingerprint("Кино", "Закрой за мной дверь"),
+                    source="hitmoz", codec="mp3", bitrate_kbps=320))
     c = env["client"]
     r = await c.get("/api/listen", params={"ref": "nd:nd9"})
     assert r.status_code == 200, r.text
@@ -650,6 +652,11 @@ async def test_library_song_of_a_mix_plays_its_file(env):
     r = await c.get(r.json()["stream_url"], headers={"Range": "bytes=0-9"})
     assert r.status_code == 206 and r.content == AUDIO[:10]
     assert (await c.get("/api/listen", params={"ref": "nd:gone"})).status_code == 404
+    metadata = await c.get("/api/listen/source-info", params={"ref": "nd:nd9"})
+    assert metadata.status_code == 200 and metadata.json() == out
+    assert out["source_ref"] == "nd:nd9" and out["downloaded"] and out["provider"] == "hitmoz"
+    assert out["bitrate_kbps"] == 320 and out["codec"] == "mp3" and out["size_bytes"] == len(AUDIO)
+    assert (await c.get("/api/listen/source-info", params={"ref": "dz:100"})).status_code == 400
 
 
 async def search_files(c, group: str | None = "sources") -> list[dict]:
@@ -770,6 +777,8 @@ async def test_file_listened_to_is_downloaded_by_its_ref(env):
     assert r.json()["queued"] == 1
     items = (await c.get("/api/downloads")).json()
     assert [(i["track_ref"], i["chosen"]["page_url"]) for i in items] == [("file:hitmoz:1", "https://hitmoz.test/song/1")]
+    assert (await c.get("/api/downloads", params={"track_ref": "file:hitmoz:1"})).json() == items
+    assert (await c.get("/api/downloads", params={"track_ref": "file:hitmoz:2"})).json() == []
     # ♥ on it then joins that download
     r = await c.post("/api/downloads", json={"track_refs": ["file:hitmoz:1"], "star": True})
     assert r.status_code == 200, r.text

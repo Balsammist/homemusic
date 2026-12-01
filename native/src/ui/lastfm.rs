@@ -28,6 +28,9 @@ pub(super) struct Entry {
     pub(super) url: String,
     pub(super) summary: Option<String>,
     pub(super) stats: Option<Stats>,
+    pub(super) duration_s: Option<f64>,
+    pub(super) tags: Vec<String>,
+    pub(super) published: Option<String>,
 }
 
 pub(super) fn key() -> Option<String> {
@@ -102,6 +105,12 @@ fn parse(value: &Value, entity: &str, name: &str, artist: &str) -> Option<Entry>
         url,
         summary,
         stats,
+        duration_s: (entity == "track").then(|| count(&value["duration"])).flatten()
+            .filter(|ms| *ms > 0).map(|ms| ms as f64 / 1000.),
+        tags: value["toptags"]["tag"].as_array().into_iter().flatten()
+            .filter_map(|tag| tag["name"].as_str()).take(6).map(str::to_owned).collect(),
+        published: value["wiki"]["published"].as_str().filter(|date| !date.trim().is_empty())
+            .map(str::to_owned),
     })
 }
 

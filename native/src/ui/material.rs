@@ -104,6 +104,21 @@ pub(super) struct TransportFace {
     stack: gtk::Stack,
 }
 
+pub(super) fn transport_mode_icon(button: &gtk::Button, name: &str) -> gtk::Label {
+    let content = vbox(1);
+    content.set_valign(gtk::Align::Center);
+    let icon = symbol(name);
+    let dot = hbox(0);
+    dot.set_halign(gtk::Align::Center);
+    dot.add_css_class("transport-mode-dot");
+    content.append(&icon);
+    content.append(&dot);
+    button.add_css_class("flat");
+    button.add_css_class("transport-mode");
+    button.set_child(Some(&content));
+    icon
+}
+
 impl TransportFace {
     pub(super) fn new(button: &gtk::Button) -> Self {
         let stack = gtk::Stack::new();
@@ -112,7 +127,10 @@ impl TransportFace {
         stack.set_can_target(false);
         stack.add_named(&symbol("media-playback-start-symbolic"), Some("play"));
         stack.add_named(&symbol("media-playback-pause-symbolic"), Some("pause"));
-        let indicator = loading_indicator(24);
+        let indicator = loading_indicator(28);
+        indicator.set_widget_name("player-loading-indicator");
+        indicator.set_halign(gtk::Align::Center);
+        indicator.set_valign(gtk::Align::Center);
         stack.add_named(&indicator, Some("loading"));
         stack.set_visible_child_name("play");
         button.set_child(Some(&stack));
@@ -154,12 +172,21 @@ pub(super) fn loading_indicator(size: i32) -> gtk::DrawingArea {
             seconds,
         );
     });
+    let tick = Rc::new(RefCell::new(None::<gtk::TickCallbackId>));
+    let active = tick.clone();
     indicator.connect_map(move |widget| {
         let elapsed = elapsed.clone();
         elapsed.set(0.);
+        widget.queue_draw();
+        if !widget.settings().is_gtk_enable_animations() {
+            return;
+        }
         let origin = Cell::new(None);
-        widget.add_tick_callback(move |widget, clock| {
-            if !widget.is_mapped() || !widget.settings().is_gtk_enable_animations() {
+        let current = active.clone();
+        *active.borrow_mut() = Some(widget.add_tick_callback(move |widget, clock| {
+            if !widget.settings().is_gtk_enable_animations() {
+                current.borrow_mut().take();
+                widget.queue_draw();
                 return glib::ControlFlow::Break;
             }
             let now = clock.frame_time();
@@ -168,7 +195,12 @@ pub(super) fn loading_indicator(size: i32) -> gtk::DrawingArea {
             elapsed.set((now - start) as f64 / 1_000_000.);
             widget.queue_draw();
             glib::ControlFlow::Continue
-        });
+        }));
+    });
+    indicator.connect_unmap(move |_| {
+        if let Some(tick) = tick.borrow_mut().take() {
+            tick.remove();
+        }
     });
     indicator
 }
@@ -222,11 +254,20 @@ fn draw_loading_indicator(
             }
         }
     }
+    let center = [(bounds[0] + bounds[2]) / 2., (bounds[1] + bounds[3]) / 2.];
+    // Rotation preserves the distance to the center. A cubic remains
+    // inside the hull of its control points, leaving space at every angle.
+    let radius = curves.iter().flat_map(|pair| {
+        (0..8).step_by(2).map(move |i| {
+            (interpolate(pair, i) - center[0]).hypot(interpolate(pair, i + 1) - center[1])
+        })
+    }).fold(0., f64::max);
+    let size = width.min(height);
+    let scale = (shapes.scale * 0.85 * size / 24.).min((size / 2. - 1.) / radius);
     cr.translate(width / 2., height / 2.);
     cr.rotate(TAU * ((step.floor() + spring) / 4. + elapsed / 4.666));
-    let scale = shapes.scale * 0.85 * width.min(height) / 24.;
     cr.scale(scale, scale);
-    cr.translate(-(bounds[0] + bounds[2]) / 2., -(bounds[1] + bounds[3]) / 2.);
+    cr.translate(-center[0], -center[1]);
     if let Some(pair) = curves.first() {
         cr.move_to(interpolate(pair, 0), interpolate(pair, 1));
     }

@@ -151,6 +151,9 @@ impl Ui {
                     let mut cache = u.cache.borrow_mut();
                     cache.retain(|(key, _)| key != &route);
                     cache.push_back((route.clone(), json!({"tracks":top})));
+                    while cache.len() > 6 {
+                        cache.pop_front();
+                    }
                 }
                 u.navigate(&route, false);
             });

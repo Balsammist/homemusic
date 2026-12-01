@@ -77,13 +77,16 @@ def uploaded_in_time(c: Candidate, cutoffs: dict[str, date]) -> bool:
     return before is None or c.upload_date is None or c.upload_date < before
 
 
-def rank_candidates(q: TrackQuery, cands: list[Candidate], cfg: MatchingCfg) -> list[Candidate]:
+def rank_candidates(
+    q: TrackQuery, cands: list[Candidate], cfg: MatchingCfg, *,
+    automatic: bool = False, allow_missing_duration: bool = False,
+) -> list[Candidate]:
     """Score, hard-filter and sort candidates; returns scored copies, best first.
 
     Filters: artist similarity >= cfg.artist_min_ratio; duration within cfg.duration_tolerance_s (when both known);
     cfg.reject_words present in the candidate but not requested by the query.
-    Sort: score in 0.05 buckets desc -> explicit (clean if q.explicit is False) -> bitrate >= 320 -> upload date
-    (before cfg.original_before first, then unknown, then newer; earlier first within a group) -> original order.
+    Automatic picks also require a confident title and compatible version, duration and explicitness.
+    Within the same match and explicitness tier, known bitrates sort highest first.
     """
     q_version = q.version or normalize_title(q.title).version
     q_kind = version_kind(q_version)
@@ -107,6 +110,20 @@ def rank_candidates(q: TrackQuery, cands: list[Candidate], cfg: MatchingCfg) -> 
         )
         if bd.artist < cfg.artist_min_ratio:
             continue
+        if automatic:
+            if bd.title < cfg.auto_threshold or (q.duration_s and not c.duration_s and not allow_missing_duration):
+                continue
+            versions = (
+                normalize_title(c.title).version,
+                c.extra.get("version"),
+                normalize_title(c.extra.get("original_title")).version,
+            )
+            kinds = {kind for v in versions if (kind := version_kind(v)) is not None}
+            if kinds != ({q_kind} if q_kind else set()):
+                continue
+            explicit = _explicit(c)
+            if q.explicit is not None and explicit is not None and explicit != q.explicit:
+                continue
         kept.append((_sort_key(q, c, bd.total, idx, cfg), c.model_copy(update={"score": bd.total}, deep=True)))
     kept.sort(key=lambda kc: kc[0])
     return [c for _, c in kept]
@@ -118,7 +135,7 @@ def _sort_key(q: TrackQuery, c: Candidate, total: float, idx: int, cfg: Matching
     order = (False, None, True) if q.explicit is False else (True, None, False)
     exp_rank = order.index(explicit)
     br = c.bitrate_kbps
-    br_rank = 1 if br is None else 0 if br >= 320 else 2
+    br_rank = -(br or 0)
     d: date | None = c.upload_date
     if d is None:
         up = (1, 0)

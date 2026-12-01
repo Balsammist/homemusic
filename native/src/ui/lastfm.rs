@@ -53,11 +53,14 @@ pub(super) fn lookup(
     kind: &str,
     name: &str,
     artist: &str,
+    language: &str,
 ) -> Option<Entry> {
     let entity = if kind == "song" { "track" } else { kind };
     let mut request = agent
         .get("https://ws.audioscrobbler.com/2.0/")
         .header("User-Agent", super::CLIENT)
+        .header("Accept-Language", language)
+        .query("lang", language)
         .query("api_key", key)
         .query("format", "json")
         .query("method", format!("{entity}.getInfo"))
@@ -148,7 +151,11 @@ fn plain_summary(summary: &str) -> String {
             remaining = trailing;
             break;
         };
-        if element.starts_with("<a ") && rest.starts_with("Read more on Last.fm</a>") {
+        if element.starts_with("<a ")
+            && (rest.starts_with("Read more on Last.fm</a>")
+                || rest.starts_with("Подробнее на Last.fm</a>")
+                || rest.starts_with("Читать на Last.fm</a>"))
+        {
             remaining = "";
             break;
         }

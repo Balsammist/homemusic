@@ -318,6 +318,7 @@ dropdown > button { color: @hm_on_surface; }
   background-color: @hm_surface_container_high;
   border-radius: 20px;
 }
+.now-actions button.now-source-action { padding-left: 8px; padding-right: 8px; }
 .now-actions button.now-action:hover { color: @hm_primary; }
 .now-actions button.now-action:active { background-color: @hm_secondary_container; color: @hm_on_secondary_container; }
 .player button#volume-mute { min-width: 40px; min-height: 40px; }

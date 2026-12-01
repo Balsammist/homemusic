@@ -188,6 +188,7 @@ pub(super) struct Origin {
     bounds: graphene::Rect,
     content: Option<gtk::gsk::RenderNode>,
     radius: f32,
+    scale_detail: bool,
 }
 
 #[derive(Clone)]
@@ -382,7 +383,12 @@ impl Stage {
         passage: &Passage, origin: &Origin, reverse: bool,
     ) {
         let area = self.visible_area();
-        let spatial = 1. - (1. - passage.progress).powi(3);
+        let progress = passage.progress.clamp(0., 1.);
+        let spatial = if origin.scale_detail {
+            progress * progress * (3. - 2. * progress)
+        } else {
+            1. - (1. - progress).powi(3)
+        };
         let amount = if reverse { 1. - spatial } else { spatial };
         let mix = |start: f32, end: f32| start + (end - start) * amount;
         let bounds = graphene::Rect::new(
@@ -402,9 +408,26 @@ impl Stage {
         snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(bounds, corner));
         let background = self.surface_color();
         snapshot.append_color(&background, &bounds);
-        let reveal = ((amount - 0.13) / 0.53).clamp(0., 1.);
+        let reveal = if origin.scale_detail {
+            ((amount - 0.04) / 0.34).clamp(0., 1.)
+        } else {
+            ((amount - 0.13) / 0.53).clamp(0., 1.)
+        };
         if reveal > 0. {
-            snapshot.append_node(detail);
+            if origin.scale_detail && area.width() > 0. && area.height() > 0. {
+                // Keep the entire outgoing page inside the moving bounds.
+                let scale = (bounds.width() / area.width()).min(bounds.height() / area.height());
+                let x = bounds.x() + (bounds.width() - area.width() * scale) * 0.5;
+                let y = bounds.y() + (bounds.height() - area.height() * scale) * 0.5;
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(x, y));
+                snapshot.scale(scale, scale);
+                snapshot.translate(&graphene::Point::new(-area.x(), -area.y()));
+                snapshot.append_node(detail);
+                snapshot.restore();
+            } else {
+                snapshot.append_node(detail);
+            }
             if reveal < 1. {
                 let mut veil = background;
                 veil.set_alpha(1. - reveal);
@@ -489,6 +512,7 @@ impl Stage {
         Some(Origin {
             bounds,
             content: snapshot.to_node(),
+            scale_detail: widget.widget_name() == "home-button",
             radius: if widget.has_css_class("album-tile") {
                 16.
             } else {
@@ -531,15 +555,14 @@ impl Stage {
             Transition::Content => 170_000.,
             Transition::Lateral(_) => 240_000.,
             Transition::Home => 380_000.,
+            Transition::Container(ref origin, _) if origin.scale_detail => 400_000.,
             Transition::Container(_, true) => 280_000.,
             Transition::Container(..) => 360_000.,
             _ => 300_000.,
         };
-        let previous = imp
-            .active
-            .borrow()
-            .as_ref()
-            .filter(|passage| passage.progress < 0.22)
+        let closing_home = matches!(&pattern, Transition::Container(origin, true) if origin.scale_detail);
+        let previous = imp.active.borrow().as_ref()
+            .filter(|passage| !closing_home && passage.progress < 0.22)
             .map(|passage| passage.previous.clone())
             .or_else(|| imp.last.borrow().clone());
         let Some(previous) = previous else {

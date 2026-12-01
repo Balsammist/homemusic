@@ -1952,7 +1952,7 @@ pub(super) fn lastfm_track_duration(track: &Track) -> Option<f64> {
     if crate::config::test() {
         return None;
     }
-    lastfm::lookup(&external_agent(), &key, "song", &track.title, &track.artist)?.duration_s
+    lastfm::lookup(&external_agent(), &key, "song", &track.title, &track.artist, "ru")?.duration_s
 }
 
 fn fetch_info(agent: &ureq::Agent, track: &Track) -> Result<Info, String> {
@@ -1981,7 +1981,15 @@ fn lastfm_recording(agent: &ureq::Agent, key: Option<&str>, track: &Track) -> Op
     if track.title.trim().is_empty() || track.artist.trim().is_empty() {
         return None;
     }
-    lastfm::lookup(agent, key?, "song", &track.title, &track.artist)
+    lastfm::lookup(agent, key?, "song", &track.title, &track.artist, "ru")
+}
+
+fn russian_summary(text: &str) -> bool {
+    let (letters, cyrillic) = text.chars().filter(|ch| ch.is_alphabetic())
+        .fold((0, 0), |(letters, cyrillic), ch| {
+            (letters + 1, cyrillic + usize::from(matches!(ch, 'А'..='я' | 'Ё' | 'ё')))
+        });
+    cyrillic >= 4 && cyrillic * 3 >= letters
 }
 
 fn fetch_info_with_recording(agent: &ureq::Agent, track: &Track, key: Option<&str>,
@@ -2002,19 +2010,27 @@ fn fetch_info_with_recording(agent: &ureq::Agent, track: &Track, key: Option<&st
         tags.clone_from(&info.tags);
         published.clone_from(&info.published);
     }
-    if key.is_none() && let Some(saved) = saved {
-        return Ok(saved);
-    }
     // Cache English search results used to resolve translated Russian titles. They can
     // only be displayed after all three Russian stages have been exhausted.
     let mut english = std::collections::HashMap::new();
     let allow_english = crate::config::preference("wiki_english").as_bool().unwrap_or(true);
-    for (language, name, kind) in article_attempts(track) {
+    let attempts = article_attempts(track);
+    let (mut saved_ru, saved) = saved.map_or((None, None), |info| {
+        if russian_summary(&info.text) { (Some(info), None) } else { (None, Some(info)) }
+    });
+    let mut deferred_lastfm = Vec::new();
+    for &(language, name, kind) in &attempts {
+        if language == "en" && let Some(mut cached) = saved_ru.take() {
+            cached.stats = stats;
+            cached.tags = tags;
+            cached.published = published;
+            return Ok(cached);
+        }
         if language == "lastfm" {
             let entry = if kind == "song" {
                 recording.take()
             } else {
-                key.and_then(|key| lastfm::lookup(agent, key, kind, name, &track.artist))
+                key.and_then(|key| lastfm::lookup(agent, key, kind, name, &track.artist, "ru"))
             };
             if let Some(entry) = entry {
                 if !is_recording {
@@ -2025,6 +2041,10 @@ fn fetch_info_with_recording(agent: &ureq::Agent, track: &Track, key: Option<&st
                     published = published.or(entry.published);
                 }
                 if let Some(summary) = entry.summary {
+                    if !russian_summary(&summary) {
+                        deferred_lastfm.push((kind, entry.title, entry.url, summary));
+                        continue;
+                    }
                     let label = article_label(kind);
                     return Ok(Info {
                         text: format!("{label}: {}\n\n{summary}", entry.title),
@@ -2095,7 +2115,30 @@ fn fetch_info_with_recording(agent: &ureq::Agent, track: &Track, key: Option<&st
             english.insert(kind, pages);
         }
     }
-    if let Some(mut saved) = saved {
+    if allow_english && let Some(key) = key {
+        for &(language, name, kind) in &attempts {
+            if language != "lastfm" {
+                continue;
+            }
+            let candidate = deferred_lastfm.iter().find(|candidate| candidate.0 == kind).cloned()
+                .or_else(|| {
+                    let entry = lastfm::lookup(agent, key, kind, name, &track.artist, "en")?;
+                    Some((kind, entry.title, entry.url, entry.summary?))
+                });
+            if let Some((kind, title, url, summary)) = candidate {
+                let label = article_label(kind);
+                return Ok(Info {
+                    text: format!("{label}: {title}\n\n{summary}"),
+                    source: Some((title, url)),
+                    stats,
+                    image: None,
+                    tags,
+                    published,
+                });
+            }
+        }
+    }
+    if let Some(mut saved) = saved_ru.or(saved.filter(|_| allow_english)) {
         saved.stats = if allow_cached_stats { stats.or(saved.stats) } else { stats };
         if !tags.is_empty() || !allow_cached_stats {
             saved.tags = tags;
@@ -2363,6 +2406,12 @@ mod tests {
     }
 
     #[test]
+    fn russian_lastfm_prose_can_include_an_english_track_title() {
+        assert!(russian_summary("Creep — дебютный сингл британской группы Radiohead."));
+        assert!(!russian_summary("Zemfira (Земфира) is a singer and songwriter."));
+    }
+
+    #[test]
     fn descriptions_try_lastfm_and_russian_by_scope_before_english() {
         let track = Track {
             title: "Hello".into(),
@@ -2593,6 +2642,18 @@ mod live_proxy_checks {
         assert!(stats.plays.is_some_and(|count| count > 0));
         assert!(stats.listeners.is_some_and(|count| count > 0));
         assert!(!entry.tags.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the authorized local proxy and configured Last.fm key"]
+    fn live_lastfm_requests_russian_summary_for_track_album_and_artist() {
+        let key = lastfm::key().expect("configured Last.fm API key");
+        let agent = external_agent();
+        for (kind, name) in [("song", "Creep"), ("album", "OK Computer"), ("artist", "Radiohead")] {
+            let entry = lastfm::lookup(&agent, &key, kind, name, "Radiohead", "ru")
+                .expect("Last.fm returned the requested entity");
+            assert!(entry.summary.as_deref().is_some_and(russian_summary), "{kind}");
+        }
     }
 
     #[test]

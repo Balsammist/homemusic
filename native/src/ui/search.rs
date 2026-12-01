@@ -52,7 +52,7 @@ impl Ui {
         track: impl Fn() -> Option<Track> + 'static,
     ) -> gtk::Box {
         let track: Rc<dyn Fn() -> Option<Track>> = Rc::new(track);
-        let row = hbox(4);
+        let row = layout::priority_line(4);
         row.set_hexpand(true);
         row.set_widget_name("track-metadata");
         for (i, text) in ["", "·", ""].iter().enumerate() {

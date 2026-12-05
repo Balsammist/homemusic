@@ -64,6 +64,11 @@ impl Ui {
             if let Some(ui) = weak.upgrade() {
                 start.set(Some((x, ui.resolve.get())));
                 ui.seek.grab_focus();
+                if material::is_wavy(material::Bar::Progress) {
+                    ui.timeline.preview.set(Some(ui.seek_coordinate(x)));
+                    ui.timeline.tween.set(None);
+                    ui.show_timeline();
+                }
             }
         });
         let weak = Rc::downgrade(self);
@@ -101,7 +106,8 @@ impl Ui {
     }
 
     fn seek_coordinate(&self, x: f64) -> f64 {
-        material::fraction(&self.timeline.canvas, &self.seek, x) * self.timeline.duration.get()
+        material::fraction(&self.timeline.canvas, &self.seek, x, material::Bar::Progress)
+            * self.timeline.duration.get()
     }
 
     pub(super) fn seek_to(self: &Rc<Self>, position: f64) -> bool {
@@ -160,7 +166,12 @@ impl Ui {
         let timeline = &self.timeline;
         let idle = self.player.flag("idle-active");
         let playing = !idle && !self.player.flag("pause");
-        let wave_animating = material::repaint_wave(self, playing, glib::monotonic_time());
+        let wave_animating = material::repaint_wave(
+            self,
+            playing && !self.player.loading(),
+            timeline.preview.get().is_some(),
+            glib::monotonic_time(),
+        );
         let confirmed = if idle || self.restore_position.get().is_some() {
             None
         } else {

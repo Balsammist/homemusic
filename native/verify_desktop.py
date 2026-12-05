@@ -758,26 +758,40 @@ def run(output):
             first.until(lambda s: not s['artist_visible'] and s['items'] == 6 and s['status'] == '')
             checks.append('current_list_filter_and_per_section_sort_and_view')
 
-            # Drive Play through its widget while the listen request is outstanding.
+            # A source that cannot be played yet shows the busy face and ignores clicks.
             prior_resolves = sum(r['path'] == '/api/listen' for r in requests)
             fixture.delays['/api/listen'] = 2
             started = time.monotonic()
             first.rpc('quick', kind='mix')
             pending = first.until(lambda s: s['resolving'] and 'Находим' in s['status'])
-            assert pending['transport_face'] == {'loading': True, 'playing_shape': True}, pending['transport_face']
+            assert pending['transport_face'] == {'loading': True, 'playing_shape': True, 'enabled': False}, pending['transport_face']
             pending = first.until(lambda s: s['player-loading-indicator'])
             bx, by, bw, bh = pending['play_button_rect']
             lx, ly, lw, lh = pending['player-loading-indicator']
             assert abs(lx + lw / 2 - bx - bw / 2) <= 1 and abs(ly + lh / 2 - by - bh / 2) <= 1
             assert lx > bx and ly > by and lx + lw < bx + bw and ly + lh < by + bh
             display.pointer(pending, pending['play_button_rect'], 0)
-            paused = first.until(lambda s: not s['resolving'] and s['paused'] and s['queue'] == 6)
-            assert paused['transport_face'] == {'loading': False, 'playing_shape': False}, paused['transport_face']
+            ready = first.until(lambda s: not s['resolving'] and s['playing'] and s['queue'] == 6
+                                and s['transport_face']['enabled'] and not s['transport_face']['loading'])
+            assert ready['transport_face']['playing_shape'], ready['transport_face']
             assert sum(r['path'] == '/api/listen' for r in requests) == prior_resolves + 1
             fixture.delays.clear()
+            ready = first.until(lambda s: s['play_button_rect'][2] >= 63)
+            if isinstance(display, NativeDisplay):
+                x, y, w, h = ready['play_button_rect']
+                display.start_hold(ready, x + w / 2, y + h / 2)
+                try:
+                    pressing = first.until(lambda s: s['play_button_rect'][2] >= w + 6)
+                    assert pressing['playing'] and not pressing['paused'], pressing['transport_face']
+                finally:
+                    display.end_hold()
+            else:
+                display.pointer(ready, ready['play_button_rect'], 0)
             first.assert_paused_stable()
-            checks.append('play_press_during_resolve_pauses_without_duplicate_request')
-            report['resolve_pause_seconds'] = round(time.monotonic() - started, 3)
+            paused = first.until(lambda s: s['play_button_rect'][2] <= 49)
+            assert paused['transport_face'] == {'loading': False, 'playing_shape': False, 'enabled': True}, paused['transport_face']
+            checks.append('play_disables_until_source_is_ready_and_grows_during_press')
+            report['resolve_and_pause_seconds'] = round(time.monotonic() - started, 3)
 
             fixture.fail('/fixture/audio.wav', True)
             first.rpc('quick', kind='mix')
@@ -1272,6 +1286,23 @@ def run(output):
             if was_paused:
                 first.rpc('toggle_play')
             first.until(lambda s: abs(s['bars']['phase'] - both['bars']['phase']) > .05)
+            paused = first.rpc('pause')
+            first.until(lambda s: s['bars']['wave_level'] == 0.)
+            assert first.rpc()['bars']['phase'] == paused['bars']['phase']
+            first.rpc('toggle_play')
+            resumed = first.until(lambda s: s['bars']['wave_level'] == 1.)
+            if isinstance(display, NativeDisplay):
+                x, y, w, h = resumed['timeline_rect']
+                display.start_hold(resumed, x + .42 * w, y + h / 2)
+                try:
+                    dragging = first.until(lambda s: s['bars']['handle_width'] == 2.
+                                           and s['bars']['wave_level'] == 0.)
+                    assert abs(dragging['timeline_fraction'] - .42) < .02, dragging
+                finally:
+                    display.end_hold()
+                first.until(lambda s: s['bars']['handle_width'] == 4.
+                            and s['bars']['wave_level'] == 1.)
+                checks.append('wave_flattens_during_pointer_seek_and_resumes_after_release')
             first.rpc('fixture_select_settings', widget='pref-wave_speed', index=0)
             frozen = first.rpc()['bars']['phase']
             time.sleep(.12)

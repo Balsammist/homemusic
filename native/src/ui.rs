@@ -181,7 +181,6 @@ struct Ui {
     top_bar: gtk::CenterBox,
     player_bar: gtk::Box,
     volume_control: gtk::Scale,
-    wave_frame: Cell<Option<i64>>,
     more_button: gtk::Button,
     more_offset: Cell<Option<u64>>,
     subtitle: gtk::Label,
@@ -1106,7 +1105,6 @@ pub fn build(app: &gtk::Application, present: bool) {
         top_bar: bar.clone(),
         player_bar: player_bar.clone(),
         volume_control: volume.clone(),
-        wave_frame: Cell::new(None),
         more_button,
         more_offset: Cell::new(None),
         subtitle,
@@ -1655,8 +1653,10 @@ pub fn build(app: &gtk::Application, present: bool) {
     }
     {
         let u = ui.clone();
-        ui.play_button.connect_clicked(move |_| {
-            u.toggle_play();
+        ui.play_button.connect_clicked(move |button| {
+            if button.is_sensitive() {
+                u.toggle_play();
+            }
         });
     }
     {
@@ -2912,13 +2912,13 @@ impl Ui {
             || !self.player.flag("idle-active") && !self.player.flag("pause"),
             |paused| !paused,
         );
-        let busy = self.resolving_pause.get().is_some()
-            || wave_pending
-            || self.player.loading();
+        let waiting_for_source = self.resolving_pause.get().is_some() || wave_pending;
+        let busy = waiting_for_source || self.player.loading();
         if !requested_play || busy {
             self.now_lyrics.set_playing(false);
         }
         self.play_face.update(requested_play, busy);
+        self.play_button.set_sensitive(!waiting_for_source);
         if requested_play {
             self.play_button.add_css_class("transport-playing");
         } else {
@@ -2931,6 +2931,7 @@ impl Ui {
         }
         let label = match (busy, requested_play) {
             _ if wave_pending => "Подбираем треки…",
+            _ if waiting_for_source => "Открываем аудио…",
             (true, true) => "Загрузка · Пауза",
             (true, false) => "Загрузка · Воспроизвести",
             (false, true) => "Пауза",
@@ -3020,6 +3021,7 @@ impl Ui {
             m.publish(self);
         }
         if self.current.borrow().is_none() {
+            self.update_play_control();
             return;
         }
         let time = self.player.number("time-pos").max(0.);
@@ -5024,6 +5026,7 @@ fn install_test_control(ui: &Rc<Ui>) {
             value["transport_face"] = json!({
                 "loading": u.play_button.has_css_class("buffering"),
                 "playing_shape": u.play_button.has_css_class("transport-playing"),
+                "enabled": u.play_button.is_sensitive(),
             });
             value["preview_motion"] = json!(settings::test_widget("motion-preview-pages").as_ref().map(motion::state));
             value["preview_container"] = settings::test_widget("motion-preview-stage")

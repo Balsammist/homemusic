@@ -2,6 +2,13 @@ use super::*;
 
 pub(super) const SEEK_INSET: f64 = 12.;
 pub(super) const SLIDER_HEIGHT: i32 = 44;
+// Geometry and motion reference: exteraGram v13.2.2 WavySeekBar.
+const WAVE_INSET: f64 = 2.;
+const WAVE_STROKE: f64 = 4.;
+const WAVE_HANDLE: f64 = 4.;
+const WAVE_AMPLITUDE: f64 = 3.;
+const WAVE_LENGTH: f64 = 40.;
+const WAVE_SPEED: f64 = 24.;
 
 pub(super) struct PanelFace {
     canvas: gtk::DrawingArea,
@@ -102,6 +109,10 @@ fn track_segment_outline(cr: &gtk::cairo::Context, left: f64, top: f64, right: f
 
 pub(super) struct TransportFace {
     stack: gtk::Stack,
+    icon: gtk::DrawingArea,
+    playing: Rc<Cell<bool>>,
+    progress: Rc<Cell<f64>>,
+    ticking: Rc<Cell<bool>>,
 }
 
 pub(super) fn transport_mode_icon(button: &gtk::Button, name: &str) -> gtk::Label {
@@ -122,33 +133,100 @@ pub(super) fn transport_mode_icon(button: &gtk::Button, name: &str) -> gtk::Labe
 impl TransportFace {
     pub(super) fn new(button: &gtk::Button) -> Self {
         let stack = gtk::Stack::new();
-        stack.set_transition_type(gtk::StackTransitionType::Crossfade);
-        stack.set_transition_duration(120);
         stack.set_can_target(false);
-        stack.add_named(&symbol("media-playback-start-symbolic"), Some("play"));
-        stack.add_named(&symbol("media-playback-pause-symbolic"), Some("pause"));
+        let icon = gtk::DrawingArea::new();
+        icon.set_content_width(28);
+        icon.set_content_height(28);
+        icon.set_accessible_role(gtk::AccessibleRole::Presentation);
+        let progress = Rc::new(Cell::new(0.));
+        let paint = progress.clone();
+        icon.set_draw_func(move |widget, cr, width, height| {
+            let color = widget.color();
+            cr.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(), color.alpha().into());
+            cr.translate(f64::from(width) / 2., f64::from(height) / 2.);
+            draw_play_pause(cr, paint.get());
+        });
+        stack.add_named(&icon, Some("icon"));
         let indicator = loading_indicator(28);
         indicator.set_widget_name("player-loading-indicator");
         indicator.set_halign(gtk::Align::Center);
         indicator.set_valign(gtk::Align::Center);
         stack.add_named(&indicator, Some("loading"));
-        stack.set_visible_child_name("play");
+        stack.set_visible_child_name("icon");
         button.set_child(Some(&stack));
-        Self { stack }
+        Self { stack, icon, playing: Rc::new(Cell::new(false)), progress, ticking: Rc::new(Cell::new(false)) }
     }
 
     pub(super) fn update(&self, playing: bool, loading: bool) {
-        let name = if loading {
-            "loading"
-        } else if playing {
-            "pause"
-        } else {
-            "play"
-        };
-        if self.stack.visible_child_name().as_deref() != Some(name) {
+        let name = if loading { "loading" } else { "icon" };
+        let previous_child = self.stack.visible_child_name();
+        if previous_child.as_deref() != Some(name) {
             self.stack.set_visible_child_name(name);
         }
+        let changed = self.playing.replace(playing) != playing;
+        if loading || previous_child.as_deref() == Some("loading") || !motion::enabled(1) || !self.icon.is_mapped() {
+            let progress = f64::from(playing);
+            if self.progress.replace(progress) != progress {
+                self.icon.queue_draw();
+            }
+        } else if changed && !self.ticking.replace(true) {
+            let playing = self.playing.clone();
+            let progress = self.progress.clone();
+            let ticking = self.ticking.clone();
+            let previous = Cell::new(glib::monotonic_time());
+            self.icon.add_tick_callback(move |icon, clock| {
+                let target = f64::from(playing.get());
+                let time = clock.frame_time();
+                let elapsed = (time - previous.replace(time)).clamp(0, 20_000);
+                let step = elapsed as f64 / 300_000.;
+                let value = progress.get();
+                let next = if motion::enabled(1) && icon.is_mapped() {
+                    value + (target - value).clamp(-step, step)
+                } else {
+                    target
+                };
+                progress.set(next);
+                icon.queue_draw();
+                if next == target {
+                    ticking.set(false);
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
+        }
     }
+}
+
+// exteraGram's PlayPauseDrawable rotates two mirrored halves as they open into pause bars.
+fn draw_play_pause(cr: &gtk::cairo::Context, progress: f64) {
+    let smooth = |t: f64| {
+        let t = t.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let turn = -5. * smooth(progress / 0.2) + 95. * smooth((progress - 0.2) / 0.768);
+    let shape = smooth((progress - 0.18) / 0.59);
+    let half_width = 8. + shape * 2.;
+    let top = -8.;
+    let tip = -0.5 - shape * 7.5;
+    let inner = -2.7 * smooth((progress - 0.53) / 0.24);
+    let tip_radius = ((inner - tip) / 2.).min(1.3);
+    let corner = 1.3;
+    cr.translate(1. - progress, 0.);
+    cr.rotate(turn.to_radians());
+    for sign in [1., -1.] {
+        cr.move_to(-half_width + corner, inner * sign);
+        cr.line_to(half_width - tip_radius, inner * sign);
+        cr.curve_to(half_width, inner * sign, half_width, inner * sign, half_width, (inner - tip_radius) * sign);
+        cr.line_to(half_width, (tip + tip_radius) * sign);
+        cr.curve_to(half_width, tip * sign, half_width, tip * sign, half_width - tip_radius, tip * sign);
+        cr.line_to(-half_width + corner, top * sign);
+        cr.curve_to(-half_width, top * sign, -half_width, top * sign, -half_width, (top + corner) * sign);
+        cr.line_to(-half_width, (inner - corner) * sign);
+        cr.curve_to(-half_width, inner * sign, -half_width, inner * sign, -half_width + corner, inner * sign);
+        cr.close_path();
+    }
+    let _ = cr.fill();
 }
 pub(super) fn lyrics_icon() -> gtk::DrawingArea {
     let icon = gtk::DrawingArea::new();
@@ -471,9 +549,9 @@ impl Bars {
                 .as_u64()
                 .filter(|value| *value < 4)
                 .map_or(1, |value| value as u32),
-            amplitude: [2., 4., 7.][option("wave_height", 1)],
-            wavelength: [22., 32., 48.][option("wave_length", 1)],
-            wave_speed: [0., 28., 52.][option("wave_speed", 1)],
+            amplitude: [2., WAVE_AMPLITUDE, 7.][option("wave_height", 1)],
+            wavelength: [22., WAVE_LENGTH, 48.][option("wave_length", 1)],
+            wave_speed: [0., WAVE_SPEED, 52.][option("wave_speed", 1)],
         }
     }
 
@@ -491,55 +569,124 @@ impl Bars {
 
 thread_local! {
     static BARS: Cell<Bars> = Cell::new(Bars {
-        progress: 0, volume: 1, amplitude: 4., wavelength: 32., wave_speed: 28.,
+        progress: 0, volume: 1, amplitude: WAVE_AMPLITUDE, wavelength: WAVE_LENGTH, wave_speed: WAVE_SPEED,
     });
-    static PHASE: Cell<f64> = const { Cell::new(0.) };
-    static WAVE_TWEEN: Cell<(bool, i64, f64)> = const { Cell::new((false, 0, 0.)) };
-    static WAVE_LEVEL: Cell<f64> = const { Cell::new(0.) };
+    static PROGRESS_WAVE: Cell<WaveMotion> = const { Cell::new(WaveMotion::new()) };
+    static VOLUME_WAVE: Cell<WaveMotion> = const { Cell::new(WaveMotion::new()) };
 }
 
-pub(super) fn repaint_wave(ui: &Ui, moving: bool, frame: i64) -> bool {
+#[derive(Clone, Copy)]
+struct WaveSpring {
+    value: f64,
+    target: f64,
+    from: f64,
+    start: i64,
+}
+
+impl WaveSpring {
+    const fn new(value: f64) -> Self {
+        Self { value, target: value, from: value, start: 0 }
+    }
+
+    fn update(
+        &mut self,
+        target: f64,
+        frame: i64,
+        animate: bool,
+        stiffness: f64,
+        damping: f64,
+    ) -> bool {
+        if target != self.target {
+            self.target = target;
+            self.from = self.value;
+            self.start = frame;
+        }
+        let time = (frame - self.start) as f64 / 1_000_000.;
+        if !animate || self.from == target || time >= 0.5 {
+            self.value = target;
+            self.from = target;
+            return false;
+        }
+        let t = stiffness.sqrt() * time;
+        let decay = (-damping * t).exp();
+        let response = if damping == 1. {
+            decay * (1. + t)
+        } else {
+            let frequency = (1. - damping * damping).sqrt();
+            let angle = frequency * t;
+            decay * (angle.cos() + damping / frequency * angle.sin())
+        };
+        self.value = target + (self.from - target) * response;
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WaveMotion {
+    phase: f64,
+    frame: Option<i64>,
+    amplitude: WaveSpring,
+    handle: WaveSpring,
+}
+
+impl WaveMotion {
+    const fn new() -> Self {
+        Self {
+            phase: 0.,
+            frame: None,
+            amplitude: WaveSpring::new(0.),
+            handle: WaveSpring::new(WAVE_HANDLE),
+        }
+    }
+
+    fn update(
+        &mut self,
+        options: Bars,
+        playing: bool,
+        dragging: bool,
+        animate: bool,
+        frame: i64,
+    ) -> bool {
+        let target = if playing && !dragging && animate { options.amplitude } else { 0. };
+        let amplitude = self.amplitude.update(target, frame, animate, 260., 1.);
+        let handle = self.handle.update(if dragging { 2. } else { WAVE_HANDLE }, frame, animate, 800., 0.6);
+        let moving = playing && options.wave_speed > 0. && self.amplitude.value > 0.;
+        let previous = std::mem::replace(&mut self.frame, moving.then_some(frame));
+        if moving && let Some(previous) = previous {
+            let dt = ((frame - previous) as f64 / 1_000_000.).clamp(0., 0.05);
+            self.phase = (self.phase + options.wave_speed * dt) % options.wavelength;
+        }
+        moving || amplitude || handle
+    }
+}
+
+pub(super) fn repaint_wave(ui: &Ui, playing: bool, dragging: bool, frame: i64) -> bool {
     let options = BARS.get();
     let animate = motion::enabled(ui.motion_mode.get());
-    let uses_wave = options.progress == 2 || options.volume == 2;
-    let active = moving && animate && uses_wave;
-    let target = if active { 1. } else { 0. };
-    let current = WAVE_LEVEL.get();
-    let (previous_active, mut start, mut from) = WAVE_TWEEN.get();
-    if active != previous_active {
-        start = frame;
-        from = current;
-        WAVE_TWEEN.set((active, start, from));
-    }
-    let progress = ((frame - start) as f64 / if active { 320_000. } else { 360_000. }).clamp(0., 1.);
-    let level = if !animate || progress == 1. {
-        target
-    } else {
-        let eased = if active { 1. - (1. - progress).powi(3) } else { progress * progress * (3. - 2. * progress) };
-        from + (target - from) * eased
+    let update = |state: &Cell<WaveMotion>, bar, dragging| {
+        let original = state.get();
+        let mut wave = original;
+        let enabled = options.variant(bar) == 2;
+        let running = wave.update(options, playing, dragging, animate && enabled, frame);
+        state.set(wave);
+        let changed = enabled && (original.phase != wave.phase
+            || original.amplitude.value != wave.amplitude.value
+            || original.handle.value != wave.handle.value);
+        (running, changed)
     };
-    WAVE_LEVEL.set(level);
-    let phase_moves = animate && uses_wave && options.wave_speed > 0. && level > 0.;
-    let delta = ui.wave_frame.replace(phase_moves.then_some(frame)).map_or(0., |previous| {
-        ((frame - previous) as f64 / 1_000_000.).clamp(0., 0.05)
-    });
-    if phase_moves {
-        PHASE.set((PHASE.get() + options.wave_speed * delta * level) % options.wavelength);
-    }
-    let changed = phase_moves || level != current;
-    if changed && options.progress == 2 {
+    let (progress, progress_changed) = PROGRESS_WAVE.with(|wave| update(wave, Bar::Progress, dragging));
+    if progress_changed {
         ui.timeline.canvas.queue_draw();
     }
-    if changed && options.volume == 2
-        && let Some(canvas) = ui
-            .volume_control
-            .parent()
+    let (volume, volume_changed) = VOLUME_WAVE.with(|wave| update(wave, Bar::Volume, false));
+    if volume_changed
+        && let Some(canvas) = ui.volume_control.parent()
             .and_downcast::<gtk::Overlay>()
             .and_then(|overlay| overlay.child())
     {
         canvas.queue_draw();
     }
-    phase_moves || level != target
+    progress || volume
 }
 
 pub(super) fn progress_preview(bar: Bar) -> gtk::DrawingArea {
@@ -587,15 +734,22 @@ fn preview_animated(widget: &gtk::DrawingArea, bar: Bar) -> bool {
 
 pub(super) fn test_state() -> Value {
     let bars = BARS.get();
-    json!({"progress":bars.progress, "volume":bars.volume, "phase":PHASE.get(), "wave_level": WAVE_LEVEL.get()})
+    let wave = if bars.progress == 2 { PROGRESS_WAVE.get() } else { VOLUME_WAVE.get() };
+    json!({"progress":bars.progress, "volume":bars.volume, "phase":wave.phase,
+        "wave_level":wave.amplitude.value / bars.amplitude, "handle_width":wave.handle.value})
 }
 
-pub(super) fn fraction(painter: &gtk::DrawingArea, input: &gtk::Scale, x: f64) -> f64 {
+pub(super) fn is_wavy(bar: Bar) -> bool {
+    BARS.get().variant(bar) == 2
+}
+
+pub(super) fn fraction(painter: &gtk::DrawingArea, input: &gtk::Scale, x: f64, bar: Bar) -> f64 {
     let point = gtk::graphene::Point::new(x as f32, 0.);
     let x = input
         .compute_point(painter, &point)
         .map_or(x, |point| f64::from(point.x()));
-    ((x - SEEK_INSET) / (painter.width() as f64 - 2. * SEEK_INSET).max(1.)).clamp(0., 1.)
+    let inset = if is_wavy(bar) { WAVE_INSET } else { SEEK_INSET };
+    ((x - inset) / (painter.width() as f64 - 2. * inset).max(1.)).clamp(0., 1.)
 }
 
 #[allow(deprecated)]
@@ -611,12 +765,13 @@ fn draw_progress(
     let options = BARS.get();
     let style = options.variant(bar);
     let width = w as f64;
-    if width <= SEEK_INSET * 2. {
+    let inset = if style == 2 { WAVE_INSET } else { SEEK_INSET };
+    if width <= inset * 2. {
         return;
     }
-    let start = SEEK_INSET;
-    let end = width - SEEK_INSET;
-    let x = start + (end - start) * ratio.clamp(0., 1.);
+    let ratio = ratio.clamp(0., 1.);
+    let end = width - inset;
+    let x = inset + (end - inset) * ratio;
     let y = h as f64 / 2.;
     let context = canvas.style_context();
     let color = |name: &str| context.lookup_color(name).unwrap_or(gdk::RGBA::WHITE);
@@ -646,8 +801,50 @@ fn draw_progress(
             c.alpha().into(),
         )
     };
+    if style == 2 {
+        let wave = match bar {
+            Bar::Progress => PROGRESS_WAVE.get(),
+            Bar::Volume => VOLUME_WAVE.get(),
+        };
+        let preview = canvas.has_css_class("slider-preview");
+        let (amplitude, phase, handle) = if preview {
+            let phase = if motion::enabled(1) {
+                (glib::monotonic_time() as f64 / 1_000_000. * options.wave_speed) % options.wavelength
+            } else {
+                0.
+            };
+            (options.amplitude, phase, WAVE_HANDLE)
+        } else {
+            (wave.amplitude.value, wave.phase, wave.handle.value)
+        };
+        let gap = handle / 2. + 4.;
+        cr.set_line_width(WAVE_STROKE);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        if x + gap < end {
+            tint(inactive);
+            cr.move_to(x + gap, y);
+            cr.line_to(end, y);
+            let _ = cr.stroke();
+        }
+        let wave_end = x - gap;
+        if wave_end > inset {
+            let ramp = (ratio.min(1. - ratio) / 0.1).min(1.);
+            tint(active);
+            draw_wave(cr, inset, wave_end, y, amplitude * ramp, phase, options.wavelength);
+        }
+        if focused {
+            cr.set_source_rgba(active.red().into(), active.green().into(), active.blue().into(), 0.15);
+            let focus_x = x.clamp(7., width.max(14.) - 7.);
+            track_segment(cr, focus_x - 7., focus_x + 7., y, h as f64, 6., 6.);
+        }
+        tint(active);
+        track_segment(cr, x - handle / 2., x + handle / 2., y, 18., handle / 2., handle / 2.);
+        return;
+    }
+
     let thickness: f64 = match style {
-        1 | 2 => 4.,
+        1 => 4.,
         3 => 24.,
         _ => 16.,
     };
@@ -658,42 +855,12 @@ fn draw_progress(
     let right_start = x + gap;
     if ratio > 0. && left_end > track_start {
         tint(active);
-        if matches!(style, 1 | 2) {
+        if style == 1 {
             cr.set_line_width(thickness);
             cr.set_line_cap(gtk::cairo::LineCap::Round);
             let length = (left_end - track_start - thickness).max(0.);
             cr.move_to(track_start + thickness / 2., y);
-            let phase = if canvas.has_css_class("slider-preview")
-                && gtk::Settings::default()
-                    .is_some_and(|settings| settings.is_gtk_enable_animations())
-            {
-                (glib::monotonic_time() as f64 / 1_000_000. * options.wave_speed)
-                    % options.wavelength
-            } else {
-                PHASE.get()
-            };
-            let amplitude = if style == 1 {
-                0.
-            } else if canvas.has_css_class("slider-preview") {
-                options.amplitude
-            } else {
-                options.amplitude * WAVE_LEVEL.get()
-            };
-            let steps = if amplitude == 0. {
-                1
-            } else {
-                (length / 2.5).ceil().clamp(1., 800.) as u32
-            };
-            for step in 1..=steps {
-                let d = length * f64::from(step) / f64::from(steps);
-                let envelope = (d.min(length - d) / 6.).clamp(0., 1.);
-                cr.line_to(
-                    track_start + thickness / 2. + d,
-                    y + amplitude
-                        * envelope
-                        * ((d - phase) * std::f64::consts::TAU / options.wavelength).sin(),
-                );
-            }
+            cr.line_to(track_start + thickness / 2. + length, y);
             let _ = cr.stroke();
         } else {
             track_segment(cr, track_start, left_end, y, thickness, 8., 2.);
@@ -718,12 +885,31 @@ fn draw_progress(
         track_segment(cr, x - 7., x + 7., y, h as f64, 6., 6.);
     }
     tint(active);
-    let handle_height = if style == 1 || style == 2 {
+    let handle_height = if style == 1 {
         24.
     } else {
         f64::from(h.min(SLIDER_HEIGHT))
     };
     track_segment(cr, x - 2., x + 2., y, handle_height, 2., 2.);
+}
+
+fn draw_wave(
+    cr: &gtk::cairo::Context, start: f64, end: f64, y: f64, amplitude: f64, phase: f64, wavelength: f64,
+) {
+    if amplitude < 0.25 {
+        cr.move_to(start, y);
+        cr.line_to(end, y);
+    } else {
+        let wave_y = |x: f64| y + amplitude * ((x + phase) * std::f64::consts::TAU / wavelength).sin();
+        cr.move_to(start, wave_y(start));
+        let mut x = start + 1.5;
+        while x < end {
+            cr.line_to(x, wave_y(x));
+            x += 1.5;
+        }
+        cr.line_to(end, wave_y(end));
+    }
+    let _ = cr.stroke();
 }
 
 /// Inner and outer corners have separate radii, including at the slider endpoints.
@@ -794,7 +980,7 @@ pub(super) fn volume(scale: &gtk::Scale) -> gtk::Overlay {
         g.set_state(gtk::EventSequenceState::Claimed);
         if let (Some(scale), Some(canvas)) = (weak.upgrade(), painter.upgrade()) {
             scale.grab_focus();
-            scale.set_value(fraction(&canvas, &scale, x) * scale.adjustment().upper());
+            scale.set_value(fraction(&canvas, &scale, x, Bar::Volume) * scale.adjustment().upper());
         }
     });
     let weak = scale.downgrade();
@@ -803,7 +989,7 @@ pub(super) fn volume(scale: &gtk::Scale) -> gtk::Overlay {
         if let (Some(scale), Some(canvas), Some((start, _))) =
             (weak.upgrade(), painter.upgrade(), g.start_point())
         {
-            scale.set_value(fraction(&canvas, &scale, start + dx) * scale.adjustment().upper());
+            scale.set_value(fraction(&canvas, &scale, start + dx, Bar::Volume) * scale.adjustment().upper());
         }
     });
     scale.add_controller(drag);

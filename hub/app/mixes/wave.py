@@ -957,6 +957,26 @@ async def clear_old(s: AsyncSession, now: datetime | None = None) -> int:
     return len(rows)
 
 
+async def personal_seeds(profile: Profile, count: int) -> list[TasteTrack]:
+    if profile.empty:
+        return []
+    if isinstance(profile, V2Profile):
+        from app.mixes.taste_select import seeds as select_seeds
+
+        return await select_seeds(profile, count)
+    return profile.seeds(count) or await build.cold_seeds(profile, count)
+
+
+async def has_personal_seeds(s: AsyncSession, user: User) -> bool:
+    cfg = get_settings().cfg.mixes
+    profile = await build_profile(s, user, model=cfg.taste_model)
+    if isinstance(profile, V2Profile) and not profile.empty:
+        from app.mixes.taste_select import prepare
+
+        await prepare(profile)
+    return bool(await personal_seeds(profile, cfg.seeds))
+
+
 async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, origin: str | None = None,
                 client: str | None = None, restart_of: str | None = None,
                 request: dict[str, Any] | None = None) -> Batch:
@@ -976,12 +996,8 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         await prepare(profile)
     seeds: list[TasteTrack] = []
     if seed_track is None and seed_artist is None:
-        if isinstance(profile, V2Profile):
-            from app.mixes.taste_select import seeds as select_seeds
-            seeds = await select_seeds(profile, cfg.seeds)
-        else:
-            seeds = profile.seeds(cfg.seeds) or await build.cold_seeds(profile, cfg.seeds)
-        if profile.empty or not seeds:
+        seeds = await personal_seeds(profile, cfg.seeds)
+        if not seeds:
             raise WaveError(409, "Волне не от чего оттолкнуться: послушайте что-нибудь или выберите исполнителей")
     sid = uuid.uuid4().hex[:16]
     rt = Runtime(user_id=user.id, mode=mode, state=State(taste_model=cfg.taste_model), profile=profile)

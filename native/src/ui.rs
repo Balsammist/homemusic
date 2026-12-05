@@ -21,6 +21,7 @@ mod queue;
 mod ripple;
 mod search;
 mod settings;
+mod taste;
 mod timeline;
 mod tray;
 mod sources;
@@ -89,6 +90,14 @@ struct CollectionCache {
     revision: u64,
 }
 
+#[derive(PartialEq)]
+struct HomeShelves {
+    data: Value,
+    groups: Value,
+    show_waves: bool,
+    mix_columns: Option<u32>,
+}
+
 enum Event {
     Login(Result<(), String>),
     Stars(Result<Value, String>),
@@ -111,7 +120,10 @@ enum Event {
     Continuation(u64, String, Result<Value, String>),
     PlaylistChanged(String, Result<Value, String>, bool),
     Recent(Result<Value, String>),
-    MixArtwork(Vec<Track>),
+    HomeMix(u64, Value),
+    TasteSuggestions(u64, String, Result<Value, String>),
+    TasteSaved(Result<Value, String>),
+    WaveNeedsArtists(u64),
     More(u64, Result<Value, String>),
 }
 struct Ui {
@@ -125,6 +137,7 @@ struct Ui {
     panel_stage: motion::Stage,
     page_loading: Cell<bool>,
     delayed_page: Cell<Option<u64>>,
+    dismissed_page: Cell<Option<u64>>,
     api: Api,
     net: Network,
     navigation: Network,
@@ -175,7 +188,7 @@ struct Ui {
     status: gtk::Label,
     status_loader: gtk::DrawingArea,
     status_level: Cell<u32>,
-    hero: gtk::Box,
+    taste: taste::Picker,
     empty: gtk::Box,
     search: gtk::SearchEntry,
     search_timer: RefCell<Option<glib::SourceId>>,
@@ -259,6 +272,7 @@ struct Ui {
     history_index: Cell<usize>,
     history_move: Cell<isize>,
     shelves: gtk::Box,
+    rendered_shelves: RefCell<Option<HomeShelves>>,
     sidebar_items: gtk::Box,
     page_cover: gtk::Picture,
     page_art: RefCell<String>,
@@ -349,6 +363,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     top.append(&library_toggle);
     let back = icon_button("go-previous-symbolic", "Назад · Alt+←", "flat");
     let forward = icon_button("go-next-symbolic", "Вперёд · Alt+→", "flat");
+    forward.set_widget_name("history-forward");
     let home = icon_button("go-home-symbolic", "Главная", "tonal");
     top.append(&back);
     top.append(&forward);
@@ -359,7 +374,6 @@ pub fn build(app: &gtk::Application, present: bool) {
     body_overlay.set_vexpand(true);
     body_overlay.set_child(Some(&body));
     let artwork_layer = motion::ArtworkLayer::new();
-    body_overlay.add_overlay(&artwork_layer);
     root.append(&body_overlay);
 
     let sidebar = vbox(6);
@@ -440,11 +454,12 @@ pub fn build(app: &gtk::Application, present: bool) {
     center.set_hexpand(true);
     let navigation_stage = motion::Stage::new(&center);
     let interactive_root = ripple::wrap(&root);
-    interactive_root.add_overlay(&navigation_stage.overlay());
     window.set_child(Some(&viewer::stage(&interactive_root, &body_overlay)));
     let page_surface = gtk::Overlay::new();
     page_surface.set_hexpand(true);
     page_surface.set_child(Some(&navigation_stage));
+    page_surface.add_overlay(&artwork_layer);
+    page_surface.set_clip_overlay(&artwork_layer, true);
     body.append(&page_surface);
 
     let search = gtk::SearchEntry::new();
@@ -505,31 +520,17 @@ pub fn build(app: &gtk::Application, present: bool) {
     page_header.set_margin_start(24);
     page_header.set_margin_end(24);
     center.append(&page_header);
-    let hero = hbox(18);
-    hero.add_css_class("hero");
-    let hero_text = vbox(7);
-    hero_text.set_hexpand(true);
-
-    hero_text.append(&label("Моя волна", "hero-title"));
-
-    let wave_button = button(
-        "Включить волну",
-        Some("media-playback-start-symbolic"),
-        "primary",
-    );
-    wave_button.set_halign(gtk::Align::Start);
-    wave_button.set_margin_top(8);
-    hero_text.append(&wave_button);
-    hero.append(&hero_text);
-    hero.append(&label("≋", "hero-symbol"));
+    let taste = taste::Picker::new();
     let shelves = vbox(16);
-    shelves.set_margin_start(24);
-    shelves.set_margin_end(24);
-    shelves.append(&hero);
+    let home_body = vbox(16);
+    home_body.set_margin_start(24);
+    home_body.set_margin_end(24);
+    home_body.append(&taste.widget);
+    home_body.append(&shelves);
     let home_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
-        .child(&shelves)
+        .child(&home_body)
         .build();
     center.append(&home_scroll);
     let settings_view = gtk::ScrolledWindow::builder()
@@ -676,12 +677,30 @@ pub fn build(app: &gtk::Application, present: bool) {
     status.set_widget_name("progress-status");
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     status.set_max_width_chars(52);
-    status.set_halign(gtk::Align::End);
-    status.set_valign(gtk::Align::End);
-    status.set_margin_end(12);
-    status.set_margin_bottom(12);
     status.set_can_target(false);
     body_overlay.add_overlay(&status);
+    body_overlay.set_clip_overlay(&status, true);
+    let status_widget = status.downgrade();
+    let sidebar_edge = sidebar.downgrade();
+    let sidebar_slot = sidebar_revealer.downgrade();
+    let page_edge = page_surface.downgrade();
+    body_overlay.connect_get_child_position(move |overlay, child| {
+        if status_widget.upgrade().as_ref().map(gtk::Label::upcast_ref) != Some(child) {
+            return None;
+        }
+        let inset = 12;
+        // The resize handle belongs to the allocation past the visible panel edge.
+        let sidebar_right = sidebar_edge.upgrade()?.compute_bounds(overlay)
+            .map_or(0, |bounds| (bounds.x() + bounds.width()).round() as i32)
+            .clamp(0, sidebar_slot.upgrade()?.width());
+        let x = sidebar_right + inset;
+        let page_right = page_edge.upgrade()?.compute_bounds(overlay)
+            .map_or(overlay.width(), |bounds| (bounds.x() + bounds.width()).round() as i32);
+        let (_, wanted_width, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+        let width = wanted_width.min((page_right - x - inset).max(0));
+        let (_, height, _, _) = child.measure(gtk::Orientation::Vertical, width);
+        Some(gdk::Rectangle::new(x, overlay.height() - height - inset, width, height))
+    });
     let status_loader = material::loading_indicator(32);
     status_loader.set_widget_name("page-loading-indicator");
     status_loader.add_css_class("page-loading-indicator");
@@ -1044,6 +1063,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         panel_stage,
         page_loading: Cell::new(false),
         delayed_page: Cell::new(None),
+        dismissed_page: Cell::new(None),
         api: Api::new(),
         net: Network::new(2),
         navigation: Network::new(2),
@@ -1093,7 +1113,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         status,
         status_loader,
         status_level: Cell::new(2),
-        hero,
+        taste,
         empty,
         search,
         search_timer: RefCell::new(None),
@@ -1183,6 +1203,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         history_index: Cell::new(0),
         history_move: Cell::new(0),
         shelves,
+        rendered_shelves: RefCell::default(),
         sidebar_items,
         page_cover,
         page_art: RefCell::new(String::new()),
@@ -1448,7 +1469,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     }
     {
         let u = ui.clone();
-        home.connect_clicked(move |source| u.navigate_from_widget("home", source));
+        home.connect_clicked(move |_| u.navigate("home", false));
     }
     {
         let u = ui.clone();
@@ -1465,7 +1486,17 @@ pub fn build(app: &gtk::Application, present: bool) {
     }
     {
         let u = ui.clone();
-        preferences.connect_clicked(move |source| u.navigate_from_widget("settings", source));
+        preferences.connect_clicked(move |source| {
+            if u.page.borrow().as_str() == "settings" {
+                if u.history_index.get() == 0 {
+                    u.navigate("home", false);
+                } else {
+                    u.history_step(-1);
+                }
+            } else {
+                u.navigate_from_widget("settings", source);
+            }
+        });
     }
     {
         let u = ui.clone();
@@ -1572,13 +1603,7 @@ pub fn build(app: &gtk::Application, present: bool) {
             }
         });
     }
-    {
-        let u = ui.clone();
-        wave_button.connect_clicked(move |source| {
-            u.capture_navigation_source(source);
-            u.start_wave();
-        });
-    }
+    taste::Picker::install(&ui);
     {
         let u = ui.clone();
         mix_button.connect_clicked(move |_| {
@@ -1900,6 +1925,17 @@ impl Ui {
         self.navigation_request.store(generation, Ordering::Relaxed);
         self.status_loader.set_visible(true);
         self.notice("Загружаем…", false);
+        if kind == "home" {
+            let revision = self.taste.mix_revision.get() + 1;
+            self.taste.mix_revision.set(revision);
+            let api = self.api.clone();
+            let tx = self.tx.clone();
+            self.enrichment.run(move || {
+                if let Ok(mix) = api.get_with_timeout("/api/mixes/today", Duration::from_secs(12)) {
+                    let _ = tx.send_blocking(Event::HomeMix(revision, mix));
+                }
+            });
+        }
         if (post.is_none() || kind.starts_with("wave_preview:"))
             && !matches!(kind.as_str(), "downloads" | "download_jobs")
         {
@@ -1925,7 +1961,15 @@ impl Ui {
                 return;
             }
             let result = if let Some(body) = post {
-                api.post(&path, body)
+                let personal_wave = kind == "wave" && body["seed"].is_null();
+                match api.post_with_status(&path, body) {
+                    Err((Some(409), _)) if personal_wave => {
+                        let _ = tx.send_blocking(Event::WaveNeedsArtists(generation));
+                        return;
+                    }
+                    Err((_, message)) => Err(message),
+                    Ok(value) => Ok(value),
+                }
             } else if query.is_empty() {
                 api.get_with_timeout(&path, Duration::from_secs(30))
             } else {
@@ -1938,7 +1982,6 @@ impl Ui {
             let local = result.as_ref().ok().filter(|_| {
                 path.starts_with("/api/nd/artists/") || path.starts_with("/api/nd/albums/")
             }).cloned();
-            let home = kind == "home" && result.is_ok();
             let _ = tx.send_blocking(Event::Page(generation, kind.clone(), result));
             if let Some(local) = local {
                 let artist = path.starts_with("/api/nd/artists/");
@@ -1950,13 +1993,6 @@ impl Ui {
                     };
                     if complete != local {
                         let _ = tx.send_blocking(Event::EnrichedPage(generation, kind, local, complete));
-                    }
-                });
-            } else if home {
-                enrichment.run(move || {
-                    if let Ok(mix) = api.get_with_timeout("/api/mixes/today", Duration::from_secs(12)) {
-                        let tracks = api::tracks(&mix["mix"]["tracks"]);
-                        let _ = tx.send_blocking(Event::MixArtwork(tracks.into_iter().take(4).collect()));
                     }
                 });
             }
@@ -2023,7 +2059,12 @@ impl Ui {
         let previous = self.page.borrow().clone();
         let source = ripple::take_source(&self.window);
         let movement = self.history_move.get();
-        let origin = self.navigation_origin.borrow_mut().take().or_else(|| {
+        let origin = self.navigation_origin.borrow_mut().take();
+        if previous == key || previous.is_empty() {
+            return;
+        }
+        let dismiss = key == "home" || (previous == "settings" && movement < 0);
+        let origin = origin.or_else(|| {
             if movement == 0 && key == "home" && motion::container_enabled(self.motion_mode.get()) {
                 return self.navigation_stage.origin(&self.home_button);
             }
@@ -2032,27 +2073,32 @@ impl Ui {
             }
             source.as_ref().and_then(|widget| self.navigation_stage.origin(widget))
         });
-        if previous != key && !previous.is_empty() {
-            let history_origin = || self.history_origins.borrow().iter().rev().find(|(from, to, _)| {
-                if movement < 0 { from == key && to == &previous } else { from == &previous && to == key }
-            }).map(|(_, to, origin)| (origin.clone(), to == "home"));
-            let pattern = if movement != 0 {
-                history_origin().map_or(motion::Transition::History(movement), |(origin, shrinks)| {
-                    motion::Transition::Container(origin, (movement < 0) ^ shrinks)
-                })
-            } else if let Some(origin) = origin {
-                let mut origins = self.history_origins.borrow_mut();
-                origins.retain(|(from, to, _)| from != &previous || to != key);
-                origins.push_back((previous.clone(), key.into(), origin.clone()));
-                if origins.len() > 4 { origins.pop_front(); }
-                motion::Transition::Container(origin, key == "home")
-            } else if key == "home" {
-                motion::Transition::Home
-            } else {
-                motion::Transition::Section
-            };
-            self.navigation_stage.transition(pattern, self.motion_mode.get());
-        }
+        let history_origin = || self.history_origins.borrow().iter().rev().find(|(from, to, _)| {
+            if movement < 0 { from == key && to == &previous } else { from == &previous && to == key }
+        }).map(|(_, to, origin)| (origin.clone(), to == "home"));
+        let pattern = if movement != 0 {
+            history_origin().map_or(motion::Transition::History(movement), |(origin, shrinks)| {
+                motion::Transition::Container(origin, (movement < 0) ^ shrinks)
+            })
+        } else if let Some(origin) = origin {
+            let mut origins = self.history_origins.borrow_mut();
+            origins.retain(|(from, to, _)| from != &previous || to != key);
+            origins.push_back((previous, key.into(), origin.clone()));
+            if origins.len() > 4 { origins.pop_front(); }
+            motion::Transition::Container(origin, key == "home")
+        } else {
+            motion::Transition::Section
+        };
+        let pattern = if dismiss {
+            match pattern {
+                motion::Transition::Container(origin, true) => motion::Transition::Dismiss(Some(origin)),
+                motion::Transition::History(_) | motion::Transition::Section => motion::Transition::Dismiss(None),
+                pattern => pattern,
+            }
+        } else {
+            pattern
+        };
+        self.navigation_stage.transition(pattern, self.motion_mode.get());
     }
 
     fn record_navigation(&self, key: &str) {
@@ -2099,16 +2145,27 @@ impl Ui {
         *self.page.borrow_mut() = key.into();
         self.set_page_loading(!matches!(key, "settings" | "search")
             && !key.starts_with("artist_tracks:") && !key.starts_with("personal:"));
-        self.set_items(vec![]);
         self.subtitle.set_text("");
         self.more_button.set_visible(false);
         self.settings_view.set_visible(false);
         self.artist_view.set_visible(false);
-        self.shelves.set_visible(key == "home");
         self.home_scroll.set_visible(key == "home");
         self.page_tools.set_visible(key != "home");
         self.configure_collection_actions(key);
-        self.content_list.set_visible(key != "home");
+        self.content_list.set_visible(!matches!(key, "home" | "settings"));
+        if key == "home" && self.navigation_stage.dismissing() {
+            self.items.borrow_mut().clear();
+            self.source_items.borrow_mut().clear();
+            self.list_revision.set(self.list_revision.get().wrapping_add(1));
+            let ui = Rc::downgrade(self);
+            self.navigation_stage.after_transition(move || {
+                if let Some(ui) = ui.upgrade() && ui.page.borrow().as_str() == "home" {
+                    ui.set_items(vec![]);
+                }
+            });
+        } else {
+            self.set_items(vec![]);
+        }
         self.load_cover("", &self.page_cover);
         self.page_cover.set_visible(false);
         self.title.remove_css_class("media-link");
@@ -2160,7 +2217,6 @@ impl Ui {
                 .and_then(|g| g.iter().find(|g| g["id"].as_str() == Some(id)))
                 .cloned();
             if let Some(group) = group {
-                self.hero.set_visible(false);
                 self.title
                     .set_text(group["title"].as_str().unwrap_or("Микс"));
                 self.subtitle.set_text("Из вашей музыки");
@@ -2189,7 +2245,6 @@ impl Ui {
             self.more_button.set_visible(false);
             return;
         }
-        self.hero.set_visible(key == "home");
         let (title, sub, path) = match key {
             "home" => ("Главная", "", "/api/nd/home"),
             "search" => {
@@ -2409,10 +2464,13 @@ impl Ui {
 
         let revision = self.list_revision.get().wrapping_add(1);
         self.list_revision.set(revision);
-        let stage_favorites = page.as_str() == "likes"
+        let returning_to_tracks = self.dismissed_page.get() == Some(self.request.get())
+            && !Self::is_collection(&page)
+            && self.content_list.is_visible();
+        let stage_tracks = (page.as_str() == "likes" || returning_to_tracks)
             && items.len() > 80
-            && self.list_anchors.borrow().get("likes").is_none_or(|value| *value < 300.);
-        let first = if stage_favorites { 20 } else { items.len() };
+            && self.list_anchors.borrow().get(page.as_str()).is_none_or(|value| *value < 300.);
+        let first = if stage_tracks { 20 } else { items.len() };
         let objects = list_objects(&items[..first]);
         let total = items.len();
         *self.items.borrow_mut() = items;
@@ -2470,7 +2528,6 @@ impl Ui {
         self.page_tools.set_visible(true);
         self.more_button.set_visible(false);
         self.content_list.set_visible(true);
-        self.hero.set_visible(false);
         self.title.remove_css_class("media-link");
         self.subtitle.remove_css_class("media-link");
         self.title.set_cursor_from_name(None);
@@ -2482,6 +2539,13 @@ impl Ui {
     }
 
     fn start_wave(self: &Rc<Self>) {
+        if self.taste.widget.get_visible() {
+            self.navigation_origin.borrow_mut().take();
+            if self.page.borrow().as_str() != "home" {
+                self.navigate("home", false);
+            }
+            return;
+        }
         if self.wave_start_request.get() == Some(self.request.get()) {
             self.navigation_origin.borrow_mut().take();
             return;
@@ -3059,13 +3123,35 @@ impl Ui {
                     *cached = value;
                 }
             }
-            Event::MixArtwork(tracks) => {
+            Event::HomeMix(revision, mix) => {
+                if revision != self.taste.mix_revision.get() {
+                    return;
+                }
+                let needed = self.taste.wave_needs_artists.get() || mix["onboarding"].as_bool() == Some(true);
+                self.show_taste(needed);
+                if needed && self.page.borrow().as_str() == "home" && self.status.text() == api::NOT_FOUND {
+                    self.notice("", false);
+                }
+                let tracks: Vec<_> = api::tracks(&mix["mix"]["tracks"]).into_iter().take(4).collect();
                 for (p, t) in self.mix_pictures.iter().zip(tracks.iter()) {
                     self.load_cover(&t.cover(), p);
                 }
                 let value = json!(tracks);
                 *self.home_mix_art.borrow_mut() = value.clone();
                 self.refresh_home_field("mix_art", value);
+            }
+            Event::TasteSuggestions(revision, query, result) => self.taste_suggestions(revision, &query, result),
+            Event::TasteSaved(result) => self.taste_saved(result),
+            Event::WaveNeedsArtists(generation) => {
+                if self.wave_start_request.get() == Some(generation) {
+                    self.wave_start_request.set(None);
+                    self.update_play_control();
+                }
+                if generation == self.request.get() {
+                    self.taste.wave_needs_artists.set(true);
+                    self.show_taste(true);
+                    self.navigate("home", false);
+                }
             }
             Event::Recent(result) => {
                 if let Ok(v) = result {
@@ -3246,6 +3332,20 @@ impl Ui {
                     return;
                 }
                 if self.page_loading.get() && self.page.borrow().as_str() == kind
+                    && self.navigation_stage.dismissing()
+                {
+                    let ui = Rc::downgrade(self);
+                    self.navigation_stage.after_transition(move || {
+                        if let Some(ui) = ui.upgrade()
+                            && ui.request.get() == generation && ui.page_loading.get()
+                        {
+                            ui.dismissed_page.set(Some(generation));
+                            ui.handle(Event::Page(generation, kind, result));
+                        }
+                    });
+                    return;
+                }
+                if self.page_loading.get() && self.page.borrow().as_str() == kind
                     && self.navigation_stage.waiting_for_first_frame()
                     && self.delayed_page.replace(Some(generation)) != Some(generation)
                 {
@@ -3262,11 +3362,23 @@ impl Ui {
                     self.update_play_control();
                 }
                 self.status_loader.set_visible(false);
-                if kind == *self.page.borrow() && self.set_page_loading(false) && result.is_ok() {
+                if kind == *self.page.borrow() && self.set_page_loading(false) && result.is_ok()
+                    && self.dismissed_page.get() != Some(generation)
+                {
                     self.navigation_stage.transition(motion::Transition::Content, self.motion_mode.get());
                 }
                 match result {
                     Err(e) => {
+                        if kind == "home" {
+                            if self.shelves.first_child().is_none() {
+                                let mix_art = self.home_mix_art.borrow().clone();
+                                self.fill_home(&json!({"mix_art": mix_art}));
+                            }
+                            if e == api::NOT_FOUND && self.taste.widget.get_visible() {
+                                self.notice("", false);
+                                return;
+                            }
+                        }
                         self.render_items();
                         self.notice(&e, true);
                     }
@@ -4872,6 +4984,10 @@ fn install_test_control(ui: &Rc<Ui>) {
             value["settings_motion"] = json!(settings::test_widget("settings-pages").as_ref().map(motion::state));
             value["navigation_motion"] = u.navigation_stage.probe();
             value["shared_artwork_progress"] = json!(u.artwork_layer.progress());
+            value["shared_artwork_clip"] = json!(u.artwork_layer.parent().and_downcast::<gtk::Overlay>()
+                .filter(|overlay| overlay.is_clip_overlay(&u.artwork_layer))
+                .and_then(|_| u.artwork_layer.compute_bounds(&u.window))
+                .map(|b| (b.x(), b.y(), b.width(), b.height())));
             value["reader_inline"] = json!(viewer::inline_active());
             value["reader"] = viewer::test_state();
             value["page_loader_visible"] = json!(u.status_loader.is_mapped());

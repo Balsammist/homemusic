@@ -49,6 +49,10 @@ picture.cover { border-radius: 8px; background: @hm_surface_container; }
 .player { background: @hm_surface; padding: 4px 16px; }
 .status { color: @hm_on_surface_variant; font-size: 12px; }
 #progress-status { padding: 6px 12px; border-radius: 12px; background: @hm_surface_container_high; }
+.taste-picker { padding: 16px; border-radius: 20px; background: @hm_surface_container; }
+button.taste-artist { padding: 8px; border-radius: 16px; }
+button.taste-artist:checked { background: @hm_secondary_container; color: @hm_on_secondary_container; }
+.taste-picker .cover-frame.taste-photo { border-radius: 999px; }
 .error { color: @hm_error; }
 .liked { color: @hm_primary; }
 separator { background: @hm_outline_variant; min-height: 1px; margin: 6px 8px; }

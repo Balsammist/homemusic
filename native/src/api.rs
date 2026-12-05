@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 
+pub const NOT_FOUND: &str = "404: запись или сессия больше недоступна";
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Track {
     #[serde(rename = "ref", default)]
@@ -165,13 +167,23 @@ impl Api {
         r.body_mut().read_json().map_err(error)
     }
     pub fn post(&self, path: &str, body: Value) -> Result<Value, String> {
+        self.post_with_status(path, body).map_err(|(_, message)| message)
+    }
+    pub fn post_with_status(&self, path: &str, body: Value) -> Result<Value, (Option<u16>, String)> {
+        let failure = |e: ureq::Error| {
+            let status = match e {
+                ureq::Error::StatusCode(code) => Some(code),
+                _ => None,
+            };
+            (status, error(e))
+        };
         let mut r = self
             .agent
             .post(format!("{}{path}", self.base))
             .header("Cookie", self.cookie())
             .send_json(body)
-            .map_err(error)?;
-        r.body_mut().read_json().map_err(error)
+            .map_err(failure)?;
+        r.body_mut().read_json().map_err(failure)
     }
     pub fn mutate(&self, method: &str, path: &str, body: Value) -> Result<Value, String> {
         let mut r = match method {
@@ -334,7 +346,7 @@ fn error(e: impl std::fmt::Display) -> String {
     if s.contains("401") {
         "Сеанс истёк. Повторите подключение в настройках.".into()
     } else if s.contains("404") {
-        "404: запись или сессия больше недоступна".into()
+        NOT_FOUND.into()
     } else if s.contains("400") || s.contains("422") {
         "Сервер не принял запрос. Проверьте выбранный файл или действие.".into()
     } else {

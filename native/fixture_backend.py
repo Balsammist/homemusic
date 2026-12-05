@@ -142,6 +142,32 @@ class Fixture:
         return (200, routes[path]) if path in routes else (404, {'detail': 'Unexpected fixture route'})
 
 
+class ColdStartFixture(Fixture):
+    def __init__(self, *, report_onboarding=True):
+        super().__init__()
+        self.report_onboarding = report_onboarding
+        self.picked = []
+
+    def response(self, method, path, body, query):
+        if path == '/api/nd/home':
+            return 404, {'detail': 'Не найдено в библиотеке'}
+        if path == '/api/mixes/today' and not self.picked:
+            return 200, {'onboarding': self.report_onboarding, 'mix': None}
+        if path == '/api/wave/start' and not self.picked and not (body or {}).get('seed'):
+            return 409, {'detail': 'Волне не от чего оттолкнуться'}
+        if path == '/api/taste/onboarding':
+            artists = [{'ref': f'dz:{i}', 'name': f'Artist {i}',
+                        'picture_small_url': f'/fixture/cover.png?id={10000 + i}'} for i in range(1, 21)]
+            q = query.get('q', [''])[0].casefold()
+            return 200, {'needed': not self.picked, 'selected': [],
+                         'suggestions': [a for a in artists if q in a['name'].casefold()]}
+        if path == '/api/taste/artists' and method == 'POST':
+            with self.lock:
+                self.picked = body['artist_refs']
+            return 200, {'artists': self.picked}
+        return super().response(method, path, body, query)
+
+
 @contextmanager
 def backend(fixture=None):
     fixture = fixture or Fixture()

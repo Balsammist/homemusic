@@ -2025,12 +2025,20 @@ impl Ui {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let ui = Rc::downgrade(self);
-        keys.connect_key_pressed(move |_, key, _, mods| {
+        keys.connect_key_pressed(move |controller, key, _, mods| {
             let Some(ui) = ui.upgrade() else { return glib::Propagation::Proceed };
             if key == gdk::Key::space
                 && ui.settings.shortcuts.borrow().iter().zip(SHORTCUTS)
                     .any(|(binding, (action, ..))| matches!(action, Shortcut::Play) && *binding == normalize(key, mods))
             {
+                let focus = controller.widget().and_downcast::<gtk::Window>()
+                    .and_then(|window| gtk::prelude::RootExt::focus(&window));
+                if focus.is_some_and(|widget| {
+                    widget.is::<gtk::Editable>() || widget.is::<gtk::TextView>()
+                        || widget.is_ancestor(&ui.taste.widget)
+                }) {
+                    return glib::Propagation::Proceed;
+                }
                 ui.toggle_play();
                 return glib::Propagation::Stop;
             }

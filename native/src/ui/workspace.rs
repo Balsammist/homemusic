@@ -36,6 +36,7 @@ impl Ui {
                 Some("media-playlist-shuffle-symbolic"),
                 "library-item",
             );
+            b.set_widget_name(&format!("sidebar-{path}"));
             let row = hbox(8);
             row.append(&artwork::cover(
                 if path == "mix" {
@@ -126,6 +127,27 @@ impl Ui {
         }
     }
     pub(super) fn fill_home(self: &Rc<Self>, value: &Value) {
+        let mix_columns = settings::pref_bool("home_show_mixes", true).then(|| {
+            read_pref("home_grid_columns").as_u64().unwrap_or(6).clamp(2, 6) as u32
+        });
+        let shelves = HomeShelves {
+            data: value.clone(),
+            groups: self.personal_mixes.borrow()["groups"].clone(),
+            show_waves: settings::pref_bool("home_show_waves", true),
+            mix_columns,
+        };
+        if self.rendered_shelves.borrow().as_ref() == Some(&shelves) {
+            return;
+        }
+        if self.navigation_stage.dismissing() {
+            let ui = Rc::downgrade(self);
+            self.navigation_stage.after_transition(move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.fill_home(&shelves.data);
+                }
+            });
+            return;
+        }
         while let Some(child) = self.shelves.first_child() {
             self.shelves.remove(&child);
         }
@@ -152,6 +174,7 @@ impl Ui {
                 },
                 "quick-card",
             );
+            b.set_widget_name(&format!("home-{path}"));
             b.set_hexpand(true);
             if path == "mix" || path == "wave" {
                 let seeds = api::tracks(if path == "mix" {
@@ -208,10 +231,14 @@ impl Ui {
                 _ => u.navigate_from_widget(path, source),
             });
             quick.insert(&b, -1);
+            if path == "wave" && let Some(row) = b.parent() {
+                self.taste.widget.bind_property("visible", &row, "visible")
+                    .invert_boolean().sync_create().build();
+            }
         }
         self.shelves.append(&quick);
-        if settings::pref_bool("home_show_mixes", true)
-            && let Some(groups) = self.personal_mixes.borrow()["groups"].as_array()
+        if let Some(columns) = shelves.mix_columns
+            && let Some(groups) = shelves.groups.as_array()
         {
             if !groups.is_empty() {
                 self.shelves
@@ -221,9 +248,7 @@ impl Ui {
             grid.set_selection_mode(gtk::SelectionMode::None);
             grid.set_homogeneous(true);
             grid.set_widget_name("home-mix-grid");
-            grid.set_max_children_per_line(
-                read_pref("home_grid_columns").as_u64().unwrap_or(6).clamp(2, 6) as u32,
-            );
+            grid.set_max_children_per_line(columns);
             grid.set_column_spacing(12);
             grid.set_row_spacing(12);
             for group in groups {
@@ -249,7 +274,7 @@ impl Ui {
             }
             self.shelves.append(&grid);
         }
-        if settings::pref_bool("home_show_waves", true)
+        if shelves.show_waves
             && let Some(tracks) = value["daily"].as_array() {
             self.shelves
                 .append(&label("Волны по вашим трекам", "section-title"));
@@ -323,6 +348,7 @@ impl Ui {
                 .build();
             self.shelves.append(&scroll);
         }
+        self.rendered_shelves.replace(Some(shelves));
     }
     pub(super) fn shuffle_queue(self: &Rc<Self>) {
         let start = (self.index.get() + 1).max(self.user_queue_end.get() + 1);

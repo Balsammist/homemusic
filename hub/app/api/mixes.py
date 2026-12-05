@@ -25,7 +25,7 @@ from app.config import get_settings
 from app.db import get_session
 from app.jobs.queue import notify
 from app.library.owned import annotate_tracks
-from app.mixes import core
+from app.mixes import core, wave
 from app.mixes.build import GENERATOR_TITLES, MODE_TITLES
 from app.models import Job, Mix, MixItem, MixSettings, Track, User
 from app.services import svc
@@ -75,7 +75,7 @@ async def today(user: User = Depends(current_user), s: AsyncSession = Depends(ge
     """The user's current mix (lives until the next one), or None with the settings and whether to onboard."""
     mix = await core.current_mix(s, user.id)
     st = await settings_out(s, user.id)
-    onboarding = mix is None and not st.artists and not await core.has_history(s, user.id)
+    onboarding = mix is None and not st.artists and not await wave.has_personal_seeds(s, user)
     return MixTodayOut(mix=await mix_out(s, mix, user.id) if mix else None, building=await _building(s, user.id),
                        settings=st, onboarding=onboarding)
 

@@ -143,7 +143,13 @@ class NavidromeClient:
 
     async def get_artists(self) -> list[dict]:
         """All artists (the alphabetical index flattened)."""
-        index = (await self.call("getArtists")).get("artists", {}).get("index", [])
+        try:
+            body = await self.call("getArtists")
+        except SubsonicError as exc:
+            if exc.code == 70:  # Navidrome's empty artist index
+                return []
+            raise
+        index = body.get("artists", {}).get("index", [])
         return [a for group in index for a in group.get("artist", [])]
 
     async def get_album_list2(self, type_: str = "newest", size: int = 50, offset: int = 0) -> list[dict]:

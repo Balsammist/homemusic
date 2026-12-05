@@ -254,7 +254,7 @@ must publish the exact schema together with server support. This extension does 
 ## «Микс дня» and the taste (MIXES.md 6)
 | Method | Path | Body → Response |
 |---|---|---|
-| GET | `/api/mixes/today` | `MixTodayOut` `{mix: MixOut \| null, building, settings: MixSettingsOut, onboarding}`. `mix` — the user's current mix (lives until the next one); `null` — none yet. `building` — a build is queued or running. `onboarding` — no history, no picked artists and no mix: show «Что вы слушаете?» |
+| GET | `/api/mixes/today` | `MixTodayOut` `{mix: MixOut \| null, building, settings: MixSettingsOut, onboarding}`. `mix` — the user's current mix (lives until the next one); `null` — none yet. `building` — a build is queued or running. `onboarding` — no current mix, no picked artists and no usable seeds for «Моя волна»: show «Что вы слушаете?» |
 | GET | `/api/mixes/{id}` | `MixOut`; another user's (not admin) or unknown → `404` |
 | GET | `/api/mixes/settings` | `MixSettingsOut` `{mode, mix_hour, timezone, next_build_at, nd_playlist_id, artists}` |
 | PUT | `/api/mixes/settings` | `MixSettingsIn` `{mode?: normal\|favorites\|discover, mix_hour?: 0…23}` → `MixSettingsOut` (else `422`). A new mode makes the next mix, a new hour — from the next day |

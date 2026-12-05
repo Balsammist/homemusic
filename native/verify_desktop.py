@@ -11,7 +11,7 @@ import sys
 import time
 import traceback
 
-from fixture_backend import backend, TRACKS
+from fixture_backend import backend, ColdStartFixture, TRACKS
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -83,6 +83,10 @@ with sync_playwright() as p:
                 page.keyboard.press(command['key_only'])
                 Path(command['reply']).write_text(json.dumps({'ok':True}))
                 continue
+            if command.get('click_only'):
+                page.mouse.click(x, y, button=command['button'])
+                Path(command['reply']).write_text(json.dumps({'ok':True}))
+                continue
             if command.get('hover_only'):
                 page.wait_for_timeout(250)
                 page.screenshot(path=str(Path(command['reply']).with_suffix('.png')))
@@ -134,11 +138,11 @@ with sync_playwright() as p:
     def click_panel(self, state):
         self.pointer(state, state['panel_button_rect'], 0)
 
-    def pointer(self, state, rect, dx, hold_ms=0, dy=0, button="left", escape_after=False, release_before_move=False, key_only=None, hover_only=False, frames=False, escape_during=False):
+    def pointer(self, state, rect, dx, hold_ms=0, dy=0, button="left", escape_after=False, release_before_move=False, key_only=None, hover_only=False, frames=False, escape_during=False, click_only=False):
         self.pointer_serial += 1
         reply = self.output/f'pointer-{self.pointer_serial}.json'
         command = dict(size=[state['width'], state['height']], x=rect[0]+rect[2]/2,
-                       y=rect[1]+rect[3]/2, dx=dx, dy=dy, hold_ms=hold_ms, button=button, escape_after=escape_after, release_before_move=release_before_move, key_only=key_only, hover_only=hover_only, frames=frames, escape_during=escape_during, reply=str(reply))
+                       y=rect[1]+rect[3]/2, dx=dx, dy=dy, hold_ms=hold_ms, button=button, escape_after=escape_after, release_before_move=release_before_move, key_only=key_only, hover_only=hover_only, frames=frames, escape_during=escape_during, click_only=click_only, reply=str(reply))
         viewer = self.processes[-1]
         viewer.stdin.write((json.dumps(command)+'\n').encode())
         viewer.stdin.flush()
@@ -218,7 +222,7 @@ class NativeDisplay(VirtualDisplay):
 
     def pointer(self, state, rect, dx, hold_ms=0, dy=0, button="left", escape_after=False,
                 release_before_move=False, key_only=None, hover_only=False, frames=False,
-                escape_during=False):
+                escape_during=False, click_only=False):
         self.pointer_serial += 1
         button = {'left': 1, 'middle': 2, 'right': 3}[button]
 
@@ -241,6 +245,9 @@ class NativeDisplay(VirtualDisplay):
         move(0)
         if key_only:
             run('key', key_only)
+            return
+        if click_only:
+            run('click', button)
             return
         if hover_only:
             time.sleep(.25)
@@ -396,6 +403,206 @@ class Instance:
             self.log.close()
 
 
+def check_status_insets(state):
+    x, y, _, height = state['progress-status']
+    if state['sidebar_open']:
+        sidebar_x, _, sidebar_width, _ = state['ux']['sidebar']
+        left_edge = sidebar_x + sidebar_width
+    else:
+        left_edge = 0
+    left = x - left_edge
+    bottom = state['height'] - state['chrome']['bottom'] - (y + height)
+    assert abs(left - 12) <= 1 and abs(left - bottom) <= 1, (left, bottom)
+
+
+def check_cold_start(output, display, captures):
+    def widget(app, name):
+        rect = app.rpc(probe_widget=name)['widget_rect']
+        return rect if rect and rect[2] > 0 and rect[3] > 0 else None
+
+    def click(app, name):
+        app.until(lambda _: widget(app, name))
+        state = app.rpc(probe_widget=name)
+        display.pointer(state, state['widget_rect'], 0)
+
+    def type_keys(app, *keys):
+        state = app.rpc(probe_widget='taste-search')
+        for key in keys:
+            display.pointer(state, state['widget_rect'], 0, key_only=key)
+
+    with backend(ColdStartFixture()) as (fixture, base):
+        fixture.fail('/api/taste/onboarding', True)
+        app = Instance(output, 'cold-start', base)
+        try:
+            app.until(lambda s: s['page'] == 'home' and s['status'] == '')
+            app.resize(960)
+            assert widget(app, 'taste-picker') and not widget(app, 'home-wave')
+            app.until(lambda _: widget(app, 'taste-retry'))
+            fixture.fail('/api/taste/onboarding', False)
+            click(app, 'taste-retry')
+            app.until(lambda _: widget(app, 'taste-artist-dz:3'))
+            captures.append(app.screenshot('cold-start-artist-picker'))
+            for i in (1, 2):
+                click(app, f'taste-artist-dz:{i}')
+            click(app, 'taste-submit')
+            assert not any(r['path'] == '/api/taste/artists' for r in fixture.requests)
+
+            click(app, 'taste-search')
+            space = 'space' if isinstance(display, NativeDisplay) else 'Space'
+            type_keys(app, 'A', 'r', 't', 'i', 's', 't', space, '3')
+            app.until(lambda _: (widget(app, 'taste-artist-dz:3')
+                                 and not widget(app, 'taste-artist-dz:4')))
+            assert any(r['query'].get('q') == ['Artist 3'] for r in fixture.requests)
+            assert widget(app, 'taste-picked-dz:1') and widget(app, 'taste-picked-dz:2')
+            click(app, 'taste-artist-dz:3')
+            app.until(lambda _: widget(app, 'taste-picked-dz:3'))
+            for selected in (False, True):
+                state = app.rpc(probe_widget='taste-artist-dz:3')
+                display.pointer(state, state['widget_rect'], 0, key_only=space)
+                app.until(lambda _: bool(widget(app, 'taste-picked-dz:3')) == selected)
+            click(app, 'taste-search')
+            if isinstance(display, NativeDisplay):
+                type_keys(app, 'ctrl+a', 'BackSpace')
+            else:
+                type_keys(app, 'Control+a', 'Backspace')
+            app.until(lambda _: widget(app, 'taste-artist-dz:6'))
+            for i in (4, 5, 6):
+                click(app, f'taste-artist-dz:{i}')
+            assert not widget(app, 'taste-picked-dz:6')
+            click(app, 'taste-picked-dz:2')
+            click(app, 'taste-artist-dz:6')
+
+            app.rpc('search', query='all')
+            app.until(lambda s: s['page'] == 'search:all' and s['items'] > 0 and s['status'] == '')
+            app.rpc('play', index=0)
+            app.until(lambda s: s['position'] > 0.)
+            app.rpc('navigate', page='home')
+            app.until(lambda s: s['page'] == 'home' and s['status'] == '' and widget(app, 'taste-picked-dz:6'))
+            captures.append(app.screenshot('cold-start-selected-artists-with-player'))
+            fixture.fail('/api/taste/artists', True)
+            click(app, 'taste-submit')
+            app.until(lambda _: any(r['path'] == '/api/taste/artists' and r['status'] == 503
+                                    for r in fixture.requests))
+            assert widget(app, 'taste-picked-dz:6')
+            fixture.fail('/api/taste/artists', False)
+            click(app, 'taste-submit')
+            state = app.until(lambda s: 'Исполнители сохранены' in s['status'] and s['progress-status'])
+            assert fixture.picked == ['dz:1', 'dz:3', 'dz:4', 'dz:5', 'dz:6']
+            assert not widget(app, 'taste-picker') and widget(app, 'home-wave')
+            assert state['position'] > 0.
+            check_status_insets(state)
+            x, y, _, height = state['progress-status']
+            assert y + height < state['player-like'][1] and abs(x - state['player-like'][0]) < 110
+            captures.append(app.screenshot('status-above-player'))
+            app.rpc('library_toggle')
+            collapsed = app.until(lambda s: s['sidebar_width'] <= 1 and s['progress-status'])
+            check_status_insets(collapsed)
+            app.rpc('library_toggle')
+            app.until(lambda s: s['sidebar_open'] and s['sidebar_width'] >= 256)
+            click(app, 'home-wave')
+            app.until(lambda s: s['page'] == 'wave' and s['items'] == 5)
+        finally:
+            app.close()
+
+    with backend(ColdStartFixture(report_onboarding=False)) as (fixture, base):
+        app = Instance(output, 'cold-wave', base)
+        try:
+            app.until(lambda s: s['page'] == 'home' and s['status'].startswith('404:'))
+            app.resize(960)
+            click(app, 'home-wave')
+            app.until(lambda s: s['page'] == 'home' and s['status'] == '' and widget(app, 'taste-artist-dz:1'))
+            assert any(r['path'] == '/api/wave/start' and r['status'] == 409 for r in fixture.requests)
+        finally:
+            app.close()
+
+
+def check_container_frames(app, captures, name, *, shared_artwork=False):
+    deadline = time.monotonic() + 2
+    frames = 0
+    captured = False
+    artwork_seen = False
+    while time.monotonic() < deadline:
+        state = app.rpc()
+        motion = state['navigation_motion']
+        if frames and motion['progress'] is None:
+            break
+        if shared_artwork and state['shared_artwork_progress'] is not None:
+            assert state['shared_artwork_clip'] == state['page_stage_rect']
+            assert motion['origin'][0] >= state['page_stage_rect'][2]
+            artwork_seen = True
+        if motion['progress'] is not None and motion['container']:
+            x, y, width, height = motion['container']
+            _, _, pane_width, pane_height = state['page_stage_rect']
+            assert x >= 0 and y >= 0 and x + width <= pane_width + 1 and y + height <= pane_height + 1, (
+                motion, state['page_stage_rect'])
+            frames += 1
+            if name and not captured and motion['progress'] >= .18:
+                screenshot = app.rpc('screenshot', name=name)['screenshot']
+                if 'path' in screenshot:
+                    captures.append(screenshot['path'])
+                    captured = True
+        time.sleep(.012)
+    assert frames and motion['progress'] is None, motion
+    assert not shared_artwork or artwork_seen
+    return motion['first_paint_us']
+
+
+def check_navigation_motion(app, captures):
+    previous_mode = app.rpc()['motion_mode']
+    app.rpc('motion', mode=2)
+    app.until(lambda s: s['navigation_motion']['progress'] is None)
+    state = app.rpc('fixture_click_settings', widget='sidebar-mix')
+    assert state['navigation_motion']['origin'][0] < 0
+    ordinary_paint = check_container_frames(app, captures, 'sidebar-transition-frame')
+
+    state = app.rpc('fixture_click_settings', widget='settings-button')
+    _, y, _, height = state['navigation_motion']['origin']
+    assert y + height <= 0 and state['page'] == 'settings' and state['settings_button_tonal']
+    check_container_frames(app, captures, 'settings-transition-frame')
+    state = app.rpc('fixture_click_settings', widget='settings-button')
+    assert state['page'] == 'mix' and not state['settings_button_tonal']
+    assert state['navigation_motion']['duration_ms'] == 280
+    check_container_frames(app, captures, None)
+
+    state = app.rpc('fixture_click_settings', widget='home-button')
+    assert state['page'] == 'home' and state['navigation_motion']['duration_ms'] == 280
+    home_paint = check_container_frames(app, captures, 'home-transition-frame')
+    assert home_paint <= max(60_000, ordinary_paint + 35_000), (ordinary_paint, home_paint)
+
+    # Undo the Home navigation, then return to the original page through history.
+    app.rpc('history_back')
+    check_container_frames(app, captures, None)
+    state = app.rpc('history_back')
+    assert state['page'] == 'home' and state['navigation_motion']['origin'][0] < 0
+    check_container_frames(app, captures, None)
+    captures.append(app.screenshot('sidebar-transition-settled'))
+    app.rpc('motion', mode=previous_mode)
+    return {'ordinary': ordinary_paint, 'home': home_paint}
+
+
+def check_dismissal_frames(app):
+    route = '/api/playlists/large'
+    timings = {}
+    for action, destination in [('home-button', 'home'), ('settings-button', route)]:
+        app.rpc('navigate', page=route, cached=True)
+        app.until(lambda s: s['items'] == 300 and s['status'] == ''
+                  and s['navigation_motion']['progress'] is None)
+        if action == 'settings-button':
+            app.rpc('fixture_click_settings', widget=action)
+            app.until(lambda s: s['settings_visible'] and s['navigation_motion']['progress'] is None)
+        started = app.rpc('fixture_click_settings', widget=action)
+        assert started['page'] == destination and started['navigation_motion']['duration_ms'] == 280
+        settled = app.until(lambda s: s['page'] == destination and s['status'] == ''
+                            and s['navigation_motion']['progress'] is None)
+        motion = settled['navigation_motion']
+        gaps = motion['frame_gaps_us']
+        assert len(gaps) >= 8 and max(gaps) <= 100_000, (action, motion)
+        assert destination == 'home' or settled['items'] == 300
+        timings[action] = {'frames': len(gaps) + 1, 'longest_frame_gap_us': max(gaps),
+                           'first_paint_us': motion['first_paint_us']}
+    return timings
+
+
 def run(output):
     output.mkdir()
     (output/'theme.json').write_text(json.dumps({'primary': '#c3b4ff', 'on_primary': '#2d1761'}))
@@ -411,6 +618,9 @@ def run(output):
     display = test_display(output)
     try:
         display.start()
+        check_cold_start(output, display, captures)
+        checks.append('cold_start_artist_picker_search_limits_retries_save_and_wave')
+        checks.append('status_above_player_beside_sidebar')
         with backend() as (fixture, base):
             requests = fixture.requests
             first = Instance(output, 1, base)
@@ -422,6 +632,9 @@ def run(output):
             checks.append('startup_login_home')
             checks.append('hidden_panel_releases_horizontal_space')
             captures.append(first.screenshot('home'))
+            report['first_navigation_paint_us'] = check_navigation_motion(first, captures)
+            checks.append('expressive_left_sidebar_and_settings_transitions_clip_enter_and_return')
+            checks.append('home_transition_paints_with_ordinary_latency_and_duration')
             for page, count in [('library', 1), ('playlists', 2), ('/api/playlists/fixture-playlist', 6),
                                 ('/api/nd/albums/fixture-album', 6), ('likes', 6)]:
                 first.rpc('navigate', page=page)
@@ -570,9 +783,7 @@ def run(output):
             first.rpc('quick', kind='mix')
             failed = first.until(lambda s: 'Ошибка воспроизведения' in s['status'])
             assert not failed['playing'] and failed['queue'] == 6
-            sx, sy, sw, sh = failed['progress-status']
-            assert 0 < failed['width'] - sx - sw <= 16
-            assert 0 < failed['height'] - failed['chrome']['bottom'] - sy - sh <= 16
+            check_status_insets(failed)
             captures.append(first.screenshot('audio-error'))
             fixture.fail('/fixture/audio.wav', False)
             display.pointer(failed, failed['play_button_rect'], 0)
@@ -748,6 +959,10 @@ def run(output):
             assert abs(ly + lh / 2 - text[1] - text[3] / 2) <= 1
             display.pointer(hd, hd['settings-button'], 0)
             settings = first.until(lambda s: s['settings_visible'] and s['settings_button_tonal'])
+            display.pointer(settings, settings['settings-button'], 0)
+            first.until(lambda s: s['page'] == 'home' and not s['settings_button_tonal'])
+            first.rpc('fixture_click_settings', widget='history-forward')
+            first.until(lambda s: s['page'] == 'settings' and s['settings_button_tonal'])
             first.rpc('history_back')
             hd = first.until(lambda s: s['page'] == 'home' and not s['settings_button_tonal'])
             checks.append('physical_settings_click_tonal_until_navigation_and_centered_transport')
@@ -1205,6 +1420,8 @@ def run(output):
             assert stationary['navigation_motion']['progress'] is None, stationary['navigation_motion']
             checks.append('full_hd_navigation_frames_section_detail_and_reduced_motion')
             first.rpc('motion', mode=2)
+            report['dismissal_frame_budget'] = check_dismissal_frames(first)
+            checks.append('home_and_settings_dismissal_keep_drawing_with_a_300_track_list')
             first.rpc('preferences')
             first.rpc('fixture_select_settings', widget='settings-sections', index=0)
             first.rpc('fixture_select_settings', widget='pref-queue_layout', index=1)
@@ -1233,12 +1450,16 @@ def run(output):
             checks.append('right_panel_lateral_and_equal_album_track_title')
             if os.environ.get('HOMEMUSIC_VERIFY_SHARED_ART'):
                 first.rpc('play_track', track={**TRACKS[0], 'cover_url': '/fixture/cover.png?id=9001'})
-                ready = first.until(lambda s: s['now_has_cover'] and s['now_title_rect'] and s['now_title_rect'][2] > 0)
-                display.pointer(ready, ready['now_title_rect'], 0)
-                first.until(lambda s: s['shared_artwork_progress'] is not None)
-                captures.append(first.screenshot('shared-artwork-flight'))
+                first.rpc('navigate', page='playlists', cached=True)
+                ready = first.until(lambda s: s['page'] == 'playlists' and s['navigation_motion']['progress'] is None
+                                    and s['now_has_cover'] and s['now_title_rect'] and s['now_title_rect'][2] > 0)
+                display.pointer(ready, ready['now_title_rect'], 0, click_only=True)
+                check_container_frames(first, captures, 'right-panel-transition-frame', shared_artwork=True)
                 first.until(lambda s: s['shared_artwork_progress'] is None and s['page'] == '/api/nd/albums/fixture-album')
+                first.rpc('history_back')
+                check_container_frames(first, captures, None)
                 checks.append('now_title_transfers_shared_album_artwork')
+                checks.append('right_panel_transition_and_artwork_stay_inside_center_pane')
             first.rpc('preferences')
             first.rpc('fixture_select_settings', widget='settings-sections', index=1)
             first.rpc('fixture_value_setting', widget='pref-queue_display_limit', value=2)

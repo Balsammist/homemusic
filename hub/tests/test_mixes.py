@@ -615,6 +615,19 @@ async def test_rebuild_is_for_the_admin_and_mixes_are_private(env, monkeypatch) 
     assert r.json() == {"queued": True}
 
 
+async def test_today_onboards_until_the_wave_has_a_seed(env) -> None:
+    client = env["client"]
+    await add_track(1)
+    await add_event(env["admin"], "start", nd="nd1", at=datetime.now(UTC).replace(tzinfo=None))
+    today = await client.get("/api/mixes/today")
+    assert today.status_code == 200 and today.json()["onboarding"] is True
+    assert (await client.post("/api/wave/start", json={})).status_code == 409
+
+    await add_event(env["admin"], "finish", nd="nd1", at=datetime.now(UTC).replace(tzinfo=None))
+    today = await client.get("/api/mixes/today")
+    assert today.status_code == 200 and today.json()["onboarding"] is False
+
+
 async def test_onboarding_picks_artists_and_starts_a_build(env) -> None:
     from app.db import session_scope
     from app.models import Job

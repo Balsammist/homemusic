@@ -204,6 +204,16 @@ async def test_home_rows_and_radio_with_liked_artists_first(env):
     assert types == ["frequent", "newest", "recent", "starred"]
 
 
+async def test_empty_artist_index_keeps_other_home_rows(env):
+    env["state"]["fail"]["getArtists"] = 70
+    c = env["client"]
+    response = await c.get("/api/nd/home")
+    assert response.status_code == 200, response.text
+    assert response.json()["radio"] == []
+    assert response.json()["recent"]
+    assert (await c.get("/api/nd/artists")).json() == []
+
+
 async def test_artists_artist_page_and_album_lists(env):
     c = env["client"]
     assert [a["id"] for a in (await c.get("/api/nd/artists")).json()] == ["arX", "arK"]

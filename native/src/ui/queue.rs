@@ -716,17 +716,35 @@ impl Ui {
         }
     }
     pub(super) fn refresh_track_rows(&self) {
-        let current = self
-            .current
-            .borrow()
-            .as_ref()
-            .map(|t| t.reference.clone())
-            .unwrap_or_default();
-        let key = format!("{}:{}", current, self.playing.get());
-        if *self.row_state.borrow() == key {
+        self.refresh_track_rows_for(self.track_row_playback());
+    }
+
+    pub(super) fn track_row_playback(&self) -> material::RowPlayback {
+        let playing = !self.player.flag("idle-active") && !self.player.flag("pause");
+        self.track_row_playback_for(playing, self.player.loading())
+    }
+
+    pub(super) fn track_row_playback_for(&self, playing: bool, loading: bool) -> material::RowPlayback {
+        use material::RowPlayback;
+        match self.resolving_pause.get() {
+            Some(false) => RowPlayback::Loading,
+            Some(true) => RowPlayback::Idle,
+            None if loading => RowPlayback::Loading,
+            None if playing => RowPlayback::Playing,
+            None => RowPlayback::Idle,
+        }
+    }
+
+    pub(super) fn refresh_track_rows_for(&self, state: material::RowPlayback) {
+        use material::RowPlayback;
+        let track = self.current.borrow();
+        let current = track.as_ref().map(|t| t.reference.as_str());
+        if self.row_state.borrow().as_ref().is_some_and(|(reference, previous)| {
+            reference.as_deref() == current && *previous == state
+        }) {
             return;
         }
-        *self.row_state.borrow_mut() = key;
+        *self.row_state.borrow_mut() = Some((current.map(str::to_owned), state));
         self.active_rows.borrow_mut().retain(|weak| {
             let Some(item) = weak.upgrade() else {
                 return false;
@@ -738,20 +756,21 @@ impl Ui {
                 return true;
             };
             let data = obj.borrow::<Item>();
-            let active = matches!(&*data,Item::Track(t) if t.reference==current);
+            let active = matches!(&*data, Item::Track(t) if Some(t.reference.as_str()) == current);
             if active {
                 row.add_css_class("playing")
             } else {
                 row.remove_css_class("playing")
             }
             if let Ok(button) = child(&row, 0).downcast::<gtk::Button>() {
-                material::set_row_playing(&button, active && self.playing.get());
+                material::set_row_playback(&button, if active { state } else { RowPlayback::Idle });
             }
             true
         });
         self.static_row_plays.borrow_mut().retain(|(widget, reference)| {
             let Some(button) = widget.upgrade() else { return false };
-            material::set_row_playing(&button, reference == &current && self.playing.get());
+            let active = Some(reference.as_str()) == current;
+            material::set_row_playback(&button, if active { state } else { RowPlayback::Idle });
             true
         });
     }

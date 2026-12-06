@@ -732,14 +732,16 @@ impl Ui {
             true,
             |u, _| u.apply_appearance(),
         );
-        append_preview(&player, "Предпросмотр плеера", &material::player_preview());
+        let preview_playing = Rc::new(Cell::new(true));
+        let volume_preview = material::volume_preview(preview_playing.clone());
+        append_preview(&player, "Предпросмотр плеера", &material::player_preview(preview_playing, &volume_preview));
 
         let sliders = group(page, "Громкость и волна");
         self.choice(
             &sliders, "Шкала громкости", "Форма регулятора в нижней панели.", "volume_style",
             material::SEEK_STYLES, pref_index("volume_style", 1, 4), |index| json!(index), changes,
         );
-        append_preview(&sliders, "Предпросмотр громкости", &material::progress_preview(material::Bar::Volume));
+        append_preview(&sliders, "Предпросмотр громкости", &volume_preview);
         for (title, key, options) in [
             ("Высота волны", "wave_height", ["Низкая", "Средняя", "Высокая"]),
             ("Длина волны", "wave_length", ["Короткая", "Средняя", "Длинная"]),
@@ -2053,21 +2055,24 @@ impl Ui {
         let ui = Rc::downgrade(self);
         keys.connect_key_pressed(move |controller, key, _, mods| {
             let Some(ui) = ui.upgrade() else { return glib::Propagation::Proceed };
-            if key == gdk::Key::space
-                && ui.settings.shortcuts.borrow().iter().zip(SHORTCUTS)
-                    .any(|(binding, (action, ..))| matches!(action, Shortcut::Play) && *binding == normalize(key, mods))
-            {
+            if key == gdk::Key::space {
                 let focus = controller.widget().and_downcast::<gtk::Window>()
                     .and_then(|window| gtk::prelude::RootExt::focus(&window));
-                if focus.is_some_and(|widget| {
+                if focus.as_ref().is_some_and(|widget| {
                     widget.is::<gtk::Editable>() || widget.is::<gtk::TextView>()
                         || widget.is_ancestor(&ui.taste.widget)
-                        || in_player_preview(&widget)
                 }) {
                     return glib::Propagation::Proceed;
                 }
-                ui.toggle_play();
-                return glib::Propagation::Stop;
+                let play_binding = ui.settings.shortcuts.borrow().iter().zip(SHORTCUTS)
+                    .any(|(binding, (action, ..))| matches!(action, Shortcut::Play) && *binding == normalize(key, mods));
+                if play_binding {
+                    ui.toggle_play();
+                    return glib::Propagation::Stop;
+                }
+                if normalize(key, mods).1.is_empty() && focus.as_ref().is_some_and(in_player_preview) {
+                    return glib::Propagation::Stop;
+                }
             }
             glib::Propagation::Proceed
         });

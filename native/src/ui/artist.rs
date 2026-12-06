@@ -13,7 +13,103 @@ pub(super) fn count_label(count: usize, forms: [&str; 3]) -> String {
     format!("{count} {form}")
 }
 
+pub(super) fn album_count_label_name(path: &str) -> Option<String> {
+    (path.starts_with("/api/nd/artists/") || path.starts_with("/api/catalog/artist/"))
+        .then(|| format!("artist-album-count:{path}"))
+}
+
+fn album_count_text(count: u64) -> String {
+    count_label(count as usize, ["альбом", "альбома", "альбомов"])
+}
+
+fn update_album_count_labels(widget: &gtk::Widget, counts: &HashMap<String, u64>) {
+    if let Some(path) = widget.widget_name().strip_prefix("artist-album-count:")
+        && let Some(&count) = counts.get(path)
+        && let Some(label) = widget.downcast_ref::<gtk::Label>()
+    {
+        label.set_text(&album_count_text(count));
+        label.set_visible(true);
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        update_album_count_labels(&widget, counts);
+        child = widget.next_sibling();
+    }
+}
+
 impl Ui {
+    pub(super) fn artist_album_subtitle(&self, path: &str) -> String {
+        self.artist_album_counts.borrow().get(path).map_or_else(String::new, |&count| album_count_text(count))
+    }
+
+    pub(super) fn load_artist_album_counts(&self, generation: u64) {
+        let cached = self.artist_album_counts.borrow();
+        let lookups: Vec<_> = self.source_items.borrow().iter().filter_map(|item| {
+            let Item::Card { title, path, .. } = item else { return None };
+            if cached.contains_key(path) {
+                return None;
+            }
+            if let Some(reference) = path.strip_prefix("/api/catalog/artist/")
+                && reference.starts_with("dz:")
+            {
+                Some((path.clone(), "ref", reference.to_owned()))
+            } else if album_count_label_name(path).is_some() && !title.is_empty() {
+                Some((path.clone(), "name", title.clone()))
+            } else {
+                None
+            }
+        }).collect();
+        if lookups.is_empty() {
+            return;
+        }
+        let api = self.api.clone();
+        let latest = self.navigation_request.clone();
+        let tx = self.tx.clone();
+        self.enrichment.run(move || {
+            for batch in lookups.chunks(6) {
+                if latest.load(Ordering::Relaxed) != generation {
+                    break;
+                }
+                let query: Vec<_> = batch.iter().map(|(_, key, value)| (*key, value.as_str())).collect();
+                if let Ok(result) = api.query_with_timeout(
+                    "/api/catalog/artist-album-counts", &query, Duration::from_secs(16),
+                ) {
+                    let counts: HashMap<_, _> = batch.iter().filter_map(|(path, _, value)| {
+                        result[value.as_str()].as_u64().map(|count| (path.clone(), count))
+                    }).collect();
+                    if !counts.is_empty() {
+                        let _ = tx.send_blocking(Event::ArtistAlbumCounts(generation, counts));
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn apply_artist_album_counts(&self, generation: u64, counts: HashMap<String, u64>) {
+        self.artist_album_counts.borrow_mut().extend(counts.iter().map(|(path, &count)| (path.clone(), count)));
+        if self.request.get() != generation {
+            return;
+        }
+        let update = |item: &mut Item| {
+            if let Item::Card { path, sub, .. } = item && let Some(&count) = counts.get(path) {
+                *sub = album_count_text(count);
+                return true;
+            }
+            false
+        };
+        for item in self.source_items.borrow_mut().iter_mut() {
+            update(item);
+        }
+        for (index, item) in self.items.borrow_mut().iter_mut().enumerate() {
+            if update(item)
+                && let Some(object) = self.model.item(index as u32).and_downcast::<glib::BoxedAnyObject>()
+            {
+                *object.borrow_mut::<Item>() = item.clone();
+            }
+        }
+        update_album_count_labels(self.window.upcast_ref(), &counts);
+    }
+
     pub(super) fn fill_artist(self: &Rc<Self>, v: &Value) {
         self.artist_covers.borrow_mut().clear();
         let weak = Rc::downgrade(self);

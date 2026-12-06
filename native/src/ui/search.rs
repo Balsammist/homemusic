@@ -121,7 +121,12 @@ impl Ui {
         let description = label(subtitle, "small muted");
         description.set_max_width_chars(16);
         description.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        if !subtitle.is_empty() {
+        let album_count = artist::album_count_label_name(path);
+        if let Some(widget_name) = &album_count {
+            description.set_widget_name(widget_name);
+            description.set_visible(!subtitle.is_empty());
+        }
+        if !subtitle.is_empty() || album_count.is_some() {
             column.append(&description);
         }
         let footer = hbox(6);
@@ -134,7 +139,7 @@ impl Ui {
             "small muted",
         ));
 
-        if subtitle.is_empty() {
+        if subtitle.is_empty() && album_count.is_none() {
             column.append(&footer);
         }
         card.set_child(Some(&column));
@@ -377,7 +382,8 @@ impl Ui {
         let play = material::row_play_button(&row);
         play.add_css_class("row-action");
         let active = self.current.borrow().as_ref().is_some_and(|current| current.reference == track.reference);
-        material::set_row_playing(&play, active && self.playing.get());
+        let state = if active { self.track_row_playback() } else { material::RowPlayback::Idle };
+        material::set_row_playback(&play, state);
         {
             let mut rows = self.static_row_plays.borrow_mut();
             rows.retain(|(widget, _)| widget.upgrade().is_some());

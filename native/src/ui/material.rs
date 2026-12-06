@@ -439,6 +439,13 @@ pub(super) fn lyrics_icon() -> gtk::DrawingArea {
     icon
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowPlayback {
+    Idle,
+    Loading,
+    Playing,
+}
+
 pub(super) fn row_play_button(row: &gtk::Box) -> gtk::Button {
     row.add_css_class("track-list-row");
     let button = icon_button("media-playback-start-symbolic", "Слушать трек", "flat track-play");
@@ -446,30 +453,54 @@ pub(super) fn row_play_button(row: &gtk::Box) -> gtk::Button {
     let face = gtk::Overlay::new();
     button.set_child(gtk::Widget::NONE);
     face.set_child(Some(&glyph));
-    let level = row_play_level();
-    level.set_visible(false);
-    face.add_overlay(&level);
+    let status = gtk::Stack::new();
+    status.set_halign(gtk::Align::Center);
+    status.set_valign(gtk::Align::Center);
+    status.set_can_target(false);
+    status.add_named(&row_play_level(), Some("playing"));
+    let loading = loading_indicator(24);
+    loading.set_widget_name("track-row-loading-indicator");
+    loading.add_css_class("track-play-loading");
+    status.add_named(&loading, Some("loading"));
+    status.set_visible(false);
+    face.add_overlay(&status);
     button.set_child(Some(&face));
     button
 }
 
-pub(super) fn set_row_playing(button: &gtk::Button, playing: bool) {
+pub(super) fn set_row_playback(button: &gtk::Button, state: RowPlayback) {
     let Some(face) = button.child().and_downcast::<gtk::Overlay>() else { return };
-    let (Some(icon), Some(level)) = (face.child().and_downcast::<gtk::Label>(), face.last_child()) else { return };
-    let name = if playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" };
+    let (Some(icon), Some(status)) = (
+        face.child().and_downcast::<gtk::Label>(),
+        face.last_child().and_downcast::<gtk::Stack>(),
+    ) else { return };
+    let name = if state == RowPlayback::Idle { "media-playback-start-symbolic" } else { "media-playback-pause-symbolic" };
     icon.set_text(glyph(name));
-    let action = if playing { "Пауза" } else { "Слушать трек" };
+    let (action, indicator) = match state {
+        RowPlayback::Idle => ("Слушать трек", None),
+        RowPlayback::Loading => ("Загрузка · Пауза", Some("loading")),
+        RowPlayback::Playing => ("Пауза", Some("playing")),
+    };
     set_action_label(button, action);
-    if playing {
-        button.add_css_class("playing-level");
-    } else {
-        button.remove_css_class("playing-level");
+    for (class, visible) in [
+        ("playing-level", state == RowPlayback::Playing),
+        ("loading-level", state == RowPlayback::Loading),
+    ] {
+        if visible {
+            button.add_css_class(class);
+        } else {
+            button.remove_css_class(class);
+        }
     }
-    level.set_visible(playing);
+    if let Some(indicator) = indicator {
+        status.set_visible_child_name(indicator);
+    }
+    status.set_visible(indicator.is_some());
 }
 
-pub(super) fn row_play_level() -> gtk::DrawingArea {
+fn row_play_level() -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
+    area.set_widget_name("track-row-playing-level");
     area.add_css_class("track-play-level");
     area.set_size_request(24, 24);
     area.set_halign(gtk::Align::Center);
@@ -839,7 +870,7 @@ impl WaveMotion {
         animate: bool,
         frame: i64,
     ) -> bool {
-        let target = if playing && !dragging && animate { options.amplitude } else { 0. };
+        let target = if playing && animate { options.amplitude } else { 0. };
         let speed = match bar {
             Bar::Progress => options.wave_transition_speed,
             Bar::Volume => 1.,
@@ -856,10 +887,16 @@ impl WaveMotion {
     }
 }
 
-pub(super) fn repaint_wave(ui: &Ui, playing: bool, dragging: bool, frame: i64) -> bool {
+pub(super) fn repaint_wave(
+    ui: &Ui,
+    progress_playing: bool,
+    volume_playing: bool,
+    dragging: bool,
+    frame: i64,
+) -> bool {
     let options = BARS.get();
     let animate = motion::enabled(ui.motion_mode.get());
-    let update = |state: &Cell<WaveMotion>, bar, dragging| {
+    let update = |state: &Cell<WaveMotion>, bar, playing, dragging| {
         let original = state.get();
         let mut wave = original;
         let enabled = options.variant(bar) == 2;
@@ -870,11 +907,13 @@ pub(super) fn repaint_wave(ui: &Ui, playing: bool, dragging: bool, frame: i64) -
             || original.handle.value != wave.handle.value);
         (running, changed)
     };
-    let (progress, progress_changed) = PROGRESS_WAVE.with(|wave| update(wave, Bar::Progress, dragging));
+    let (progress, progress_changed) =
+        PROGRESS_WAVE.with(|wave| update(wave, Bar::Progress, progress_playing, dragging));
     if progress_changed {
         ui.timeline.canvas.queue_draw();
     }
-    let (volume, volume_changed) = VOLUME_WAVE.with(|wave| update(wave, Bar::Volume, false));
+    let (volume, volume_changed) =
+        VOLUME_WAVE.with(|wave| update(wave, Bar::Volume, volume_playing, false));
     if volume_changed
         && let Some(canvas) = ui.volume_control.parent()
             .and_downcast::<gtk::Overlay>()
@@ -885,14 +924,13 @@ pub(super) fn repaint_wave(ui: &Ui, playing: bool, dragging: bool, frame: i64) -
     progress || volume
 }
 
-pub(super) fn player_preview() -> gtk::Box {
+pub(super) fn player_preview(playing: Rc<Cell<bool>>, volume: &gtk::DrawingArea) -> gtk::Box {
     let sample = vbox(2);
     sample.add_css_class("player");
     sample.add_css_class("player-preview");
     sample.add_css_class("interactive-player-preview");
     let TrackControls { row, play, previous, next, face } = TrackControls::new("preview-player");
     row.set_halign(gtk::Align::Center);
-    let playing = Rc::new(Cell::new(false));
     let track = Rc::new(Cell::new(1_i32));
     let caption = label("Трек 2 из 3", "small muted");
     caption.set_widget_name("preview-player-track");
@@ -901,9 +939,7 @@ pub(super) fn player_preview() -> gtk::Box {
     scale.set_value(0.42);
     let progress = player_preview_progress(&scale, playing.clone());
     let painter = progress.child().unwrap().downgrade();
-    play.connect_clicked(move |play| {
-        let active = !playing.get();
-        playing.set(active);
+    let update_play = move |play: &gtk::Button, active| {
         if active {
             play.add_css_class("transport-playing");
         } else {
@@ -911,8 +947,18 @@ pub(super) fn player_preview() -> gtk::Box {
         }
         face.update(active, false);
         set_action_label(play, if active { "Пауза" } else { "Воспроизвести" });
+    };
+    update_play(&play, true);
+    let volume = volume.downgrade();
+    play.connect_clicked(move |play| {
+        let active = !playing.get();
+        playing.set(active);
+        update_play(play, active);
         if let Some(painter) = painter.upgrade() {
             painter.queue_draw();
+        }
+        if let Some(volume) = volume.upgrade() {
+            volume.queue_draw();
         }
     });
     for (button, step) in [(previous, -1), (next, 1)] {
@@ -930,7 +976,10 @@ pub(super) fn player_preview() -> gtk::Box {
     sample
 }
 
-fn player_preview_progress(scale: &gtk::Scale, playing: Rc<Cell<bool>>) -> gtk::Overlay {
+fn player_preview_progress(
+    scale: &gtk::Scale,
+    playing: Rc<Cell<bool>>,
+) -> gtk::Overlay {
     let root = gtk::Overlay::new();
     root.add_css_class("audio-control");
     let canvas = gtk::DrawingArea::new();
@@ -975,7 +1024,10 @@ fn player_preview_progress(scale: &gtk::Scale, playing: Rc<Cell<bool>>) -> gtk::
     canvas.connect_map(|canvas| canvas.queue_draw());
 
     let input = scale.downgrade();
-    let wave = Cell::new(WaveMotion::new());
+    let wave = Cell::new(WaveMotion {
+        amplitude: WaveSpring::new(BARS.get().amplitude),
+        ..WaveMotion::new()
+    });
     let wave_running = Rc::new(Cell::new(false));
     let ticking = Rc::new(Cell::new(false));
     canvas.set_draw_func(move |widget, cr, w, h| {
@@ -1009,47 +1061,45 @@ fn player_preview_progress(scale: &gtk::Scale, playing: Rc<Cell<bool>>) -> gtk::
     root
 }
 
-pub(super) fn progress_preview(bar: Bar) -> gtk::DrawingArea {
+pub(super) fn volume_preview(playing: Rc<Cell<bool>>) -> gtk::DrawingArea {
     let canvas = gtk::DrawingArea::new();
+    canvas.set_widget_name("preview-volume-progress");
     canvas.add_css_class("theme-painted");
-    canvas.add_css_class("slider-preview");
     canvas.set_content_width(180);
     canvas.set_content_height(SLIDER_HEIGHT);
-    canvas.set_hexpand(matches!(bar, Bar::Progress));
-    if matches!(bar, Bar::Volume) {
-        canvas.set_halign(gtk::Align::Start);
-    }
+    canvas.set_halign(gtk::Align::Start);
+    let wave = Cell::new(WaveMotion {
+        amplitude: WaveSpring::new(BARS.get().amplitude),
+        ..WaveMotion::new()
+    });
     let ticking = Rc::new(Cell::new(false));
+    let wave_running = Rc::new(Cell::new(false));
     canvas.set_draw_func(move |widget, cr, w, h| {
-        draw_progress(widget, cr, w, h, 0.58, false, bar, None);
-        if preview_animated(widget, bar) && !ticking.replace(true) {
-            let ticking = ticking.clone();
+        let options = BARS.get();
+        let mut current = wave.get();
+        let active = options.volume == 2 && playing.get();
+        let animate = motion::enabled(1);
+        wave_running.set(current.update(options, Bar::Volume, active, false,
+            options.volume == 2 && animate, glib::monotonic_time()));
+        if active && !animate {
+            current.amplitude = WaveSpring::new(options.amplitude);
+        }
+        wave.set(current);
+        draw_progress(widget, cr, w, h, 0.58, false, Bar::Volume, Some(current));
+        if wave_running.get() && widget.is_mapped() && !ticking.replace(true) {
+            let (wave_running, ticking) = (wave_running.clone(), ticking.clone());
             widget.add_tick_callback(move |widget, _| {
-                if !preview_animated(widget, bar) {
+                if wave_running.get() && widget.is_mapped() {
+                    widget.queue_draw();
+                    glib::ControlFlow::Continue
+                } else {
                     ticking.set(false);
-                    return glib::ControlFlow::Break;
+                    glib::ControlFlow::Break
                 }
-                widget.queue_draw();
-                glib::ControlFlow::Continue
             });
         }
     });
     canvas
-}
-
-fn preview_animated(widget: &gtk::DrawingArea, bar: Bar) -> bool {
-    let options = BARS.get();
-    widget.is_mapped()
-        && options.variant(bar) == 2
-        && options.wave_speed > 0.
-        && motion::enabled(1)
-        && widget
-            .ancestor(gtk::ScrolledWindow::static_type())
-            .is_none_or(|scroll| {
-                widget.compute_bounds(&scroll).is_some_and(|bounds| {
-                    bounds.y() < scroll.height() as f32 && bounds.y() + bounds.height() > 0.
-                })
-            })
 }
 
 pub(super) fn test_state() -> Value {
@@ -1128,17 +1178,7 @@ fn draw_progress(
             Bar::Progress => PROGRESS_WAVE.get(),
             Bar::Volume => VOLUME_WAVE.get(),
         });
-        let preview = canvas.has_css_class("slider-preview");
-        let (amplitude, phase, handle) = if preview {
-            let phase = if motion::enabled(1) {
-                (glib::monotonic_time() as f64 / 1_000_000. * options.wave_speed) % options.wavelength
-            } else {
-                0.
-            };
-            (options.amplitude, phase, WAVE_HANDLE)
-        } else {
-            (wave.amplitude.value, wave.phase, wave.handle.value)
-        };
+        let (amplitude, phase, handle) = (wave.amplitude.value, wave.phase, wave.handle.value);
         let gap = handle / 2. + 4.;
         cr.set_line_width(WAVE_STROKE);
         cr.set_line_cap(gtk::cairo::LineCap::Round);
@@ -1151,9 +1191,12 @@ fn draw_progress(
         }
         let wave_end = x - gap;
         if wave_end > inset {
-            let ramp = (ratio.min(1. - ratio) / 0.1).min(1.);
+            let amplitude = match bar {
+                Bar::Progress => amplitude,
+                Bar::Volume => amplitude * (ratio.min(1. - ratio) / 0.1).min(1.),
+            };
             tint(active);
-            draw_wave(cr, inset, wave_end, y, amplitude * ramp, phase, options.wavelength);
+            draw_wave(cr, inset, wave_end, y, amplitude, phase, options.wavelength);
         }
         if focused {
             cr.set_source_rgba(active.red().into(), active.green().into(), active.blue().into(), 0.15);

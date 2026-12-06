@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
+import unicodedata
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import AlbumOut, ArtistPageOut, TrackOut
 from app.auth import current_user, user_navidrome
+from app.catalog.deezer import CatalogNotFound, DeezerError
 from app.catalog.models import ArtistPage, CatalogAlbum, CatalogTrack, split_ref
 from app.db import get_session
 from app.library.owned import annotate_albums, annotate_tracks
@@ -18,6 +22,7 @@ from app.models import User
 from app.services import svc
 
 router = APIRouter(prefix="/api/catalog", tags=["catalog"])
+log = logging.getLogger(__name__)
 
 
 def _split(ref: str) -> tuple[str, str]:
@@ -55,6 +60,48 @@ async def get_album(ref: str) -> CatalogAlbum:
             raise HTTPException(404, "Альбом не найден") from e
         raise HTTPException(502, f"Каталог недоступен: {e}") from e
     raise HTTPException(404, "Альбом не найден")
+
+
+@router.get("/artist-album-counts", response_model=dict[str, int])
+async def artist_album_counts(
+    name: list[str] = Query(default=[], max_length=8),
+    ref: list[str] = Query(default=[], max_length=8),
+    user: User = Depends(current_user),
+):
+    deezer = svc.deezer
+    if deezer is None:
+        return {}
+
+    def artist_key(value: str) -> str:
+        return unicodedata.normalize("NFC", " ".join(value.split()).casefold())
+
+    async def count(value: str, is_ref: bool) -> int | None:
+        async def lookup() -> int | None:
+            if is_ref:
+                artist_id = value.removeprefix("dz:")
+                if not value.startswith("dz:") or not artist_id.isascii() or not artist_id.isdigit():
+                    return None
+            else:
+                if not value.strip() or len(value) > 300:
+                    return None
+                result = await deezer.search(value, kinds=("artist",), limit=8)
+                key = artist_key(value)
+                matches = {a.id for a in result.artists if artist_key(a.name) == key}
+                if len(matches) != 1:
+                    return None
+                artist_id = matches.pop()
+            return sum(album.record_type == "album" for album in await deezer.get_artist_albums(artist_id))
+
+        try:
+            return await asyncio.wait_for(lookup(), timeout=12)
+        except (CatalogNotFound, DeezerError, httpx.HTTPError, TimeoutError):
+            log.debug("Artist album count unavailable for %r", value, exc_info=True)
+            return None
+
+    names = list(dict.fromkeys(name))
+    refs = list(dict.fromkeys(ref))
+    counts = await asyncio.gather(*(count(value, False) for value in names), *(count(value, True) for value in refs))
+    return {value: n for value, n in zip(names + refs, counts, strict=True) if n is not None}
 
 
 @router.get("/artist/{ref}", response_model=ArtistPageOut)

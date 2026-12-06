@@ -214,6 +214,39 @@ async def test_empty_artist_index_keeps_other_home_rows(env):
     assert (await c.get("/api/nd/artists")).json() == []
 
 
+async def test_catalog_album_counts_are_independent_of_the_library(env, monkeypatch):
+    from app.catalog.deezer import CatalogNotFound, map_album, map_artist
+    from app.catalog.models import SearchResults
+    from app.services import svc
+
+    kino = map_artist({"id": "1", "name": "Кино"})
+    other = map_artist({"id": "2", "name": "Новый артист"})
+    album = map_album({"id": "10", "title": "Альбом"})
+
+    async def search(name, *, kinds, limit):
+        assert kinds == ("artist",)
+        matches = [kino] if name == "Кино" else [other, other.model_copy(update={"id": "3"})]
+        return SearchResults(artists=matches)
+
+    async def albums(artist_id):
+        if artist_id == "1":
+            return [album, album.model_copy(update={"record_type": "single"})]
+        if artist_id == "2":
+            return [album, album.model_copy(update={"id": "another"}), album.model_copy(update={"record_type": "ep"})]
+        if artist_id == "4":
+            return []
+        raise CatalogNotFound(artist_id)
+
+    monkeypatch.setattr(svc.deezer, "search", search)
+    monkeypatch.setattr(svc.deezer, "get_artist_albums", albums, raising=False)
+    response = await env["client"].get("/api/catalog/artist-album-counts", params=[
+        ("name", "Кино"), ("name", "Новый артист"),
+        ("ref", "dz:2"), ("ref", "dz:4"), ("ref", "dz:5"), ("ref", "nd:arK"),
+    ])
+    assert response.status_code == 200
+    assert response.json() == {"Кино": 1, "dz:2": 2, "dz:4": 0}
+
+
 async def test_artists_artist_page_and_album_lists(env):
     c = env["client"]
     assert [a["id"] for a in (await c.get("/api/nd/artists")).json()] == ["arX", "arK"]

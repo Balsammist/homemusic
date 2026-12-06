@@ -550,11 +550,14 @@ button.now-artist-name:hover label { text-decoration-line: underline; }
 button.track-play .track-play-level { color: @hm_primary; opacity: 0; }
 button.track-play.playing-level .track-play-level { opacity: 1; }
 button.track-play.playing-level .md-icon { opacity: 0; }
+button.track-play.loading-level .md-icon { opacity: 0; }
+button.track-play .track-play-loading { color: @hm_primary; }
 .track-list-row:hover button.track-play.playing-level .track-play-level,
 .track-list-row:focus-within button.track-play.playing-level .track-play-level { opacity: 0; }
 .track-list-row:hover button.track-play.playing-level .md-icon,
 .track-list-row:focus-within button.track-play.playing-level .md-icon { opacity: 1; }
-.artist-track button.track-play.playing-level { opacity: 1; }
+.artist-track button.track-play.playing-level,
+.artist-track button.track-play.loading-level { opacity: 1; }
 
 .reader-lyrics-toolbar { padding: 0 24px; }
 .reader-lyrics-toolbar link { color: @hm_primary; }

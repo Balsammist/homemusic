@@ -20,6 +20,10 @@ def fingerprint(path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
 
 
+def track_indicator(state, name):
+    return [c['rect'] for c in state['ux']['controls'] if c['name'] == f'track-row-{name}']
+
+
 class VirtualDisplay:
     """Private Broadway compositor and headless viewer; all sockets/profiles on /d."""
     def __init__(self, output):
@@ -208,14 +212,18 @@ class NativeDisplay(VirtualDisplay):
              'click', '5' if down else '4'], check=True, timeout=5
         )
 
-    def start_hold(self, state, x, y):
+    def move_pointer(self, state, x, y):
         window = subprocess.check_output(
             ['xdotool', 'search', '--onlyvisible', '--pid', str(state['_pid'])], text=True, timeout=5
         ).splitlines()[0]
         subprocess.run(
-            ['xdotool', 'mousemove', '--window', window, str(round(x)), str(round(y)),
-             'sleep', '0.16', 'mousedown', '1'], check=True, timeout=5
+            ['xdotool', 'mousemove', '--window', window, str(round(x)), str(round(y))],
+            check=True, timeout=5
         )
+
+    def start_hold(self, state, x, y):
+        self.move_pointer(state, x, y)
+        subprocess.run(['xdotool', 'sleep', '0.16', 'mousedown', '1'], check=True, timeout=5)
 
     def end_hold(self):
         subprocess.run(['xdotool', 'mouseup', '1'], check=True, timeout=5)
@@ -401,6 +409,49 @@ class Instance:
                         self.app.wait(timeout=3)
         finally:
             self.log.close()
+
+
+def check_wavy_pointer_seek(app, display, playing):
+    x, y, w, h = playing['timeline_rect']
+    center_y = y + h / 2
+    app.rpc('seek', position=.42 * playing['duration'])
+    start = app.until(lambda s: abs(s['timeline_fraction'] - .42) < .02)
+
+    def sample_until(condition):
+        end = time.monotonic() + 2.
+        while True:
+            state = app.rpc()
+            assert state['bars']['wave_level'] == 1., state
+            if condition(state):
+                return state
+            assert time.monotonic() < end, (state['timeline_fraction'], state['position'], state['bars'])
+            time.sleep(.01)
+
+    def click_at(fraction):
+        display.move_pointer(start, x + w * fraction, center_y)
+        subprocess.run(['xdotool', 'click', '--delay', '0', '1'], check=True, timeout=5)
+
+    click_at(.77)
+    forward = sample_until(lambda s: .46 < s['timeline_fraction'] < .76)
+    click_at(.19)
+    backward = sample_until(lambda s: .24 < s['timeline_fraction'] < .46)
+    assert forward['bars']['phase'] != backward['bars']['phase'], backward
+    sample_until(lambda s: abs(s['timeline_fraction'] - .19) < .02
+                 and abs(s['position'] / s['duration'] - .19) < .02)
+
+    display.start_hold(start, x + .42 * w, center_y)
+    try:
+        held = sample_until(lambda s: abs(s['timeline_fraction'] - .42) < .02)
+        for fraction in (.74, .06, .33):
+            display.move_pointer(start, x + fraction * w, center_y)
+            moved = sample_until(lambda s: abs(s['timeline_fraction'] - fraction) < .02)
+            assert moved['bars']['phase'] != held['bars']['phase'], moved
+            held = moved
+    finally:
+        display.end_hold()
+    sample_until(lambda s: s['bars']['handle_width'] == 4.
+                 and abs(s['timeline_fraction'] - .33) < .02
+                 and abs(s['position'] / s['duration'] - .33) < .02)
 
 
 def check_status_insets(state):
@@ -754,6 +805,15 @@ def run(output):
             first.rpc('navigate', page='library')
             first.until(lambda s: not s['artist_visible'] and s['items'] == 1 and s['collection_view'] == 1)
             first.rpc('collection_view', index=0)
+            first.rpc('navigate', page='artists')
+            def artist_count_shown(state):
+                return any(control['name'] == 'artist-album-count:/api/nd/artists/fixture-artist'
+                           and control['text'] == '8 альбомов' for control in state['ux']['controls'])
+            first.until(artist_count_shown)
+            first.rpc('collection_view', index=1)
+            first.until(lambda s: not s['artist_visible'] and artist_count_shown(s))
+            first.rpc('collection_view', index=0)
+            checks.append('artist_count_uses_catalog_in_grid_and_list')
             first.rpc('navigate', page='likes')
             first.until(lambda s: not s['artist_visible'] and s['items'] == 6 and s['status'] == '')
             checks.append('current_list_filter_and_per_section_sort_and_view')
@@ -761,20 +821,28 @@ def run(output):
             # A source that cannot be played yet shows the busy face and ignores clicks.
             prior_resolves = sum(r['path'] == '/api/listen' for r in requests)
             fixture.delays['/api/listen'] = 2
+            fixture.delays['/fixture/audio.wav'] = 1.2
             started = time.monotonic()
             first.rpc('quick', kind='mix')
             pending = first.until(lambda s: s['resolving'] and 'Находим' in s['status'])
             assert pending['transport_face'] == {'loading': True, 'playing_shape': True, 'enabled': False}, pending['transport_face']
             pending = first.until(lambda s: s['player-loading-indicator'])
+            loading = track_indicator(pending, 'loading-indicator')
+            assert len(loading) == 1 and not track_indicator(pending, 'playing-level'), loading
             bx, by, bw, bh = pending['play_button_rect']
             lx, ly, lw, lh = pending['player-loading-indicator']
             assert abs(lx + lw / 2 - bx - bw / 2) <= 1 and abs(ly + lh / 2 - by - bh / 2) <= 1
             assert lx > bx and ly > by and lx + lw < bx + bw and ly + lh < by + bh
             display.pointer(pending, pending['play_button_rect'], 0)
+            buffering = first.until(lambda s: not s['resolving'] and track_indicator(s, 'loading-indicator'))
+            assert track_indicator(buffering, 'loading-indicator') == loading
             ready = first.until(lambda s: not s['resolving'] and s['playing'] and s['queue'] == 6
                                 and s['transport_face']['enabled'] and not s['transport_face']['loading'])
+            wave = track_indicator(ready, 'playing-level')
+            assert wave == loading and not track_indicator(ready, 'loading-indicator'), wave
             assert ready['transport_face']['playing_shape'], ready['transport_face']
             assert sum(r['path'] == '/api/listen' for r in requests) == prior_resolves + 1
+            checks.append('track_row_keeps_loader_through_source_resolution_and_replaces_it_with_wave')
             fixture.delays.clear()
             assert 'transport-expressive' not in ready['window_css_classes']
             assert ready['play_button_rect'][2] == 48
@@ -1255,6 +1323,7 @@ def run(output):
             first.resize(1920, 1080)
             first.rpc('preferences')
             settings = first.until(lambda s: s.get('settings-sections') == 0)
+            assert settings['preview_player']['playing']
             original_primary = settings['primary']
             first.rpc('fixture_select_settings', widget='pref-motion_mode', index=2)
             moving = first.rpc('fixture_click_settings', widget='motion-preview-replay')
@@ -1276,13 +1345,14 @@ def run(output):
             assert standard['preview_container']['origin'] is None
             checks.append('motion_presets_preview_control_states_and_distinct_container_motion')
             real = first.rpc()
-            first.rpc('fixture_click_settings', widget='preview-player-next')
-            next_preview = first.rpc()['preview_player']
-            assert next_preview['track'] == 'Трек 3 из 3' and next_preview['position'] == 0.
-            first.rpc('fixture_click_settings', widget='preview-player-play')
+            assert real['preview_player']['playing']
+            first.rpc('fixture_value_setting', widget='preview-player-seek', value=.42)
+            next_preview = first.rpc('fixture_click_settings', widget='preview-player-next')
+            assert next_preview['preview_player']['track'] == 'Трек 3 из 3'
+            assert next_preview['preview_player']['position'] == 0.
             preview = first.until(lambda s: s['preview_player']['playing'] and s['preview_player']['position'] > 0.)
             assert preview['preview_player']['play_face'][2] == 48
-            assert (preview['index'], preview['paused'], preview['queue_refs']) == (real['index'], real['paused'], real['queue_refs'])
+            assert all(preview[key] == real[key] for key in ('index', 'paused', 'queue_refs', 'volume'))
             for mode, width, expected in (
                 (1, 64, 'transport-expressive'), (2, 48, None), (3, 48, 'transport-no-icon-motion'), (0, 48, None),
             ):
@@ -1293,7 +1363,16 @@ def run(output):
             first.rpc('fixture_click_settings', widget='preview-player-play')
             preview = first.until(lambda s: not s['preview_player']['playing'])
             captures.append(first.screenshot('player-preview'))
-            checks.append('player_preview_plays_and_changes_tracks_locally_and_uses_transport_preference')
+            checks.append('player_preview_autoplays_and_changes_tracks_locally_and_uses_transport_preference')
+            if isinstance(display, NativeDisplay):
+                for widget in ('preview-player-play', 'preview-player-seek'):
+                    focused = first.rpc('fixture_focus_setting', widget=widget)
+                    display.pointer(focused, focused['timeline_rect'], 0, key_only='space')
+                    toggled = first.until(lambda s: s['paused'] != focused['paused'])
+                    assert not toggled['preview_player']['playing']
+                    display.pointer(toggled, toggled['timeline_rect'], 0, key_only='space')
+                    first.until(lambda s: s['paused'] == focused['paused'])
+                checks.append('space_controls_main_playback_with_preview_focused')
             first.rpc('fixture_select_settings', widget='pref-theme_mode', index=1)
             first.until(lambda s: s.get('pref-theme_mode') == 1 and s['primary'] != original_primary)
             captures.append(first.screenshot('settings-appearance-light'))
@@ -1359,17 +1438,8 @@ def run(output):
             first.rpc('toggle_play')
             resumed = first.until(lambda s: s['bars']['wave_level'] == 1.)
             if isinstance(display, NativeDisplay):
-                x, y, w, h = resumed['timeline_rect']
-                display.start_hold(resumed, x + .42 * w, y + h / 2)
-                try:
-                    dragging = first.until(lambda s: s['bars']['handle_width'] == 2.
-                                           and s['bars']['wave_level'] == 0.)
-                    assert abs(dragging['timeline_fraction'] - .42) < .02, dragging
-                finally:
-                    display.end_hold()
-                first.until(lambda s: s['bars']['handle_width'] == 4.
-                            and s['bars']['wave_level'] == 1.)
-                checks.append('wave_flattens_during_pointer_seek_and_resumes_after_release')
+                check_wavy_pointer_seek(first, display, resumed)
+                checks.append('wave_keeps_moving_during_forward_backward_and_repeated_pointer_seeks')
             first.rpc('fixture_select_settings', widget='pref-wave_speed', index=0)
             frozen = first.rpc()['bars']['phase']
             time.sleep(.12)

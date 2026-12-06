@@ -12,6 +12,7 @@ pub(super) struct Timeline {
     pending: Cell<Option<(f64, Instant)>>,
     preview: Cell<Option<f64>>,
     tween: Cell<Option<(f64, Instant)>>,
+    seek_in_flight: Cell<bool>,
     running: Cell<bool>,
     label_seconds: Cell<(u64, u64)>,
 }
@@ -66,7 +67,7 @@ impl Ui {
                 ui.seek.grab_focus();
                 if material::is_wavy(material::Bar::Progress) {
                     ui.timeline.preview.set(Some(ui.seek_coordinate(x)));
-                    ui.timeline.tween.set(None);
+                    ui.timeline.transition();
                     ui.show_timeline();
                 }
             }
@@ -79,7 +80,6 @@ impl Ui {
                 && (dx.abs() >= 3. || ui.timeline.preview.get().is_some())
             {
                 ui.timeline.preview.set(Some(ui.seek_coordinate(x + dx)));
-                ui.timeline.tween.set(None);
                 ui.show_timeline();
             }
         });
@@ -129,6 +129,7 @@ impl Ui {
         self.timeline
             .pending
             .set(Some((position, Instant::now() + SEEK_TIMEOUT)));
+        self.timeline.seek_in_flight.set(true);
         self.timeline.transition();
         self.show_timeline();
         true
@@ -139,6 +140,7 @@ impl Ui {
         self.timeline.sample.set(position.max(0.));
         self.timeline.pending.set(None);
         self.timeline.preview.set(None);
+        self.timeline.seek_in_flight.set(false);
         self.timeline.transition();
         self.show_timeline();
     }
@@ -166,10 +168,18 @@ impl Ui {
         let timeline = &self.timeline;
         let idle = self.player.flag("idle-active");
         let playing = !idle && !self.player.flag("pause");
+        let dragging = timeline.preview.get().is_some();
+        let loading = self.player.loading();
+        self.refresh_track_rows_for(self.track_row_playback_for(playing, loading));
+        if !loading && timeline.pending.get().is_none() && timeline.tween.get().is_none() {
+            timeline.seek_in_flight.set(false);
+        }
+        let seeking = dragging || timeline.seek_in_flight.get();
         let wave_animating = material::repaint_wave(
             self,
-            playing && !self.player.loading(),
-            timeline.preview.get().is_some(),
+            playing && (!loading || seeking),
+            playing && !loading,
+            dragging,
             glib::monotonic_time(),
         );
         let confirmed = if idle || self.restore_position.get().is_some() {

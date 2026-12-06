@@ -120,6 +120,10 @@ class Fixture:
             '/api/nd/albums': [ALBUM],
             '/api/nd/albums/fixture-album': {**ALBUM, 'tracks': TRACKS},
             '/api/nd/artists': [{'id':'fixture-artist','name':'Fixture Artist','album_count':1}],
+            '/api/catalog/artist-album-counts': {
+                key: value for key, value in (('Fixture Artist', 8), ('dz:fixture-artist', 4))
+                if key in query.get('name', []) + query.get('ref', [])
+            },
             '/api/nd/artists/fixture-artist': {'artist': {'id': 'fixture-artist', 'name': 'Fixture Artist'},
                                               'top_tracks': TRACKS, 'albums': DISCOGRAPHY, 'singles': [
                                                   {**ALBUM, 'id': 'fixture-single', 'title': 'Fixture Single'},

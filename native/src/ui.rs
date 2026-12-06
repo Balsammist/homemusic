@@ -105,6 +105,7 @@ enum Event {
     Page(u64, String, Result<Value, String>),
     CollectionCache(&'static str, u64, Result<Value, String>),
     EnrichedPage(u64, String, Value, Value),
+    ArtistAlbumCounts(u64, HashMap<String, u64>),
     Resolved(u64, Result<Value, String>),
     NowLyrics(u64, Vec<details::LyricLine>),
     CurrentDownload(String, Option<Value>),
@@ -152,6 +153,7 @@ struct Ui {
     items: Rc<RefCell<Vec<Item>>>,
     list_revision: Rc<Cell<u64>>,
     source_items: RefCell<Vec<Item>>,
+    artist_album_counts: RefCell<HashMap<String, u64>>,
     list_filter: gtk::SearchEntry,
     collection_view: gtk::DropDown,
     list_adjustment: gtk::Adjustment,
@@ -264,7 +266,7 @@ struct Ui {
     test: bool,
     pins: RefCell<HashMap<String, pins::Pin>>,
     active_rows: RefCell<Vec<glib::WeakRef<gtk::ListItem>>>,
-    row_state: RefCell<String>,
+    row_state: RefCell<Option<(Option<String>, material::RowPlayback)>>,
     static_row_plays: RefCell<Vec<(glib::WeakRef<gtk::Button>, String)>>,
     played_history: RefCell<VecDeque<Track>>,
     history: RefCell<Vec<String>>,
@@ -1068,6 +1070,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         items: Rc::new(RefCell::new(vec![])),
         list_revision: Rc::new(Cell::new(0)),
         source_items: RefCell::new(vec![]),
+        artist_album_counts: RefCell::new(HashMap::new()),
         list_filter: list_filter.clone(),
         collection_view: collection_view.clone(),
         list_adjustment: scroll.vadjustment(),
@@ -1185,7 +1188,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         test: std::env::var_os("HOMEMUSIC_TEST").is_some(),
         pins: RefCell::new(pins::load()),
         active_rows: RefCell::new(vec![]),
-        row_state: RefCell::new(String::new()),
+        row_state: RefCell::default(),
         static_row_plays: RefCell::default(),
         played_history: RefCell::new(VecDeque::new()),
         history: RefCell::new(vec![]),
@@ -2503,7 +2506,7 @@ impl Ui {
                 }
             });
         }
-        self.row_state.borrow_mut().clear();
+        self.row_state.borrow_mut().take();
         self.refresh_track_rows();
         self.list_update_ms
             .set(started.elapsed().as_secs_f64() * 1000.);
@@ -2642,15 +2645,15 @@ impl Ui {
         self.index.set(index);
         self.restore_position.set(position);
         self.resolving_pause.set(Some(paused));
-        self.update_play_control();
         self.player.command(&["stop"]);
-        self.reset_timeline(track.duration_s.unwrap_or(0.), position.unwrap_or(0.));
         self.playing.set(false);
         self.started.set(false);
         self.listened.set(0.);
         self.last_progress.set(0);
         *self.playback.borrow_mut() = unique();
         *self.current.borrow_mut() = Some(track.clone());
+        self.reset_timeline(track.duration_s.unwrap_or(0.), position.unwrap_or(0.));
+        self.update_play_control();
         self.update_now(&track);
         if self.queue_is_visible() {
             self.fill_queue_panel();
@@ -2939,6 +2942,7 @@ impl Ui {
         if self.play_button.tooltip_text().as_deref() != Some(label) {
             set_action_label(&self.play_button, label);
         }
+        self.refresh_track_rows();
     }
     fn update_panels(&self) {
         self.apply_panel_widths();
@@ -3035,7 +3039,6 @@ impl Ui {
         self.now_lyrics.set_playing(active && !self.player.loading());
         self.update_timeline_duration(dur);
         self.show_timeline();
-        self.refresh_track_rows();
         if self.player.take_failure() {
             self.notice("Ошибка воспроизведения. Нажмите Play, чтобы повторить", true);
         }
@@ -3124,6 +3127,7 @@ impl Ui {
                     *cached = value;
                 }
             }
+            Event::ArtistAlbumCounts(generation, counts) => self.apply_artist_album_counts(generation, counts),
             Event::HomeMix(revision, mix) => {
                 if revision != self.taste.mix_revision.get() {
                     return;
@@ -3456,27 +3460,13 @@ impl Ui {
                                         .unwrap_or_default(),
                                 });
                             }
-                        } else if kind == "artists" || kind.starts_with("/api/nd/artists/") {
-                            let values = if kind == "artists" { &v } else { &v["albums"] };
-                            if kind != "artists" {
-                                self.title.set_text(&text(&v["artist"], "name"));
-                            }
-                            for x in values.as_array().unwrap_or(&vec![]) {
-                                let artist = kind == "artists";
+                        } else if kind == "artists" {
+                            for x in v.as_array().into_iter().flatten() {
+                                let path = format!("/api/nd/artists/{}", text(x, "id"));
                                 items.push(Item::Card {
-                                    title: text(x, if artist { "name" } else { "title" }),
-                                    sub: if artist {
-                                        x["album_count"].as_u64().map_or_else(String::new, |count| {
-                                            format!("{} в медиатеке", artist::count_label(count as usize, ["альбом", "альбома", "альбомов"]))
-                                        })
-                                    } else {
-                                        text(x, "artist")
-                                    },
-                                    path: format!(
-                                        "/api/nd/{}/{}",
-                                        if artist { "artists" } else { "albums" },
-                                        text(x, "id")
-                                    ),
+                                    title: text(x, "name"),
+                                    sub: self.artist_album_subtitle(&path),
+                                    path,
                                     cover: x["cover_url"]
                                         .as_str()
                                         .or(x["picture_url"].as_str())
@@ -3655,6 +3645,7 @@ impl Ui {
                             }
                             for (field, route) in [("albums", "album"), ("artists", "artist")] {
                                 for x in v[field].as_array().unwrap_or(&vec![]) {
+                                    let path = format!("/api/catalog/{route}/{}", text(x, "ref"));
                                     items.push(Item::Card {
                                         title: x["title"]
                                             .as_str()
@@ -3662,7 +3653,7 @@ impl Ui {
                                             .unwrap_or("")
                                             .into(),
                                         sub: if field == "artists" {
-                                            "Исполнитель".into()
+                                            self.artist_album_subtitle(&path)
                                         } else {
                                             [year_text(x), text(x, "artist")]
                                                 .into_iter()
@@ -3670,7 +3661,7 @@ impl Ui {
                                                 .collect::<Vec<_>>()
                                                 .join(" · ")
                                         },
-                                        path: format!("/api/catalog/{route}/{}", text(x, "ref")),
+                                        path,
                                         cover: x["cover_url"]
                                             .as_str()
                                             .or(x["picture_url"].as_str())
@@ -3712,6 +3703,9 @@ impl Ui {
                             self.fill_search();
                         } else if Self::is_collection(&kind) {
                             self.fill_card_page();
+                        }
+                        if kind == "artists" || kind.starts_with("search:") {
+                            self.load_artist_album_counts(generation);
                         }
                         if kind.starts_with("wave_preview:") {
                             *self.preview_wave.borrow_mut() =
@@ -3875,6 +3869,7 @@ impl Ui {
                     }
                 }
                 self.update_play_control();
+                self.show_timeline();
             }
             Event::Notice(r, text) => match r {
                 Ok(_) => self.notice(&text, false),
@@ -4365,6 +4360,8 @@ impl Ui {
             let texts = child(&row, 2);
             let title = child(&texts, 0).downcast::<gtk::Label>().unwrap();
             let sub = child(&texts, 1).downcast::<gtk::Box>().unwrap();
+            let subtitle = child(sub.upcast_ref(), 0);
+            subtitle.set_widget_name("track-artist");
             let duration = child(&row, 4).downcast::<gtk::Label>().unwrap();
             let like = child(&row, 3);
             let download = child(&row, 5);
@@ -4382,7 +4379,8 @@ impl Ui {
                         row.remove_css_class("playing")
                     }
                     if let Ok(b) = child(&row, 0).downcast::<gtk::Button>() {
-                        material::set_row_playing(&b, active && u.playing.get());
+                        let state = if active { u.track_row_playback() } else { material::RowPlayback::Idle };
+                        material::set_row_playback(&b, state);
                     }
                     title.set_text(&t.title);
                     let page = u.page.borrow();
@@ -4421,11 +4419,14 @@ impl Ui {
                 } => {
                     row.remove_css_class("playing");
                     if let Ok(button) = child(&row, 0).downcast::<gtk::Button>() {
-                        material::set_row_playing(&button, false);
+                        material::set_row_playback(&button, material::RowPlayback::Idle);
                     }
                     title.set_text(t);
                     cover_placeholder(&picture, path == "likes");
                     set_metadata_line(&sub, s, "");
+                    if let Some(name) = artist::album_count_label_name(path) {
+                        subtitle.set_widget_name(&name);
+                    }
                     duration.set_text("");
                     like.set_visible(false);
                     download.set_visible(false);
@@ -4918,6 +4919,11 @@ fn install_test_control(ui: &Rc<Ui>) {
                         .filter(|button| button.is_sensitive())
                     {
                         widget.emit_clicked();
+                    }
+                }
+                "fixture_focus_setting" => {
+                    if let Some(widget) = settings::test_widget(cmd["widget"].as_str().unwrap_or_default()) {
+                        widget.grab_focus();
                     }
                 }
                 "download_index" | "details_index" => {

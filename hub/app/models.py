@@ -31,6 +31,7 @@ class User(Base):
     # the confirmed email the account registered with (lower case): sign-in by it, too
     email: Mapped[str | None] = mapped_column(String(320), unique=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime)
+    recommendations_since: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class SearchHistory(Base):

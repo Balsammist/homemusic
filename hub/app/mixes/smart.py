@@ -144,8 +144,9 @@ async def _runtime(sid: str, user: User) -> SmartRuntime:
     if rt is None:
         async with session_scope() as s:
             row = await s.get(SmartSession, sid)
-            if row is None or row.user_id != user.id or row.updated_at < utcnow() - IDLE or \
-                    (row.state_json or {}).get("cleared"):
+            if (row is None or row.user_id != user.id or row.updated_at < utcnow() - IDLE
+                    or (row.state_json or {}).get("cleared")
+                    or (user.recommendations_since is not None and row.created_at < user.recommendations_since)):
                 raise SmartError(404, "Умное перемешивание закончилось: запустите его заново")
             d = row.state_json or {}
             rt = _wire(SmartRuntime(
@@ -197,10 +198,11 @@ async def own_infos(ids: list[str]) -> dict[str, OwnInfo]:
     return out
 
 
-async def last_heard(user_id: int, ids: list[str], now: datetime) -> dict[str, datetime]:
+async def last_heard(user_id: int, ids: list[str], now: datetime, *, since: datetime | None = None) -> dict[str, datetime]:
     """When the user last heard each song (a play to its end, or past `HEARD_PLAY_S`), in any context; the
     scrobbles of Navidrome are `finish` events too."""
     heard = or_(PlayEvent.kind == "finish", and_(PlayEvent.kind == "skip", PlayEvent.position_s >= HEARD_PLAY_S))
+    window = [PlayEvent.ts >= since] if since is not None else []
     out: dict[str, datetime] = {}
     async with session_scope() as s:
         for col, wanted in ((PlayEvent.nd_song_id, [i for i in ids if not is_ref(i)]),
@@ -208,7 +210,7 @@ async def last_heard(user_id: int, ids: list[str], now: datetime) -> dict[str, d
             for k in range(0, len(wanted), 500):
                 rows = await s.execute(select(col, func.max(PlayEvent.ts)).where(
                     PlayEvent.user_id == user_id, col.in_(wanted[k:k + 500]), PlayEvent.ts <= now, heard,
-                    PlayEvent.target_type == "track").group_by(col))
+                    PlayEvent.target_type == "track", *window).group_by(col))
                 for key, ts in rows:
                     out[key] = max(ts, out[key]) if key in out else ts
     return out
@@ -220,12 +222,13 @@ async def hidden_in(user_id: int, context: str) -> set[str]:
             SmartHidden.user_id == user_id, SmartHidden.context == context))).scalars())
 
 
-async def offered_in(user_id: int, context: str, now: datetime) -> set[str]:
+async def offered_in(user_id: int, context: str, now: datetime, *, since: datetime | None = None) -> set[str]:
+    window = [SmartItem.handed_at >= since] if since is not None else []
     async with session_scope() as s:
         return {x for x in (await s.execute(select(SmartItem.fingerprint).join(
             SmartSession, SmartSession.id == SmartItem.session_id).where(
             SmartItem.user_id == user_id, SmartSession.context == context,
-            SmartItem.handed_at > now - timedelta(days=OFFERED_DAYS)))).scalars() if x}
+            SmartItem.handed_at > now - timedelta(days=OFFERED_DAYS), *window))).scalars() if x}
 
 
 # --- candidates -----------------------------------------------------------------------------------------------------
@@ -466,8 +469,10 @@ async def start(user: User, context: str, songs: list[str], current: str | None,
     now = now or utcnow()
     cfg = get_settings().cfg.mixes
     await clear_old(now)
+    since = user.recommendations_since
     infos, heard, hidden, offered = await asyncio.gather(
-        own_infos(ids), last_heard(user.id, ids, now), hidden_in(user.id, context), offered_in(user.id, context, now))
+        own_infos(ids), last_heard(user.id, ids, now, since=since), hidden_in(user.id, context),
+        offered_in(user.id, context, now, since=since))
     songs_o = [smart_order.OwnSong(i, artist_key(infos[i].artist) if infos[i].artist else "") for i in ids]
     order = smart_order.fewer_repeats(songs_o, heard, now, rng, first=current)
     own = [x.id for x in order]

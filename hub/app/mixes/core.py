@@ -66,7 +66,9 @@ async def settings_of(s: AsyncSession, user_id: int) -> MixSettings:
 
 
 async def current_mix(s: AsyncSession, user_id: int) -> Mix | None:
-    return (await s.execute(select(Mix).where(Mix.user_id == user_id, Mix.status == "active")
+    return (await s.execute(select(Mix).join(User, User.id == Mix.user_id).where(
+        Mix.user_id == user_id, Mix.status == "active",
+        or_(User.recommendations_since.is_(None), Mix.created_at >= User.recommendations_since))
                             .order_by(Mix.id.desc()).limit(1))).scalar_one_or_none()
 
 
@@ -223,6 +225,9 @@ async def sync(mix_id: int) -> None:
         mix = await s.get(Mix, mix_id)
         if mix is None or mix.status != "active":
             return
+        user = await s.get(User, mix.user_id)
+        if user is None or (user.recommendations_since is not None and mix.created_at < user.recommendations_since):
+            return
         items = list((await s.execute(select(MixItem).where(MixItem.mix_id == mix_id)
                                       .order_by(MixItem.position))).scalars())
         dl_ids = [i.download_item_id for i in items if i.download_item_id]
@@ -252,9 +257,8 @@ async def sync(mix_id: int) -> None:
                 await queue_download(s, mix, it)
         await s.flush()
         songs = [i.nd_song_id for i in sorted(items, key=lambda i: i.position) if i.state == "active" and i.nd_song_id]
-        user = await s.get(User, mix.user_id)
         settings = await settings_of(s, mix.user_id)
-        if user is not None and songs != (mix.stats_json or {}).get("playlist_songs"):
+        if songs != (mix.stats_json or {}).get("playlist_songs"):
             pid = await write_playlist(user, settings.nd_playlist_id, songs, mix)
             if pid:
                 settings.nd_playlist_id = mix.nd_playlist_id = pid
@@ -430,12 +434,17 @@ async def remove_unheard(mix_ids: list[int]) -> int:
 # --- schedule ---------------------------------------------------------------------------------------------------
 
 
-async def has_history(s: AsyncSession, user_id: int) -> bool:
-    ev = (await s.execute(select(PlayEvent.id).where(PlayEvent.user_id == user_id).limit(1))).scalar_one_or_none()
+async def has_history(s: AsyncSession, user: User) -> bool:
+    since = user.recommendations_since
+    events = select(PlayEvent.id).where(PlayEvent.user_id == user.id)
+    downloads = select(DownloadItem.id).where(DownloadItem.user_id == user.id, DownloadItem.status == "done")
+    if since is not None:
+        events = events.where(PlayEvent.ts >= since)
+        downloads = downloads.where(DownloadItem.created_at >= since)
+    ev = (await s.execute(events.limit(1))).scalar_one_or_none()
     if ev is not None:
         return True
-    dl = (await s.execute(select(DownloadItem.id).where(DownloadItem.user_id == user_id,
-                                                        DownloadItem.status == "done").limit(1))).scalar_one_or_none()
+    dl = (await s.execute(downloads.limit(1))).scalar_one_or_none()
     return dl is not None
 
 
@@ -450,7 +459,7 @@ async def due_users(now: datetime | None = None) -> list[int]:
             st = await settings_of(s, u.id)
             if st.last_build_on == today or local.hour < st.mix_hour:
                 continue
-            if not (st.artists_json or await has_history(s, u.id)):
+            if not (st.artists_json or await has_history(s, u)):
                 continue
             st.last_build_on = today
             if await enqueue_build(s, u.id):

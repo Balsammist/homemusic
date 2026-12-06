@@ -9,6 +9,7 @@ const WAVE_HANDLE: f64 = 4.;
 const WAVE_AMPLITUDE: f64 = 3.;
 const WAVE_LENGTH: f64 = 40.;
 const WAVE_SPEED: f64 = 24.;
+const PLAY_PAUSE_DURATION_US: f64 = 300_000.;
 
 pub(super) struct PanelFace {
     canvas: gtk::DrawingArea,
@@ -115,6 +116,30 @@ pub(super) struct TransportFace {
     ticking: Rc<Cell<bool>>,
 }
 
+pub(super) struct TrackControls {
+    pub row: gtk::Box,
+    pub previous: gtk::Button,
+    pub play: gtk::Button,
+    pub next: gtk::Button,
+    pub face: TransportFace,
+}
+
+impl TrackControls {
+    pub(super) fn new(prefix: &str) -> Self {
+        let row = hbox(0);
+        let previous = icon_button("media-skip-backward-symbolic", "Предыдущий трек", "flat");
+        let play = icon_button("media-playback-start-symbolic", "Воспроизвести", "primary large-play");
+        let next = icon_button("media-skip-forward-symbolic", "Следующий трек", "flat");
+        play.set_widget_name(&format!("{prefix}-play"));
+        let face = TransportFace::new(&play);
+        row.append(&previous);
+        row.append(&play);
+        row.append(&next);
+        link_transport_controls(&row, &play, &previous, &next, prefix);
+        Self { row, previous, play, next, face }
+    }
+}
+
 pub(super) fn transport_mode_icon(button: &gtk::Button, name: &str) -> gtk::Label {
     let content = vbox(1);
     content.set_valign(gtk::Align::Center);
@@ -130,9 +155,165 @@ pub(super) fn transport_mode_icon(button: &gtk::Button, name: &str) -> gtk::Labe
     icon
 }
 
+fn link_transport_controls(
+    row: &gtk::Box, play: &gtk::Button, previous: &gtk::Button, next: &gtk::Button, prefix: &str,
+) {
+    row.add_css_class("track-controls");
+    for (button, alignment, direction, forward) in [
+        (previous, gtk::Align::Start, "previous", false),
+        (next, gtk::Align::End, "next", true),
+    ] {
+        keep_transport_rest_after_click(button);
+        button.set_widget_name(&format!("{prefix}-{direction}"));
+        button.add_css_class(&format!("transport-{direction}"));
+        let icon = skip_icon(button, forward);
+        let face = hbox(0);
+        face.set_widget_name(&format!("{prefix}-{direction}-face"));
+        face.add_css_class("transport-skip-face");
+        face.set_halign(alignment);
+        face.set_valign(gtk::Align::Center);
+        face.set_can_target(false);
+        icon.set_halign(gtk::Align::Center);
+        icon.set_hexpand(true);
+        face.append(&icon);
+        button.add_css_class("transport-skip");
+        button.set_child(Some(&face));
+    }
+
+    let (row, play_ref, previous_ref, next_ref) =
+        (row.downgrade(), play.downgrade(), previous.downgrade(), next.downgrade());
+    let sync = move |_: &gtk::Button| {
+        let (Some(row), Some(play), Some(previous), Some(next)) =
+            (row.upgrade(), play_ref.upgrade(), previous_ref.upgrade(), next_ref.upgrade())
+        else { return };
+        let under_pointer = |button: &gtk::Button| {
+            let state = button.state_flags();
+            state.contains(gtk::StateFlags::PRELIGHT) && !state.contains(gtk::StateFlags::INSENSITIVE)
+        };
+        let hover = |button: &gtk::Button| {
+            under_pointer(button) && !button.state_flags().contains(gtk::StateFlags::ACTIVE)
+                && !button.has_css_class("transport-activated")
+        };
+        let previous_hit = under_pointer(&previous) && !under_pointer(&play);
+        let next_hit = under_pointer(&next) && !under_pointer(&play) && !previous_hit;
+        for (class, active) in [
+            ("transport-track-playing", play.has_css_class("transport-playing")),
+            ("transport-hover-play", hover(&play)),
+            ("transport-hit-previous", previous_hit),
+            ("transport-hit-next", next_hit),
+            ("transport-hover-skip", (previous_hit && hover(&previous)) || (next_hit && hover(&next))),
+        ] {
+            if active {
+                row.add_css_class(class);
+            } else {
+                row.remove_css_class(class);
+            }
+        }
+    };
+    for button in [previous, play, next] {
+        let sync_flags = sync.clone();
+        button.connect_state_flags_changed(move |button, _| sync_flags(button));
+        button.connect_css_classes_notify(sync.clone());
+    }
+}
+
+fn transport_icon_motion(widget: &impl IsA<gtk::Widget>) -> bool {
+    motion::enabled(1) && widget.root().and_downcast::<gtk::Window>()
+        .is_none_or(|root| !root.has_css_class("transport-no-icon-motion"))
+}
+
+fn keep_transport_rest_after_click(button: &gtk::Button) {
+    button.connect_state_flags_changed(|button, _| {
+        if !button.state_flags().contains(gtk::StateFlags::PRELIGHT) {
+            button.remove_css_class("transport-activated");
+        }
+    });
+    button.connect_clicked(|button| {
+        // Return to the resting shape until the pointer enters again.
+        if button.state_flags().contains(gtk::StateFlags::PRELIGHT) {
+            button.add_css_class("transport-activated");
+        }
+    });
+}
+
+fn skip_icon(button: &gtk::Button, forward: bool) -> gtk::DrawingArea {
+    // The reference plays a 25-frame (60 Hz) handoff between two triangles.
+    const DURATION_US: i64 = 416_667;
+    let icon = gtk::DrawingArea::new();
+    icon.set_content_width(24);
+    icon.set_content_height(24);
+    icon.set_accessible_role(gtk::AccessibleRole::Presentation);
+    let start = Rc::new(Cell::new(None::<i64>));
+    let paint = start.clone();
+    icon.set_draw_func(move |widget, cr, width, height| {
+        let color = widget.color();
+        let t = paint.get().filter(|_| transport_icon_motion(widget)).map_or(1., |start| {
+            (glib::monotonic_time() - start) as f64 / DURATION_US as f64
+        });
+        cr.translate(f64::from(width) / 2., f64::from(height) / 2.);
+        if forward {
+            cr.scale(-1., 1.);
+        }
+        cr.set_line_width(1.7);
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        let ink = |alpha| cr.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(), alpha);
+        let alpha = f64::from(color.alpha());
+        ink(alpha);
+        cr.move_to(-5., -4.5);
+        cr.line_to(-5., 4.5);
+        let _ = cr.stroke();
+        cr.rectangle(-3.8, -8., 13., 16.);
+        cr.clip();
+        let ease = |part: f64| 1. - (1. - part.clamp(0., 1.)).powi(3);
+        let triangle = |x: f64, scale: f64, opacity: f64| {
+            ink(alpha * opacity);
+            cr.move_to(x - 2.7 * scale, 0.);
+            cr.line_to(x + 3.7 * scale, -4. * scale);
+            cr.line_to(x + 3.7 * scale, 4. * scale);
+            cr.close_path();
+            let _ = cr.stroke();
+        };
+        if t < 0.60 {
+            let out = ease(t / 0.60);
+            triangle(-8. * out, 1. - 0.6 * out, 1.);
+        }
+        if t >= 0.16 {
+            let incoming = ease((t - 0.16) / 0.44);
+            let settle = ease((t - 0.60) / 0.40);
+            triangle(6. * (1. - incoming) - 0.8 * incoming * (1. - settle),
+                     0.26 + 0.74 * incoming, ((t - 0.16) / 0.20).min(1.));
+        }
+    });
+    let weak = icon.downgrade();
+    button.connect_clicked(move |_| {
+        let Some(icon) = weak.upgrade().filter(|icon| icon.is_mapped() && transport_icon_motion(icon)) else { return };
+        if start.replace(Some(glib::monotonic_time())).is_none() {
+            let start = start.clone();
+            icon.add_tick_callback(move |icon, clock| {
+                let keep = transport_icon_motion(icon)
+                    && start.get().is_some_and(|start| clock.frame_time() - start < DURATION_US);
+                if !keep {
+                    start.set(None);
+                }
+                icon.queue_draw();
+                if keep { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+            });
+        }
+        icon.queue_draw();
+    });
+    icon
+}
+
 impl TransportFace {
     pub(super) fn new(button: &gtk::Button) -> Self {
+        button.add_css_class("transport-button");
+        keep_transport_rest_after_click(button);
         let stack = gtk::Stack::new();
+        stack.set_widget_name(&format!("{}-face", button.widget_name()));
+        stack.add_css_class("transport-face");
+        stack.set_halign(gtk::Align::Center);
+        stack.set_valign(gtk::Align::Center);
         stack.set_can_target(false);
         let icon = gtk::DrawingArea::new();
         icon.set_content_width(28);
@@ -157,6 +338,10 @@ impl TransportFace {
         Self { stack, icon, playing: Rc::new(Cell::new(false)), progress, ticking: Rc::new(Cell::new(false)) }
     }
 
+    pub(super) fn bounds(&self, window: &impl IsA<gtk::Widget>) -> Option<gtk::graphene::Rect> {
+        self.stack.compute_bounds(window)
+    }
+
     pub(super) fn update(&self, playing: bool, loading: bool) {
         let name = if loading { "loading" } else { "icon" };
         let previous_child = self.stack.visible_child_name();
@@ -164,7 +349,7 @@ impl TransportFace {
             self.stack.set_visible_child_name(name);
         }
         let changed = self.playing.replace(playing) != playing;
-        if loading || previous_child.as_deref() == Some("loading") || !motion::enabled(1) || !self.icon.is_mapped() {
+        if loading || previous_child.as_deref() == Some("loading") || !transport_icon_motion(&self.icon) || !self.icon.is_mapped() {
             let progress = f64::from(playing);
             if self.progress.replace(progress) != progress {
                 self.icon.queue_draw();
@@ -176,11 +361,11 @@ impl TransportFace {
             let previous = Cell::new(glib::monotonic_time());
             self.icon.add_tick_callback(move |icon, clock| {
                 let target = f64::from(playing.get());
-                let time = clock.frame_time();
-                let elapsed = (time - previous.replace(time)).clamp(0, 20_000);
-                let step = elapsed as f64 / 300_000.;
+                let time = clock.frame_time().max(previous.get());
+                let elapsed = time - previous.replace(time);
+                let step = elapsed as f64 / PLAY_PAUSE_DURATION_US;
                 let value = progress.get();
-                let next = if motion::enabled(1) && icon.is_mapped() {
+                let next = if transport_icon_motion(icon) && icon.is_mapped() {
                     value + (target - value).clamp(-step, step)
                 } else {
                     target
@@ -521,7 +706,7 @@ pub(super) fn slider(scale: &gtk::Scale, timeline: &timeline::Timeline) -> gtk::
         let focused = scale
             .upgrade()
             .is_some_and(|scale| scale.has_visible_focus());
-        draw_progress(widget, cr, w, h, fraction.get(), focused, Bar::Progress);
+        draw_progress(widget, cr, w, h, fraction.get(), focused, Bar::Progress, None);
     });
     root
 }
@@ -533,6 +718,7 @@ pub(super) struct Bars {
     amplitude: f64,
     wavelength: f64,
     wave_speed: f64,
+    wave_transition_speed: f64,
 }
 
 impl Bars {
@@ -552,6 +738,7 @@ impl Bars {
             amplitude: [2., WAVE_AMPLITUDE, 7.][option("wave_height", 1)],
             wavelength: [22., WAVE_LENGTH, 48.][option("wave_length", 1)],
             wave_speed: [0., WAVE_SPEED, 52.][option("wave_speed", 1)],
+            wave_transition_speed: [0.65, 1., 1.7][option("wave_transition_speed", 1)],
         }
     }
 
@@ -569,7 +756,8 @@ impl Bars {
 
 thread_local! {
     static BARS: Cell<Bars> = Cell::new(Bars {
-        progress: 0, volume: 1, amplitude: WAVE_AMPLITUDE, wavelength: WAVE_LENGTH, wave_speed: WAVE_SPEED,
+        progress: 0, volume: 1, amplitude: WAVE_AMPLITUDE, wavelength: WAVE_LENGTH,
+        wave_speed: WAVE_SPEED, wave_transition_speed: 1.,
     });
     static PROGRESS_WAVE: Cell<WaveMotion> = const { Cell::new(WaveMotion::new()) };
     static VOLUME_WAVE: Cell<WaveMotion> = const { Cell::new(WaveMotion::new()) };
@@ -581,11 +769,12 @@ struct WaveSpring {
     target: f64,
     from: f64,
     start: i64,
+    speed: f64,
 }
 
 impl WaveSpring {
     const fn new(value: f64) -> Self {
-        Self { value, target: value, from: value, start: 0 }
+        Self { value, target: value, from: value, start: 0, speed: 1. }
     }
 
     fn update(
@@ -595,13 +784,15 @@ impl WaveSpring {
         animate: bool,
         stiffness: f64,
         damping: f64,
+        speed: f64,
     ) -> bool {
-        if target != self.target {
+        if target != self.target || speed != self.speed {
             self.target = target;
             self.from = self.value;
             self.start = frame;
+            self.speed = speed;
         }
-        let time = (frame - self.start) as f64 / 1_000_000.;
+        let time = (frame - self.start) as f64 * speed / 1_000_000.;
         if !animate || self.from == target || time >= 0.5 {
             self.value = target;
             self.from = target;
@@ -642,14 +833,19 @@ impl WaveMotion {
     fn update(
         &mut self,
         options: Bars,
+        bar: Bar,
         playing: bool,
         dragging: bool,
         animate: bool,
         frame: i64,
     ) -> bool {
         let target = if playing && !dragging && animate { options.amplitude } else { 0. };
-        let amplitude = self.amplitude.update(target, frame, animate, 260., 1.);
-        let handle = self.handle.update(if dragging { 2. } else { WAVE_HANDLE }, frame, animate, 800., 0.6);
+        let speed = match bar {
+            Bar::Progress => options.wave_transition_speed,
+            Bar::Volume => 1.,
+        };
+        let amplitude = self.amplitude.update(target, frame, animate, 260., 1., speed);
+        let handle = self.handle.update(if dragging { 2. } else { WAVE_HANDLE }, frame, animate, 800., 0.6, 1.);
         let moving = playing && options.wave_speed > 0. && self.amplitude.value > 0.;
         let previous = std::mem::replace(&mut self.frame, moving.then_some(frame));
         if moving && let Some(previous) = previous {
@@ -667,7 +863,7 @@ pub(super) fn repaint_wave(ui: &Ui, playing: bool, dragging: bool, frame: i64) -
         let original = state.get();
         let mut wave = original;
         let enabled = options.variant(bar) == 2;
-        let running = wave.update(options, playing, dragging, animate && enabled, frame);
+        let running = wave.update(options, bar, playing, dragging, animate && enabled, frame);
         state.set(wave);
         let changed = enabled && (original.phase != wave.phase
             || original.amplitude.value != wave.amplitude.value
@@ -689,6 +885,130 @@ pub(super) fn repaint_wave(ui: &Ui, playing: bool, dragging: bool, frame: i64) -
     progress || volume
 }
 
+pub(super) fn player_preview() -> gtk::Box {
+    let sample = vbox(2);
+    sample.add_css_class("player");
+    sample.add_css_class("player-preview");
+    sample.add_css_class("interactive-player-preview");
+    let TrackControls { row, play, previous, next, face } = TrackControls::new("preview-player");
+    row.set_halign(gtk::Align::Center);
+    let playing = Rc::new(Cell::new(false));
+    let track = Rc::new(Cell::new(1_i32));
+    let caption = label("Трек 2 из 3", "small muted");
+    caption.set_widget_name("preview-player-track");
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 0.01);
+    scale.set_widget_name("preview-player-seek");
+    scale.set_value(0.42);
+    let progress = player_preview_progress(&scale, playing.clone());
+    let painter = progress.child().unwrap().downgrade();
+    play.connect_clicked(move |play| {
+        let active = !playing.get();
+        playing.set(active);
+        if active {
+            play.add_css_class("transport-playing");
+        } else {
+            play.remove_css_class("transport-playing");
+        }
+        face.update(active, false);
+        set_action_label(play, if active { "Пауза" } else { "Воспроизвести" });
+        if let Some(painter) = painter.upgrade() {
+            painter.queue_draw();
+        }
+    });
+    for (button, step) in [(previous, -1), (next, 1)] {
+        let (track, caption, scale) = (track.clone(), caption.clone(), scale.clone());
+        button.connect_clicked(move |_| {
+            let index = (track.get() + step).rem_euclid(3);
+            track.set(index);
+            caption.set_text(&format!("Трек {} из 3", index + 1));
+            scale.set_value(0.);
+        });
+    }
+    sample.append(&row);
+    sample.append(&caption);
+    sample.append(&progress);
+    sample
+}
+
+fn player_preview_progress(scale: &gtk::Scale, playing: Rc<Cell<bool>>) -> gtk::Overlay {
+    let root = gtk::Overlay::new();
+    root.add_css_class("audio-control");
+    let canvas = gtk::DrawingArea::new();
+    canvas.set_widget_name("preview-player-progress");
+    canvas.add_css_class("theme-painted");
+    canvas.set_content_width(180);
+    canvas.set_content_height(SLIDER_HEIGHT);
+    canvas.set_hexpand(true);
+    root.set_child(Some(&canvas));
+    scale.set_draw_value(false);
+    scale.set_opacity(0.001);
+    scale.set_height_request(SLIDER_HEIGHT);
+    scale.update_property(&[gtk::accessible::Property::Label("Позиция в предпросмотре")]);
+    root.add_overlay(scale);
+    root.set_measure_overlay(scale, true);
+
+    let painter = canvas.downgrade();
+    scale.connect_value_changed(move |_| {
+        if let Some(canvas) = painter.upgrade() {
+            canvas.queue_draw();
+        }
+    });
+    let painter = canvas.downgrade();
+    scale.connect_has_focus_notify(move |_| {
+        if let Some(canvas) = painter.upgrade() {
+            canvas.queue_draw();
+        }
+    });
+    let seek = gtk::GestureClick::new();
+    seek.set_button(1);
+    seek.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak_scale = scale.downgrade();
+    let painter = canvas.downgrade();
+    seek.connect_pressed(move |gesture, _, x, _| {
+        if let (Some(scale), Some(canvas)) = (weak_scale.upgrade(), painter.upgrade()) {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            scale.grab_focus();
+            scale.set_value(fraction(&canvas, &scale, x, Bar::Progress));
+        }
+    });
+    scale.add_controller(seek);
+    canvas.connect_map(|canvas| canvas.queue_draw());
+
+    let input = scale.downgrade();
+    let wave = Cell::new(WaveMotion::new());
+    let wave_running = Rc::new(Cell::new(false));
+    let ticking = Rc::new(Cell::new(false));
+    canvas.set_draw_func(move |widget, cr, w, h| {
+        let Some(scale) = input.upgrade() else { return };
+        let options = BARS.get();
+        let mut current = wave.get();
+        wave_running.set(current.update(options, Bar::Progress, playing.get(), false,
+            options.progress == 2 && motion::enabled(1), glib::monotonic_time()));
+        wave.set(current);
+        draw_progress(widget, cr, w, h, scale.value(), scale.has_visible_focus(), Bar::Progress, Some(current));
+        if widget.is_mapped() && (playing.get() || wave_running.get()) && !ticking.replace(true) {
+            let (playing, wave_running, ticking, input) =
+                (playing.clone(), wave_running.clone(), ticking.clone(), input.clone());
+            let previous = Cell::new(glib::monotonic_time());
+            widget.add_tick_callback(move |widget, _| {
+                let now = glib::monotonic_time();
+                let elapsed = (now - previous.replace(now)).clamp(0, 50_000) as f64 / 24_000_000.;
+                if widget.is_mapped() && (playing.get() || wave_running.get()) {
+                    if playing.get() && let Some(scale) = input.upgrade() {
+                        scale.set_value((scale.value() + elapsed) % 1.);
+                    }
+                    widget.queue_draw();
+                    glib::ControlFlow::Continue
+                } else {
+                    ticking.set(false);
+                    glib::ControlFlow::Break
+                }
+            });
+        }
+    });
+    root
+}
+
 pub(super) fn progress_preview(bar: Bar) -> gtk::DrawingArea {
     let canvas = gtk::DrawingArea::new();
     canvas.add_css_class("theme-painted");
@@ -701,7 +1021,7 @@ pub(super) fn progress_preview(bar: Bar) -> gtk::DrawingArea {
     }
     let ticking = Rc::new(Cell::new(false));
     canvas.set_draw_func(move |widget, cr, w, h| {
-        draw_progress(widget, cr, w, h, 0.58, false, bar);
+        draw_progress(widget, cr, w, h, 0.58, false, bar, None);
         if preview_animated(widget, bar) && !ticking.replace(true) {
             let ticking = ticking.clone();
             widget.add_tick_callback(move |widget, _| {
@@ -736,7 +1056,8 @@ pub(super) fn test_state() -> Value {
     let bars = BARS.get();
     let wave = if bars.progress == 2 { PROGRESS_WAVE.get() } else { VOLUME_WAVE.get() };
     json!({"progress":bars.progress, "volume":bars.volume, "phase":wave.phase,
-        "wave_level":wave.amplitude.value / bars.amplitude, "handle_width":wave.handle.value})
+        "wave_level":wave.amplitude.value / bars.amplitude, "handle_width":wave.handle.value,
+        "wave_transition_speed":bars.wave_transition_speed})
 }
 
 pub(super) fn is_wavy(bar: Bar) -> bool {
@@ -761,6 +1082,7 @@ fn draw_progress(
     ratio: f64,
     focused: bool,
     bar: Bar,
+    preview_wave: Option<WaveMotion>,
 ) {
     let options = BARS.get();
     let style = options.variant(bar);
@@ -802,10 +1124,10 @@ fn draw_progress(
         )
     };
     if style == 2 {
-        let wave = match bar {
+        let wave = preview_wave.unwrap_or_else(|| match bar {
             Bar::Progress => PROGRESS_WAVE.get(),
             Bar::Volume => VOLUME_WAVE.get(),
-        };
+        });
         let preview = canvas.has_css_class("slider-preview");
         let (amplitude, phase, handle) = if preview {
             let phase = if motion::enabled(1) {
@@ -1005,6 +1327,7 @@ pub(super) fn volume(scale: &gtk::Scale) -> gtk::Overlay {
                 ratio,
                 scale.has_visible_focus(),
                 Bar::Volume,
+                None,
             );
         }
     });

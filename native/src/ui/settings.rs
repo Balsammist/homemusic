@@ -33,9 +33,11 @@ const APPEARANCE: &[&str] = &[
     "wave_height",
     "wave_length",
     "wave_speed",
+    "wave_transition_speed",
     "cover_style",
     "player_tone",
     "player_button_shape",
+    "transport_motion",
     "player_album_line",
     "player_cover_fit",
     "system_window_frame",
@@ -459,6 +461,27 @@ impl Ui {
         self.apply_preferences_appearance(&settings);
     }
 
+    pub(super) fn apply_transport_motion(&self, preference: &Value) {
+        let preset = self.motion_mode.get();
+        let mode = match preference.as_u64() {
+            Some(1) => 2,
+            Some(2) => 1,
+            Some(3) => 0,
+            _ => preset,
+        };
+        let enabled = mode != 0 && motion::enabled(preset);
+        for (class, active) in [
+            ("transport-expressive", enabled && mode == 2),
+            ("transport-no-icon-motion", !enabled),
+        ] {
+            if active {
+                self.window.add_css_class(class);
+            } else {
+                self.window.remove_css_class(class);
+            }
+        }
+    }
+
     fn apply_preferences_appearance(&self, settings: &Value) {
         let progress = progress_style(settings);
         let bars_changed = material::Bars::from_settings(settings, progress).install();
@@ -499,6 +522,7 @@ impl Ui {
         let motion_mode = settings["motion_mode"].as_u64().unwrap_or(1).min(2) as u32;
         self.motion_mode.set(motion_mode);
         motion::apply(&self.window.clone().upcast(), motion_mode);
+        self.apply_transport_motion(&settings["transport_motion"]);
         self.status_level.set(settings["progress_status"].as_u64().unwrap_or(2).min(2) as u32);
         self.update_status_visibility();
         let framed = settings["system_window_frame"].as_bool().unwrap_or(false);
@@ -610,7 +634,7 @@ impl Ui {
         self.motion_preview(&interface);
         self.choice(
             &interface,
-            "Статус в правом нижнем углу",
+            "Статус в левом нижнем углу",
             "Сообщения о ходе операций и их результате.",
             "progress_status",
             &["Скрыт", "Только ошибки", "Все сообщения"],
@@ -669,7 +693,7 @@ impl Ui {
         self.choice(
             &player,
             "Кнопка воспроизведения",
-            "В паузе кнопка круглая. При воспроизведении углы становятся более выраженными.",
+            "Форма и цвет кнопки Play/Pause.",
             "player_button_shape",
             &[
                 "Заполненная",
@@ -677,6 +701,26 @@ impl Ui {
                 "Тональная",
             ],
             pref_index("player_button_shape", 0, 3),
+            |index| json!(index),
+            changes,
+        );
+        self.choice(
+            &player,
+            "Анимация кнопок плеера",
+            "Стандартный пресет анимирует значки. Выразительный также меняет размеры кнопок. Общий режим без анимаций действует и здесь.",
+            "transport_motion",
+            &["По пресету", "Выразительная", "Только значки", "Выключена"],
+            pref_index("transport_motion", 0, 4),
+            |index| json!(index),
+            changes,
+        );
+        self.choice(
+            &player,
+            "Появление и затухание волны",
+            "Скорость перехода между волной и прямой на шкале перемотки.",
+            "wave_transition_speed",
+            &["Медленно", "Обычно", "Быстро"],
+            pref_index("wave_transition_speed", 1, 3),
             |index| json!(index),
             changes,
         );
@@ -688,25 +732,7 @@ impl Ui {
             true,
             |u, _| u.apply_appearance(),
         );
-        let sample = vbox(2);
-        sample.add_css_class("player");
-        sample.add_css_class("player-preview");
-        sample.set_hexpand(true);
-        let transport = hbox(6);
-        transport.set_halign(gtk::Align::Center);
-        for (icon, class) in [
-            ("media-skip-backward-symbolic", "flat"),
-            ("media-playback-start-symbolic", "primary large-play"),
-            ("media-skip-forward-symbolic", "flat"),
-        ] {
-            let preview = icon_button(icon, "Предпросмотр", class);
-            preview.set_focusable(false);
-            preview.set_can_target(false);
-            transport.append(&preview);
-        }
-        sample.append(&transport);
-        sample.append(&material::progress_preview(material::Bar::Progress));
-        append_preview(&player, "Предпросмотр плеера", &sample);
+        append_preview(&player, "Предпросмотр плеера", &material::player_preview());
 
         let sliders = group(page, "Громкость и волна");
         self.choice(
@@ -2036,6 +2062,7 @@ impl Ui {
                 if focus.is_some_and(|widget| {
                     widget.is::<gtk::Editable>() || widget.is::<gtk::TextView>()
                         || widget.is_ancestor(&ui.taste.widget)
+                        || in_player_preview(&widget)
                 }) {
                     return glib::Propagation::Proceed;
                 }
@@ -2058,6 +2085,7 @@ impl Ui {
                 || focus.is::<gtk::TextView>()
                 || focus.is_ancestor(&self.search)
                 || focus == &self.search.clone().upcast::<gtk::Widget>()
+                || in_player_preview(focus)
                 || (key == gdk::Key::space
                     && (focus.is::<gtk::Button>() || focus.is::<gtk::Switch>()))
         }) {
@@ -2454,6 +2482,11 @@ fn pref_index(key: &str, fallback: u32, count: u64) -> u32 {
         .filter(|index| *index < count)
         .map(|index| index as u32)
         .unwrap_or(fallback)
+}
+
+fn in_player_preview(widget: &gtk::Widget) -> bool {
+    std::iter::successors(Some(widget.clone()), gtk::Widget::parent)
+        .any(|widget| widget.has_css_class("interactive-player-preview"))
 }
 
 fn normalize(key: gdk::Key, mods: gdk::ModifierType) -> Binding {

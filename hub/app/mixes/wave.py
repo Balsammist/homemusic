@@ -206,7 +206,8 @@ async def _runtime(sid: str, user: User) -> Runtime:
     if rt is None:
         async with session_scope() as s:
             row = await s.get(WaveSession, sid)
-            if row is None or row.user_id != user.id or row.updated_at < utcnow() - IDLE:
+            if (row is None or row.user_id != user.id or row.updated_at < utcnow() - IDLE
+                    or (user.recommendations_since is not None and row.created_at < user.recommendations_since)):
                 raise WaveError(404, "Волна закончилась: запустите новую")
             rt = Runtime(user_id=user.id, mode=row.mode, state=State.load(row.state_json or {}))
             if "seen" not in (row.state_json or {}):

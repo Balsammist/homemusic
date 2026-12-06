@@ -178,6 +178,40 @@ async def history(user: int, n: int = 4) -> None:
 # --- the profile ---------------------------------------------------------------------------------------------------
 
 
+async def test_recommendations_reset_keeps_journal_and_favorites(env) -> None:
+    from app.db import session_scope
+    from app.favorites import snapshot
+    from app.mixes.core import current_mix, has_history
+    from app.mixes.taste import build_profile
+    from app.models import Mix, PlayEvent, User
+
+    me = env["admin"]
+    old = NOW - timedelta(days=2)
+    await add_track(1)
+    await add_event(me, "finish", nd="nd1", at=old)
+    await add_event(me, "like", nd="nd1", at=old)
+    async with session_scope() as s:
+        user = await s.get(User, me)
+        s.add(Mix(user_id=me, title="Old mix", mode="normal", created_at=old))
+        user.recommendations_since = NOW
+        await s.flush()
+        assert await current_mix(s, me) is None
+        assert not await has_history(s, user)
+        assert await s.scalar(select(func.count()).select_from(PlayEvent).where(PlayEvent.user_id == me)) == 2
+        assert any(state.liked for state in (await snapshot(s, me, NOW)).values())
+        for model in ("v1", "v2"):
+            assert (await build_profile(s, user, now=NOW, model=model)).empty
+
+    await add_track(2)
+    await add_event(me, "finish", nd="nd2", at=NOW + timedelta(minutes=1))
+    async with session_scope() as s:
+        user = await s.get(User, me)
+        assert await has_history(s, user)
+        for model in ("v1", "v2"):
+            profile = await build_profile(s, user, now=NOW + timedelta(minutes=2), model=model)
+            assert {track.nd_song_id for track in profile.tracks.values()} == {"nd2"}
+
+
 async def test_profile_weights_and_decay(env) -> None:
     """M4 (2026-10-23): ♥ +1, finish +2, skip before 30 s −1, a later skip up to +2 by how much was heard,
     «Не нравится» −5, an own download 0; half the weight in 30 days; a ♥ that an import set is not the user's."""

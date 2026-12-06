@@ -135,3 +135,10 @@ python3 -B native/verify_desktop.py --output-dir "$PWD/desktop-evidence"
 ## Происхождение
 
 Основой служит [justman-1/HomeMusic-public](https://github.com/justman-1/HomeMusic-public), коммит `59c05b4`. Включены текущие локальные доработки Hub и самостоятельный GTK-клиент. [Документация upstream](docs/upstream.md) содержит дополнительные сведения о функциях. Для запуска этой копии используйте команды из текущего README. Исходники Android-клиента хранятся отдельно.
+
+## Благодарности
+
+- [HomeMusic-public](https://github.com/justman-1/HomeMusic-public) — основа проекта.
+- [Metrolist](https://github.com/MetrolistGroup/Metrolist) — идейный вдохновитель для музыкального клиента.
+- [Spotify](https://www.spotify.com/) — ориентир для компоновки интерфейса.
+- [exteraGram](https://github.com/exteraSquad/exteraGram) — пример реализации Material 3 и источник идеи для анимации Play/Pause и соседних кнопок плеера.

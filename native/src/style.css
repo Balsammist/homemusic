@@ -177,20 +177,89 @@ button:disabled, switch:disabled, scale:disabled { opacity: 0.38; }
   min-height: 40px;
   padding: 4px;
   border-radius: 24px;
-  transition: background-color 120ms ease-out, color 120ms ease-out,
-    min-width 260ms cubic-bezier(0.2, 0.85, 0.35, 1.12),
-    border-radius 260ms cubic-bezier(0.2, 0.85, 0.35, 1.12);
 }
-.player button.large-play.transport-playing {
+.player button.transport-button {
+  /* Include the hover width and the spring overshoot in the click target. */
+  min-width: 78px;
+  min-height: 48px;
+  padding: 0;
+  background: transparent;
+  transition: none;
+}
+.player .transport-face {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 4px;
+  border-radius: 24px;
+  background-color: @hm_primary;
+}
+.transport-expressive .player .transport-face {
+  /* Approximate exteraGram's fast spatial spring (damping 0.6, stiffness 800). */
+  transition: background-color 120ms ease-out, color 120ms ease-out,
+    min-width 215ms cubic-bezier(0.24, 0, 0.17, 1.48),
+    border-radius 215ms cubic-bezier(0.24, 0, 0.17, 1.48),
+    transform 215ms cubic-bezier(0.24, 0, 0.17, 1.48);
+}
+.transport-expressive .player .transport-playing .transport-face {
   min-width: 56px;
   border-radius: 16px;
 }
-.player button.large-play:active:not(:disabled) {
+.transport-expressive .player .transport-button:hover:not(:active):not(:disabled):not(.transport-activated) .transport-face {
   min-width: 47px;
-  background-color: mix(@hm_primary, @hm_on_primary, 0.12);
   border-radius: 11px;
 }
-.player button.large-play.transport-playing:active:not(:disabled) { min-width: 66px; }
+.transport-expressive .player .transport-playing:hover:not(:active):not(:disabled):not(.transport-activated) .transport-face {
+  min-width: 66px;
+}
+.player .transport-button:active .transport-face {
+  background-color: mix(@hm_primary, @hm_on_primary, 0.12);
+}
+.player .track-controls button.transport-button {
+  min-width: 62px;
+}
+.transport-expressive .player .track-controls.transport-track-playing button.transport-button { min-width: 78px; }
+.player button.flat.transport-skip {
+  min-width: 38px;
+  min-height: 38px;
+  padding: 0;
+  background: transparent;
+  transition: none;
+}
+.transport-expressive .player .track-controls button.transport-button,
+.transport-expressive .player button.flat.transport-skip {
+  transition: min-width 215ms cubic-bezier(0.24, 0, 0.17, 1.48);
+}
+.player .transport-skip-face {
+  min-width: 38px;
+  min-height: 38px;
+  border-radius: 19px;
+  background-color: @hm_secondary_container;
+  color: @hm_on_secondary_container;
+}
+.transport-expressive .player .transport-skip-face {
+  transition: min-width 215ms cubic-bezier(0.24, 0, 0.17, 1.48),
+    border-radius 215ms cubic-bezier(0.24, 0, 0.17, 1.48), background-color 120ms ease-out;
+}
+.transport-expressive .player .transport-hover-play.transport-track-playing .transport-skip-face { min-width: 33px; }
+.transport-expressive .player .transport-hover-play:not(.transport-track-playing) .transport-previous .transport-skip-face { min-width: 35px; }
+.transport-expressive .player .transport-hover-play:not(.transport-track-playing) .transport-next .transport-skip-face { min-width: 34px; }
+.transport-expressive .player .track-controls.transport-hit-previous button.transport-previous,
+.transport-expressive .player .track-controls.transport-hit-next button.transport-next,
+.transport-expressive .player .track-controls.transport-hover-skip.transport-hit-previous .transport-previous .transport-skip-face,
+.transport-expressive .player .track-controls.transport-hover-skip.transport-hit-next .transport-next .transport-skip-face { min-width: 44px; }
+.transport-expressive .player .track-controls.transport-hover-skip.transport-hit-previous .transport-previous .transport-skip-face,
+.transport-expressive .player .track-controls.transport-hover-skip.transport-hit-next .transport-next .transport-skip-face { border-radius: 8px; }
+.transport-expressive .player .track-controls.transport-hit-previous button.transport-button,
+.transport-expressive .player .track-controls.transport-hit-next button.transport-button { min-width: 56px; }
+.transport-expressive .player .track-controls.transport-track-playing.transport-hit-previous button.transport-button,
+.transport-expressive .player .track-controls.transport-track-playing.transport-hit-next button.transport-button { min-width: 72px; }
+.transport-expressive .player .track-controls.transport-hover-skip .transport-face { min-width: 34px; }
+.transport-expressive .player .track-controls.transport-track-playing.transport-hover-skip .transport-face { min-width: 50px; }
+.transport-expressive .player .track-controls.transport-hit-previous:not(.transport-hover-skip) .transport-face { transform: translateX(-3px); }
+.transport-expressive .player .track-controls.transport-hit-next:not(.transport-hover-skip) .transport-face { transform: translateX(3px); }
+.player .transport-skip:active .transport-skip-face {
+  background-color: mix(@hm_secondary_container, @hm_on_secondary_container, 0.12);
+}
 .player button.large-play:disabled { opacity: 0.6; }
 .player button.flat { color: @hm_on_surface_variant; }
 .player button.flat:hover, .player button.flat.liked { color: @hm_primary; }
@@ -261,7 +330,7 @@ switch:checked slider { background-color: @hm_on_primary; }
 .settings-row button.tonal:hover:not(:disabled) {
   background-color: mix(@hm_secondary_container, @hm_on_secondary_container, 0.08);
 }
-.settings-row button.primary:hover:not(:disabled) {
+.settings-row button.primary:hover:not(:disabled):not(.transport-button) {
   background-color: mix(@hm_primary, @hm_on_primary, 0.08);
 }
 .settings-row switch:hover:not(:disabled) slider {
@@ -362,17 +431,19 @@ dropdown > button { color: @hm_on_surface; }
 .player-tonal .player .muted, .player-tonal .player button.flat { color: @hm_on_secondary_container; }
 .player-tonal .player button.flat:hover, .player-tonal .player button.flat:checked,
 .player-tonal .player button.flat.selected { background-color: alpha(@hm_on_secondary_container, 0.08); color: @hm_on_secondary_container; }
+.player-tonal .player button.flat.transport-skip { background: transparent; }
 .player-elevated .player { background-color: @hm_surface_container_high; }
-.player-play-rect .player button.large-play.transport-playing,
-.player-play-rect .player button.large-play:active { border-radius: 8px; }
-.player-play-tonal .player button.large-play {
+.player-play-rect:not(.transport-expressive) .player .transport-face,
+.player-play-rect.transport-expressive .player .transport-playing .transport-face,
+.player-play-rect.transport-expressive .player .transport-button:hover:not(:active):not(:disabled):not(.transport-activated) .transport-face {
+  border-radius: 8px;
+}
+.player-play-tonal .player button.large-play:not(.transport-button),
+.player-play-tonal .player .transport-face {
   color: @hm_on_primary_container;
   background-color: @hm_primary_container;
 }
-.player-play-tonal .player button.large-play:hover {
-  background-color: mix(@hm_primary_container, @hm_on_primary_container, 0.08);
-}
-.player-play-tonal .player button.large-play:active {
+.player-play-tonal .player .transport-button:active .transport-face {
   background-color: mix(@hm_primary_container, @hm_on_primary_container, 0.12);
 }
 .player button.flat#player-like { min-height: 22px; min-width: 24px; padding: 0 2px; }

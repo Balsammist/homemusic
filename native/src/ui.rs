@@ -933,15 +933,8 @@ pub fn build(app: &gtk::Application, present: bool) {
     transport.set_hexpand(true);
     let controls = hbox(6);
     controls.set_halign(gtk::Align::Center);
-    let previous = icon_button("media-skip-backward-symbolic", "Предыдущий трек", "flat");
-    let play_button = icon_button(
-        "media-playback-start-symbolic",
-        "Воспроизвести / пауза",
-        "primary large-play",
-    );
-    play_button.set_widget_name("player-play");
-    let play_face = material::TransportFace::new(&play_button);
-    let next = icon_button("media-skip-forward-symbolic", "Следующий трек", "flat");
+    let material::TrackControls { row: track_controls, previous, play: play_button, next, face: play_face } =
+        material::TrackControls::new("player");
     let shuffle_player = gtk::ToggleButton::new();
     material::transport_mode_icon(shuffle_player.upcast_ref(), "media-playlist-shuffle-symbolic");
     shuffle_player.set_widget_name("player-shuffle");
@@ -951,9 +944,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     repeat_player.set_widget_name("player-repeat");
     set_action_label(&repeat_player, "Повтор выключен");
     controls.append(&shuffle_player);
-    controls.append(&previous);
-    controls.append(&play_button);
-    controls.append(&next);
+    controls.append(&track_controls);
     controls.append(&repeat_player);
     transport.append(&controls);
     let timeline = hbox(10);
@@ -1293,6 +1284,14 @@ pub fn build(app: &gtk::Application, present: bool) {
         });
     }
     motion::apply(&ui.window.clone().upcast(), ui.motion_mode.get());
+    if let Some(settings) = gtk::Settings::default() {
+        let weak = Rc::downgrade(&ui);
+        settings.connect_gtk_enable_animations_notify(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.apply_transport_motion(&read_pref("transport_motion"));
+            }
+        });
+    }
     {
         let u = ui.clone();
         mini_like.connect_clicked(move |_| {
@@ -4827,6 +4826,7 @@ fn install_test_control(ui: &Rc<Ui>) {
                     let mode = cmd["mode"].as_u64().unwrap_or(1) as u32;
                     u.motion_mode.set(mode);
                     motion::apply(&u.window.clone().upcast(), mode);
+                    u.apply_transport_motion(&read_pref("transport_motion"));
                     motion::page(&u.content_list, mode);
                 }
                 "quick" => match cmd["kind"].as_str().unwrap_or("mix") {
@@ -4997,6 +4997,7 @@ fn install_test_control(ui: &Rc<Ui>) {
             for name in [
                 "page-loading-indicator", "player-loading-indicator",
                 "player-progress", "player-like", "settings-button", "progress-status",
+                "player-previous-face", "player-next-face",
             ] {
                 value[name] = json!(named_test_bounds(&window, &u.window, name));
             }
@@ -5039,6 +5040,15 @@ fn install_test_control(ui: &Rc<Ui>) {
                 .map(|b| (b.x(), b.y(), b.width(), b.height())));
             value["ux"] = ux_probe::state(&u);
             if u.settings_view.is_visible() {
+                value["preview_player"] = json!({
+                    "track": settings::test_widget("preview-player-track").and_downcast::<gtk::Label>()
+                        .map(|label| label.text().to_string()),
+                    "playing": settings::test_widget("preview-player-play")
+                        .is_some_and(|widget| widget.has_css_class("transport-playing")),
+                    "position": settings::test_widget("preview-player-seek").and_downcast::<gtk::Scale>()
+                        .map(|scale| scale.value()),
+                    "play_face": named_test_bounds(&window, &u.window, "preview-player-play-face"),
+                });
                 value["settings-sections"] = json!(u.settings_section());
                 if let Some(name) = cmd["probe_setting"].as_str() {
                     let widget = settings::test_widget(name);
@@ -5084,7 +5094,10 @@ fn install_test_control(ui: &Rc<Ui>) {
                 b.width(),
                 b.height()
             )));
-            value["play_button_rect"] = json!(u.play_button.compute_bounds(&u.window).map(|b| (
+            value["play_button_rect"] = json!(u.play_face.bounds(&u.window).map(|b| (
+                b.x(), b.y(), b.width(), b.height()
+            )));
+            value["play_hit_rect"] = json!(u.play_button.compute_bounds(&u.window).map(|b| (
                 b.x(), b.y(), b.width(), b.height()
             )));
             value["list_sort"] = json!(u.sort.selected());

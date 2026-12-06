@@ -150,7 +150,9 @@ pub(super) fn wrap(content: &impl IsA<gtk::Widget>) -> gtk::Overlay {
         {
             let started = glib::monotonic_time();
             SOURCE.with(|source| source.replace(Some((target.downgrade(), started))));
-            if !animations_enabled(&overlay) {
+            if !animations_enabled(&overlay) || target.has_css_class("transport-button")
+                || target.has_css_class("transport-skip")
+            {
                 return glib::Propagation::Proceed;
             }
             let (Some(bounds), Some(point)) = (

@@ -203,6 +203,7 @@ async def build_profile(s: AsyncSession, user: User, now: datetime | None = None
                         timezone: str | None = None) -> Profile:
     """v1 scoring with permanent, deduplicated favorite state. `starred` is an optional successful snapshot."""
     now = now or utcnow()
+    since = user.recommendations_since
     if model == "v2":
         from app.config import get_settings
         from app.mixes.taste_math import calculate_profile
@@ -221,9 +222,13 @@ async def build_profile(s: AsyncSession, user: User, now: datetime | None = None
     if starred is not None:
         await reconcile(s, user, {"song": starred}, now=now)
     favorites = await snapshot(s, user.id, now)
+    if since is not None:
+        favorites = {key: state for key, state in favorites.items() if state.since is not None and state.since >= since}
     late_skips: list[tuple[TasteTrack, float, float]] = []  # skips after 30 s without the length in the event
 
     events = await user_events(s, user.id, HISTORY_DAYS, now=now)
+    if since is not None:
+        events = [event for event in events if event.ts >= since]
     await b.ids.prime([(e.ref, e.nd_song_id) for e in events if e.target_type == "track"] +
                       [(x.ref, x.nd_id) for x in favorites.values() if x.target_type == "track"])
     for e in events:
@@ -265,7 +270,7 @@ async def build_profile(s: AsyncSession, user: User, now: datetime | None = None
     rows = (await s.execute(select(DownloadItem, Track).join(Track, Track.id == DownloadItem.track_id)
                             .where(DownloadItem.user_id == user.id, DownloadItem.status == "done"))).all()
     for item, tr in rows:
-        if quiet(item.query_json):
+        if (since is not None and item.created_at < since) or quiet(item.query_json):
             continue
         t = await b.track((item.query_json.get("meta") or {}).get("track_ref"), tr.nd_song_id)
         if t is None or t.downloaded:
@@ -274,6 +279,8 @@ async def build_profile(s: AsyncSession, user: User, now: datetime | None = None
         t.last_event = max(filter(None, [t.last_event, item.created_at]), default=None)
 
     for d in (await s.execute(select(Dislike).where(Dislike.user_id == user.id))).scalars():
+        if since is not None and d.created_at < since:
+            continue
         if d.artist_ref:
             p.disliked_artist_refs.add(d.artist_ref)
             if d.artist:

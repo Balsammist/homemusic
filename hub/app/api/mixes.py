@@ -195,7 +195,7 @@ async def onboarding(q: str | None = Query(None, max_length=100), user: User = D
                 suggestions = list({a.ref: a for a in found}.values())  # an artist once, at its first place
         except Exception as e:
             raise HTTPException(502, f"Каталог не ответил: {e}") from e
-    needed = not st.artists_json and not await core.has_history(s, user.id)
+    needed = not st.artists_json and not await core.has_history(s, user)
     return TasteOnboardingOut(needed=needed, selected=list(st.artists_json or []), suggestions=suggestions)
 
 

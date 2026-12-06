@@ -776,26 +776,71 @@ def run(output):
             assert ready['transport_face']['playing_shape'], ready['transport_face']
             assert sum(r['path'] == '/api/listen' for r in requests) == prior_resolves + 1
             fixture.delays.clear()
-            ready = first.until(lambda s: s['play_button_rect'][2] >= 63)
-            if isinstance(display, NativeDisplay):
-                x, y, w, h = ready['play_button_rect']
-                display.start_hold(ready, x + w / 2, y + h / 2)
-                try:
-                    pressing = first.until(lambda s: s['play_button_rect'][2] >= w + 6)
-                    assert pressing['playing'] and not pressing['paused'], pressing['transport_face']
-                finally:
-                    display.end_hold()
-            else:
-                display.pointer(ready, ready['play_button_rect'], 0)
+            assert 'transport-expressive' not in ready['window_css_classes']
+            assert ready['play_button_rect'][2] == 48
+            first.rpc('motion', mode=2)
+            def transport_widths(state):
+                return tuple(state[name][2] for name in (
+                    'player-previous-face', 'play_button_rect', 'player-next-face',
+                ))
+
+            def transport_gaps(state):
+                previous = state['player-previous-face']
+                play = state['play_button_rect']
+                next_ = state['player-next-face']
+                return (play[0] - previous[0] - previous[2], next_[0] - play[0] - play[2])
+
+            for playing, rest_width, hover_widths, clicked_width in (
+                (True, 64, (33, 74, 33), 48), (False, 48, (35, 55, 34), 64),
+            ):
+                display.pointer(first.rpc(), (2, 2, 0, 0), 0, hover_only=True)
+                rest_widths = (38, rest_width, 38)
+                rested = first.until(lambda s: transport_widths(s) == rest_widths)
+                assert transport_gaps(rested) == (7, 7), transport_gaps(rested)
+                for face, widths in (
+                    ('player-previous-face', (44, rest_width - 6, 38)),
+                    ('player-next-face', (38, rest_width - 6, 44)),
+                ):
+                    display.pointer(rested, rested[face], 0, hover_only=True)
+                    side = first.until(lambda s: transport_widths(s) == widths)
+                    assert transport_gaps(side) == (7, 7), transport_gaps(side)
+                    assert side['paused'] != playing and side['index'] == rested['index']
+                    display.pointer(side, (2, 2, 0, 0), 0, hover_only=True)
+                    rested = first.until(lambda s: transport_widths(s) == rest_widths)
+                display.pointer(rested, rested['play_button_rect'], 0, hover_only=True)
+                hovered = first.until(lambda s: transport_widths(s) == hover_widths)
+                assert all(abs(gap - 7) <= 1 for gap in transport_gaps(hovered)), transport_gaps(hovered)
+                assert hovered['player-previous-face'][0] == rested['player-previous-face'][0]
+                assert sum(hovered['player-next-face'][::2]) == sum(rested['player-next-face'][::2])
+                assert hovered['paused'] != playing, hovered['transport_face']
+                if isinstance(display, NativeDisplay):
+                    x, y, w, h = hovered['play_button_rect']
+                    # The outer edge remains clickable when the face shrinks under the pointer.
+                    display.start_hold(hovered, x + w - 1, y + h / 2)
+                    try:
+                        held = first.until(lambda s: transport_widths(s) == rest_widths)
+                        assert held['paused'] != playing, held['transport_face']
+                        assert held['play_hit_rect'] == rested['play_hit_rect']
+                    finally:
+                        display.end_hold()
+                else:
+                    display.pointer(hovered, hovered['play_button_rect'], 0, click_only=True)
+                clicked_widths = (38, clicked_width, 38)
+                first.until(lambda s: s['paused'] == playing and transport_widths(s) == clicked_widths)
+                time.sleep(.25)
+                assert transport_widths(first.rpc()) == clicked_widths
+            first.rpc('pause')
             first.assert_paused_stable()
-            paused = first.until(lambda s: s['play_button_rect'][2] <= 49)
+            paused = first.until(lambda s: s['play_button_rect'][2] == 48)
             assert paused['transport_face'] == {'loading': False, 'playing_shape': False, 'enabled': True}, paused['transport_face']
-            checks.append('play_disables_until_source_is_ready_and_grows_during_press')
+            first.rpc('motion', mode=1)
+            checks.append('transport_controls_share_hover_width_preserve_spacing_and_restore_on_click')
             report['resolve_and_pause_seconds'] = round(time.monotonic() - started, 3)
 
             fixture.fail('/fixture/audio.wav', True)
             first.rpc('quick', kind='mix')
-            failed = first.until(lambda s: 'Ошибка воспроизведения' in s['status'])
+            failed = first.until(lambda s: 'Ошибка воспроизведения' in s['status']
+                                 and s['progress-status'] and s['progress-status'][1] > 0)
             assert not failed['playing'] and failed['queue'] == 6
             check_status_insets(failed)
             captures.append(first.screenshot('audio-error'))
@@ -1230,6 +1275,25 @@ def run(output):
             assert 0 < standard['preview_motion'][1] <= 12, standard['preview_motion']
             assert standard['preview_container']['origin'] is None
             checks.append('motion_presets_preview_control_states_and_distinct_container_motion')
+            real = first.rpc()
+            first.rpc('fixture_click_settings', widget='preview-player-next')
+            next_preview = first.rpc()['preview_player']
+            assert next_preview['track'] == 'Трек 3 из 3' and next_preview['position'] == 0.
+            first.rpc('fixture_click_settings', widget='preview-player-play')
+            preview = first.until(lambda s: s['preview_player']['playing'] and s['preview_player']['position'] > 0.)
+            assert preview['preview_player']['play_face'][2] == 48
+            assert (preview['index'], preview['paused'], preview['queue_refs']) == (real['index'], real['paused'], real['queue_refs'])
+            for mode, width, expected in (
+                (1, 64, 'transport-expressive'), (2, 48, None), (3, 48, 'transport-no-icon-motion'), (0, 48, None),
+            ):
+                first.rpc('fixture_select_settings', widget='pref-transport_motion', index=mode)
+                picked = first.until(lambda s: s['preview_player']['play_face'][2] == width)
+                assert {'transport-expressive', 'transport-no-icon-motion'} & set(picked['window_css_classes']) == (
+                    {expected} if expected else set())
+            first.rpc('fixture_click_settings', widget='preview-player-play')
+            preview = first.until(lambda s: not s['preview_player']['playing'])
+            captures.append(first.screenshot('player-preview'))
+            checks.append('player_preview_plays_and_changes_tracks_locally_and_uses_transport_preference')
             first.rpc('fixture_select_settings', widget='pref-theme_mode', index=1)
             first.until(lambda s: s.get('pref-theme_mode') == 1 and s['primary'] != original_primary)
             captures.append(first.screenshot('settings-appearance-light'))
@@ -1281,6 +1345,9 @@ def run(output):
             first.rpc('fixture_select_settings', widget='pref-wave_height', index=2)
             first.rpc('fixture_select_settings', widget='pref-wave_length', index=0)
             first.rpc('fixture_select_settings', widget='pref-wave_speed', index=2)
+            for speed, expected in ((2, 1.7), (0, 0.65), (1, 1.0)):
+                chosen = first.rpc('fixture_select_settings', widget='pref-wave_transition_speed', index=speed)
+                assert chosen['bars']['wave_transition_speed'] == expected
             both = first.until(lambda s: s['bars']['progress'] == s['bars']['volume'] == 2)
             was_paused = both['paused']
             if was_paused:

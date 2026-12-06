@@ -98,12 +98,18 @@ async def load_snapshot(session, user_id: int, *, now: datetime) -> TasteSnapsho
 
     from app.favorites import AliasIndex, aliases
     from app.library.owned import quiet
-    from app.models import Album, Dislike, DownloadItem, FavoriteSubject, MixSettings, PlayEvent, Track
+    from app.models import Album, Dislike, DownloadItem, FavoriteSubject, MixSettings, PlayEvent, Track, User
     from app.plays import Ids
 
     now = utc(now)
+    user = await session.get(User, user_id)
+    since = user.recommendations_since if user else None
+    event_window = [PlayEvent.ts >= since] if since is not None else []
+    download_window = [DownloadItem.created_at >= since] if since is not None else []
+    dislike_window = [Dislike.created_at >= since] if since is not None else []
     rows = list((await session.execute(select(PlayEvent).where(
         PlayEvent.user_id == user_id, PlayEvent.superseded_scrobble.is_(False), PlayEvent.ts <= now,
+        *event_window,
         PlayEvent.kind.not_in(("progress", "interrupted", "error")),
         or_(PlayEvent.ts >= calendar_cutoff(now),
             PlayEvent.kind.in_(("like", "unlike", "dislike", "undislike")))))).scalars())
@@ -112,13 +118,13 @@ async def load_snapshot(session, user_id: int, *, now: datetime) -> TasteSnapsho
     downloads = []
     for item, nd in (await session.execute(select(DownloadItem, Track.nd_song_id).join(
             Track, Track.id == DownloadItem.track_id).where(DownloadItem.user_id == user_id,
-                DownloadItem.status == "done", DownloadItem.created_at <= now))).all():
+                DownloadItem.status == "done", DownloadItem.created_at <= now, *download_window))).all():
         if not quiet(item.query_json):
             downloads.append(SavedDownload((item.query_json.get("meta") or {}).get("track_ref"), nd,
                                            item.created_at))
     dislikes = tuple(DislikedTarget(x.ref, x.nd_song_id, x.artist_ref, x.artist or "", x.title or "", x.created_at)
         for x in (await session.execute(select(Dislike).where(Dislike.user_id == user_id,
-                                                             Dislike.created_at <= now))).scalars())
+                                                             Dislike.created_at <= now, *dislike_window))).scalars())
     # Local verified pairs are metadata, not additional user events.
     ids = Ids(session)
     pairs = {(x.ref, x.nd_song_id) for x in rows if x.target_type == "track"}

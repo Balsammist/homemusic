@@ -77,7 +77,10 @@ mod visual {
     use super::*;
 
     #[derive(Default)]
-    pub struct LyricVisual(pub Cell<f64>);
+    pub struct LyricVisual {
+        pub blur: Cell<f64>,
+        pub shift: Cell<f32>,
+    }
 
     #[glib::object_subclass]
     impl ObjectSubclass for LyricVisual {
@@ -90,13 +93,21 @@ mod visual {
     impl BoxImpl for LyricVisual {}
     impl WidgetImpl for LyricVisual {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            let blur = self.0.get();
+            let shift = self.shift.get();
+            if shift != 0. {
+                snapshot.save();
+                snapshot.translate(&gtk::graphene::Point::new(0., shift));
+            }
+            let blur = self.blur.get();
             if blur > 0. {
                 snapshot.push_blur(blur);
                 self.parent_snapshot(snapshot);
                 snapshot.pop();
             } else {
                 self.parent_snapshot(snapshot);
+            }
+            if shift != 0. {
+                snapshot.restore();
             }
         }
     }
@@ -117,10 +128,461 @@ impl LyricVisual {
     }
 
     pub(super) fn set_blur(&self, radius: f64) {
-        if self.imp().0.replace(radius) != radius {
+        if self.imp().blur.replace(radius) != radius {
             self.queue_draw();
         }
     }
+
+    pub(super) fn blur(&self) -> f64 {
+        self.imp().blur.get()
+    }
+
+    pub(super) fn set_shift(&self, shift: f32, animate: bool) {
+        let current = self.imp().shift.get();
+        let next = if animate && (current - shift).abs() > 0.06 {
+            current + (shift - current) * 0.32
+        } else {
+            shift
+        };
+        if self.imp().shift.replace(next) != next {
+            self.queue_draw();
+        }
+    }
+}
+
+mod ink {
+    use super::*;
+    use super::settings::LyricsStyle;
+    use gtk::{graphene, gsk, pango};
+
+    #[derive(Default)]
+    pub struct Ink {
+        pub label: glib::WeakRef<gtk::Label>,
+        pub(super) paint: Cell<Option<details::LyricPaint>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Ink {
+        const NAME: &'static str = "HomeMusicLyricInk";
+        type Type = super::LyricInk;
+        type ParentType = gtk::Box;
+    }
+
+    impl ObjectImpl for Ink {}
+    impl BoxImpl for Ink {}
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Effect {
+        alpha: f32,
+        glow: f32,
+        lift: f32,
+    }
+
+    fn effect(paint: details::LyricPaint, glyph: usize, byte: usize, height: f32) -> Effect {
+        let progress = ((paint.count as f32 + f32::from(paint.step) / 16.) - glyph as f32)
+            .clamp(0., 1.);
+        let mut result = Effect { alpha: 0.45 + 0.55 * progress, glow: 0., lift: 0. };
+        let Some((start, end, phase)) = paint.emphasis else { return result };
+        if paint.style == LyricsStyle::Apple && byte < start {
+            result.lift = height * 0.055;
+        }
+        if !(start..end).contains(&byte) { return result; }
+        let phase = f32::from(phase) / 120.;
+        let envelope = (std::f32::consts::PI * phase).sin().powi(2);
+        match paint.style {
+            LyricsStyle::Apple => {
+                result.glow = 0.30 * envelope * progress;
+                let rise = phase * phase * (3. - 2. * phase);
+                result.lift = height * 0.055 * rise;
+            }
+            LyricsStyle::Braccato => {
+                let accent = envelope * (1. - phase) * 1.65;
+                result.alpha += (1. - result.alpha) * 0.36 * accent;
+                result.glow = 0.64 * accent;
+                result.lift = height * 0.036 * accent;
+            }
+            LyricsStyle::Expressive => {
+                let wave = 0.5 + 0.5 * (phase * 9. - glyph as f32 * 0.50).sin();
+                result.alpha += (1. - result.alpha) * 0.43 * envelope * wave;
+                result.glow = 0.51 * envelope * wave;
+            }
+            _ => {}
+        }
+        result
+    }
+
+    impl WidgetImpl for Ink {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let (Some(paint), Some(label)) = (self.paint.get(), self.label.upgrade()) else {
+                self.parent_snapshot(snapshot);
+                return;
+            };
+            let layout = label.layout();
+            let Some(bounds) = label.compute_bounds(&*self.obj()) else {
+                self.parent_snapshot(snapshot);
+                return;
+            };
+            let (x, y) = label.layout_offsets();
+            let x = bounds.x() + x as f32;
+            let y = bounds.y() + y as f32;
+            let color = label.color();
+            let source = gtk::Snapshot::new();
+            source.translate(&graphene::Point::new(x, y));
+            source.append_layout(&layout, &color);
+            let Some(node) = source.to_node() else { return };
+            let unit = pango::SCALE as f32;
+            let mut runs: Vec<(graphene::Rect, Effect)> = Vec::new();
+            for (glyph, (byte, _)) in label.text().char_indices().enumerate() {
+                let rect = layout.index_to_pos(byte as i32);
+                if rect.width() == 0 { continue; }
+                let left = x + rect.x().min(rect.x() + rect.width()) as f32 / unit;
+                let top = y + rect.y() as f32 / unit;
+                let width = rect.width().unsigned_abs() as f32 / unit;
+                let height = rect.height() as f32 / unit;
+                let effect = effect(paint, glyph, byte, height);
+                let part = graphene::Rect::new(left, top - 2., width, height + 4.);
+                if let Some((previous, previous_effect)) = runs.last_mut()
+                    && *previous_effect == effect && (previous.y() - part.y()).abs() < 0.1
+                    && ((previous.x() + previous.width() - part.x()).abs() < 0.15
+                        || (part.x() + part.width() - previous.x()).abs() < 0.15)
+                {
+                    *previous = previous.union(&part);
+                } else {
+                    runs.push((part, effect));
+                }
+            }
+            for (clip, effect) in runs {
+                if effect.lift > 0. {
+                    snapshot.save();
+                    snapshot.translate(&graphene::Point::new(0., -effect.lift));
+                }
+                snapshot.push_opacity(f64::from(effect.alpha));
+                if effect.glow > 0.015 {
+                    let glow = gdk::RGBA::new(color.red(), color.green(), color.blue(), effect.glow);
+                    snapshot.push_shadow(&[gsk::Shadow::new(glow, 0., 0., 5.)]);
+                }
+                snapshot.push_clip(&clip);
+                snapshot.append_node(&node);
+                snapshot.pop();
+                if effect.glow > 0.015 {
+                    snapshot.pop();
+                }
+                snapshot.pop();
+                if effect.lift > 0. {
+                    snapshot.restore();
+                }
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct LyricInk(ObjectSubclass<ink::Ink>)
+        @extends gtk::Widget, gtk::Box,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
+}
+
+impl LyricInk {
+    pub(super) fn new(label: &gtk::Label) -> Self {
+        let ink: Self = glib::Object::new();
+        ink.set_orientation(gtk::Orientation::Vertical);
+        ink.append(label);
+        ink.imp().label.set(Some(label));
+        ink
+    }
+
+    pub(super) fn label(&self) -> Option<gtk::Label> {
+        self.imp().label.upgrade()
+    }
+
+    pub(super) fn sync_wrapping(label: &gtk::Label) {
+        if label.width() <= 0 {
+            return;
+        }
+        let wrapped = label.layout().line_count() > 1;
+        if wrapped && !label.has_css_class("lyrics-wrapped") {
+            label.add_css_class("lyrics-wrapped");
+        } else if !wrapped && label.has_css_class("lyrics-wrapped") {
+            label.remove_css_class("lyrics-wrapped");
+        }
+    }
+
+    pub(super) fn paint(&self, paint: Option<details::LyricPaint>, glyphs: &[usize], motion: bool) {
+        let Some(label) = self.label() else { return };
+        let composite = paint.filter(|paint| {
+            motion && !matches!(paint.style, settings::LyricsStyle::Simple | settings::LyricsStyle::None)
+        });
+        if composite.is_some() {
+            if label.attributes().is_some() {
+                label.set_attributes(None);
+            }
+        } else if let Some(paint) = paint {
+            details::paint_highlight(&label, glyphs, paint.count, f64::from(paint.step) / 16.);
+        } else if label.attributes().is_some() {
+            label.set_attributes(None);
+        }
+        if self.imp().paint.replace(composite) != composite {
+            self.queue_draw();
+        }
+    }
+}
+
+pub(super) const LYRICS_ANCHOR: f64 = 0.44;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CameraMotion {
+    Standard,
+    Expressive,
+    Instant,
+}
+
+impl CameraMotion {
+    pub(super) fn from_choice(index: u64) -> Self {
+        match index {
+            0 => Self::Standard,
+            2 => Self::Instant,
+            _ => Self::Expressive,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LyricCamera {
+    velocity: f64,
+    frame: Option<i64>,
+    position: Option<f64>,
+}
+
+impl LyricCamera {
+    pub(super) fn follow(
+        &mut self, value: f64, target: Option<f64>, frame: i64, motion: CameraMotion, cue_spacing: f64,
+    ) -> f64 {
+        let Some(target) = target else {
+            *self = Self::default();
+            return value;
+        };
+        let previous = self.frame.replace(frame);
+        let position = self.position.filter(|old| (old - value).abs() < 1.).unwrap_or(value);
+        let time = previous.map_or(0., |time| ((frame - time) as f64 / 1_000_000.).clamp(0., 0.05));
+        if motion == CameraMotion::Instant {
+            self.velocity = 0.;
+            self.position = Some(target);
+            return target;
+        }
+        let frequency = if motion == CameraMotion::Expressive {
+            10.5 + (0.9 - cue_spacing.clamp(0.15, 0.9)) * 12.
+        } else {
+            14.
+        };
+        let error = position - target;
+        let slope = self.velocity + frequency * error;
+        let decay = (-frequency * time).exp();
+        let mut next = target + (error + slope * time) * decay;
+        self.velocity = (self.velocity - frequency * slope * time) * decay;
+        if (next - target).abs() < 0.08 && self.velocity.abs() < 2. {
+            next = target;
+            self.velocity = 0.;
+        }
+        self.position = Some(next);
+        next
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LyricClock(Option<(i64, f64)>);
+
+impl LyricClock {
+    pub(super) fn position(&mut self, raw: f64, frame: i64, playing: bool) -> f64 {
+        let position = match self.0.filter(|(_, last)| playing && raw.is_finite() && last.is_finite()) {
+            Some((time, last)) if (raw - last).abs() < 0.12 => {
+                let elapsed = ((frame - time) as f64 / 1_000_000.).clamp(0., 0.05);
+                let predicted = last + elapsed;
+                let filtered = predicted + (raw - predicted) * 0.35;
+                filtered.min(raw + 0.035).max(last)
+            }
+            _ => raw,
+        };
+        self.0 = Some((frame, position));
+        position
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LyricGap {
+    pub(super) before_line: usize,
+    pub(super) start: f64,
+    pub(super) end: f64,
+    pub(super) next_start: f64,
+}
+
+pub(super) fn lyric_gaps(lines: &[details::LyricLine]) -> Vec<LyricGap> {
+    let mut gaps = Vec::new();
+    let mut last_end = Some(0.);
+    let mut seen_line = false;
+    for (index, line) in lines.iter().enumerate() {
+        if line.words.trim().is_empty() || is_instrumental_marker(line) {
+            last_end = Some(last_end.unwrap_or(0_f64).max(line.seconds));
+            continue;
+        }
+        if let Some(end) = last_end.filter(|end| line.seconds - end >= 7.) {
+            gaps.push(LyricGap {
+                before_line: index,
+                start: if seen_line { end + 0.310 } else { end },
+                end: line.seconds - 0.800,
+                next_start: line.seconds,
+            });
+        }
+        seen_line = true;
+        last_end = line.timed_end().map(|end| {
+            end.max(last_end.unwrap_or(0.))
+                .max(line.backing.as_ref().and_then(|voice| voice.timed_end()).unwrap_or(0.))
+        });
+    }
+    gaps
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct GapPaint {
+    progress: f64,
+    phase: f64,
+    alpha: f64,
+    scale: f64,
+}
+
+pub(super) struct GapIndicator {
+    pub(super) widget: gtk::DrawingArea,
+    pub(super) interval: LyricGap,
+    paint: Rc<Cell<GapPaint>>,
+    shown_at: Cell<Option<i64>>,
+    closing_at: Cell<Option<i64>>,
+    last_frame: Cell<i64>,
+}
+
+impl GapIndicator {
+    pub(super) fn new(interval: LyricGap) -> Self {
+        let widget = gtk::DrawingArea::new();
+        widget.set_content_height(72);
+        widget.set_visible(false);
+        widget.set_can_target(false);
+        widget.set_widget_name("lyrics-gap-indicator");
+        widget.set_accessible_role(gtk::AccessibleRole::Presentation);
+        let paint = Rc::new(Cell::new(GapPaint::default()));
+        let current = paint.clone();
+        widget.set_draw_func(move |widget, cr, width, _| {
+            let GapPaint { progress, phase, alpha, scale } = current.get();
+            if alpha <= 0. || scale <= 0. {
+                return;
+            }
+            let color = widget.color();
+            cr.translate(f64::from(width) / 2., f64::from(widget.height()) / 2.);
+            cr.scale(scale, scale);
+            cr.set_line_width(3.);
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            let ink = |opacity| cr.set_source_rgba(
+                color.red().into(), color.green().into(), color.blue().into(), opacity,
+            );
+            let start = -std::f64::consts::FRAC_PI_2;
+            let sweep = std::f64::consts::TAU * progress;
+            ink(alpha * 0.4);
+            if progress < 1. {
+                cr.arc(0., 0., 14.5, start + sweep, start + std::f64::consts::TAU);
+                let _ = cr.stroke();
+            }
+            if sweep > 0. {
+                ink(alpha);
+                let steps = ((sweep * 20.).ceil() as usize).max(1);
+                for step in 0..=steps {
+                    let fraction = step as f64 / steps as f64;
+                    let angle = start + sweep * fraction;
+                    let taper = (fraction * 8.).min((1. - fraction) * 8.).clamp(0., 1.);
+                    let radius = 14.5 + 1.6 * taper * (7. * angle - phase).sin();
+                    let (y, x) = angle.sin_cos();
+                    if step == 0 {
+                        cr.move_to(radius * x, radius * y);
+                    } else {
+                        cr.line_to(radius * x, radius * y);
+                    }
+                }
+                let _ = cr.stroke();
+            }
+        });
+        Self { widget, interval, paint, shown_at: Cell::new(None), closing_at: Cell::new(None), last_frame: Cell::new(0) }
+    }
+
+    pub(super) fn is_painted(&self) -> bool {
+        self.widget.is_visible() && self.paint.get().alpha > 0.9
+    }
+
+    pub(super) fn update(&self, position: f64, frame: i64, playing: bool, motion: bool) {
+        let LyricGap { start, end, next_start, .. } = self.interval;
+        let inside = (start..end).contains(&position);
+        let mut paint = self.paint.get();
+        let since = |at| (frame - at) as f64 / 1_000_000.;
+        if inside {
+            let shown = self.shown_at.get().unwrap_or(frame);
+            self.shown_at.set(Some(shown));
+            self.closing_at.set(None);
+            let elapsed = since(shown);
+            paint.alpha = if motion { ease((elapsed - 0.300) / 0.200) } else { 1. };
+            paint.scale = 1.;
+            paint.progress = ((position - start) / (end - start)).clamp(0., 1.);
+            let last = self.last_frame.replace(frame);
+            if playing && motion && last != 0 {
+                paint.phase = (paint.phase + since(last).clamp(0., 0.1) * 5.)
+                    .rem_euclid(std::f64::consts::TAU);
+            }
+        } else {
+            let was_shown = self.shown_at.take().is_some();
+            self.last_frame.set(0);
+            if was_shown && motion && (end..next_start + 0.5).contains(&position) && paint.alpha > 0. {
+                self.closing_at.set(Some(frame));
+            }
+            if let Some(closing) = self.closing_at.get().filter(|_| motion && position >= end) {
+                let elapsed = since(closing);
+                paint.progress = 1.;
+                paint.alpha = 1. - ease((elapsed - 0.500) / 0.200);
+                paint.scale = if elapsed < 0.280 {
+                    1. + 0.2 * ease(elapsed / 0.280)
+                } else {
+                    1.2 * (1. - ease((elapsed - 0.280) / 0.520))
+                };
+                if elapsed >= 0.850 || position >= next_start + 0.5 {
+                    self.closing_at.set(None);
+                }
+            } else {
+                self.closing_at.set(None);
+            }
+        }
+        let visible = inside || self.closing_at.get().is_some();
+        let extent = if !motion {
+            1.
+        } else if let Some(shown) = self.shown_at.get() {
+            smooth_extent(since(shown) / 0.28)
+        } else if let Some(closing) = self.closing_at.get() {
+            1. - smooth_extent((since(closing) - 0.12) / 0.73)
+        } else {
+            0.
+        };
+        let height = (72. * extent).round().max(1.) as i32;
+        if self.widget.content_height() != height {
+            self.widget.set_content_height(height);
+        }
+        if self.widget.is_visible() != visible {
+            self.widget.set_visible(visible);
+        }
+        if visible && self.paint.replace(paint) != paint {
+            self.widget.queue_draw();
+        }
+    }
+}
+
+fn ease(t: f64) -> f64 {
+    1. - (1. - t.clamp(0., 1.)).powi(3)
+}
+
+fn smooth_extent(t: f64) -> f64 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
 }
 
 pub(super) struct NowLyrics {
@@ -133,9 +595,11 @@ pub(super) struct NowLyrics {
     duration: Cell<f64>,
     wave_running: Rc<Cell<bool>>,
     enabled: Cell<bool>,
+    settings_preview_visible: Cell<bool>,
     generation: Arc<AtomicU64>,
     prefetch: RefCell<Option<(String, Arc<details::LyricPrefetch>)>>,
     lines: RefCell<Vec<details::LyricLine>>,
+    document: RefCell<Option<Rc<super::lyric_sources::Match>>>,
     visible_line: Cell<Option<usize>>,
     active_label: Cell<usize>,
     has_line: Cell<bool>,
@@ -226,9 +690,11 @@ impl NowLyrics {
             duration: Cell::new(0.),
             wave_running: Rc::new(Cell::new(false)),
             enabled: Cell::new(false),
+            settings_preview_visible: Cell::new(false),
             generation: Arc::new(AtomicU64::new(0)),
             prefetch: RefCell::default(),
             lines: RefCell::default(),
+            document: RefCell::default(),
             visible_line: Cell::new(None),
             active_label: Cell::new(0),
             has_line: Cell::new(false),
@@ -251,12 +717,7 @@ impl NowLyrics {
     pub(super) fn configure(&self, ui: &Ui, settings: &Value) {
         self.appearance.set(settings::LyricsAppearance::current());
         self.update_motion_policy();
-        self.offset.set(
-            settings["lyrics_offset"]
-                .as_f64()
-                .unwrap_or(0.)
-                .clamp(-30., 30.),
-        );
+        self.refresh_offset(ui.current.borrow().as_ref());
         let enabled = settings["lyrics_live_in_player"].as_bool().unwrap_or(false);
         if enabled != self.enabled.replace(enabled) {
             self.load(ui, ui.current.borrow().as_ref());
@@ -271,9 +732,25 @@ impl NowLyrics {
             .map(|(_, prefetch)| prefetch.clone())
     }
 
+    pub(super) fn set_settings_preview_visible(&self, ui: &Ui, visible: bool) {
+        if self.settings_preview_visible.replace(visible) != visible && !self.enabled.get() {
+            self.load(ui, ui.current.borrow().as_ref());
+        }
+    }
+
+    pub(super) fn preview_document(&self) -> Option<Rc<super::lyric_sources::Match>> {
+        self.document.borrow().clone()
+    }
+
+    pub(super) fn preview_position(&self, seconds: f64) -> f64 {
+        seconds + self.offset.get()
+    }
+
     pub(super) fn load(&self, ui: &Ui, track: Option<&Track>) {
+        self.refresh_offset(track);
         self.prefetch.borrow_mut().take();
         self.lines.borrow_mut().clear();
+        self.document.borrow_mut().take();
         self.visible_line.set(None);
         self.has_line.set(false);
         self.display_state.set(DisplayState::Unknown);
@@ -283,7 +760,7 @@ impl NowLyrics {
             .generation
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1);
-        if self.enabled.get()
+        if (self.enabled.get() || self.settings_preview_visible.get())
             && let Some(track) = track.cloned()
         {
             let tx = ui.tx.clone();
@@ -295,26 +772,37 @@ impl NowLyrics {
                 if latest.load(Ordering::Relaxed) != generation {
                     return;
                 }
-                let result = prefetch
-                    .get_or_init(|| details::fetch_lyrics(&details::external_agent(), &track));
-                let lines = match result {
-                    Ok(found) => match &found.lyrics {
-                        details::Lyrics::Synced(lines) => {
-                            details::sanitize_synced_metadata(lines.clone(), &track)
-                        }
-                        _ => Vec::new(),
-                    },
-                    Err(_) => Vec::new(),
+                let mut published = false;
+                let publish = |found: &super::lyric_sources::Match| {
+                    let mut found = found.clone();
+                    found.lyrics = details::sanitize_lyrics(found.lyrics, &track);
+                    let _ = tx.send_blocking(Event::NowLyrics(generation, Some(found)));
+                    true
                 };
-                let _ = tx.send_blocking(Event::NowLyrics(generation, lines));
+                let result = prefetch.get_or_init(|| {
+                    details::fetch_lyrics_with_updates(&details::external_agent(), &track, |found| {
+                        published |= publish(found);
+                    })
+                });
+                if !published && !result.as_ref().is_ok_and(publish) {
+                    let _ = tx.send_blocking(Event::NowLyrics(generation, None));
+                }
             };
             ui.net.run(job);
         }
     }
 
-    pub(super) fn loaded(&self, generation: u64, lines: Vec<details::LyricLine>, position: f64) {
+    pub(super) fn refresh_offset(&self, track: Option<&Track>) {
+        self.offset.set(settings::LyricsAppearance::current().offset_seconds + track.map_or(0., details::track_lyrics_offset));
+    }
+
+    pub(super) fn loaded(&self, generation: u64, found: Option<super::lyric_sources::Match>, position: f64) {
         if self.generation.load(Ordering::Relaxed) == generation {
-            *self.lines.borrow_mut() = lines;
+            *self.lines.borrow_mut() = match found.as_ref().map(|found| &found.lyrics) {
+                Some(details::Lyrics::Synced(lines)) => lines.clone(),
+                _ => Vec::new(),
+            };
+            self.document.replace(found.map(Rc::new));
             self.update(position);
         }
     }
@@ -399,6 +887,9 @@ impl NowLyrics {
     }
 
     pub(super) fn update(&self, position: f64) {
+        if !self.enabled.get() {
+            return;
+        }
         self.update_motion_policy();
         let lines = self.lines.borrow();
         let position = position + self.offset.get();
@@ -452,8 +943,8 @@ impl NowLyrics {
         let next = lines.get(i + 1).map(|line| line.seconds);
         let appearance = self.appearance.get();
         let animation = appearance.word_animation(!line.timing.is_empty());
-        let smooth = animation == 2 && self.button.settings().is_gtk_enable_animations();
-        let (count, step) = if animation == 0 {
+        let smooth = self.button.settings().is_gtk_enable_animations();
+        let (count, step) = if animation == settings::LyricsStyle::None {
             (line.glyph_ends().len(), 0)
         } else {
             line.progress(&ends, position, next, smooth)
@@ -550,6 +1041,52 @@ fn is_instrumental_marker(line: &details::LyricLine) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyrics_clock_holds_small_backward_samples_and_tracks_seeks() {
+        let mut clock = LyricClock::default();
+        let initial = clock.position(3.0, 0, true);
+        let forward = clock.position(3.016, 16_000, true);
+        let jitter = clock.position(3.008, 32_000, true);
+        assert!(forward > initial && jitter >= forward);
+        assert_eq!(clock.position(1.0, 48_000, true), 1.0);
+        assert_eq!(clock.position(1.006, 64_000, false), 1.006);
+    }
+
+    #[test]
+    fn lyrics_camera_keeps_velocity_when_the_target_moves() {
+        let mut camera = LyricCamera::default();
+        let mut position = 0.;
+        let mut previous_step = 0.;
+        for frame in 0..55 {
+            let target = if frame < 5 { 95. } else { 110. };
+            let next = camera.follow(position, Some(target), frame * 16_667, CameraMotion::Standard, 1.);
+            let step = next - position;
+            assert!((0. ..=12.).contains(&step));
+            if frame == 5 {
+                assert!(step > previous_step * 0.8);
+            }
+            position = next;
+            previous_step = step;
+        }
+        assert!((position - 110.).abs() < 0.1);
+        assert_eq!(camera.follow(position, Some(40.), 1_000_000, CameraMotion::Instant, 1.), 40.);
+    }
+
+    #[test]
+    fn lyrics_gaps_use_source_ends_and_stop_before_the_next_line() {
+        let mut lines = details::parse_lrc(
+            "[00:08.00]<00:08.00>First<00:09.00>\n[00:17.00]<00:17.00>Second<00:20.00>\n[00:26.00]Third",
+        );
+        assert_eq!(lyric_gaps(&lines), [
+            LyricGap { before_line: 0, start: 0., end: 7.2, next_start: 8. },
+            LyricGap { before_line: 1, start: 9.31, end: 16.2, next_start: 17. },
+        ]);
+        lines[0].backing = Some(Box::new(details::LyricLine {
+            seconds: 8.5, end: Some(11.), ..Default::default()
+        }));
+        assert_eq!(lyric_gaps(&lines).len(), 1);
+    }
 
     #[test]
     fn only_long_confirmed_gaps_show_a_visualizer_after_the_hold() {

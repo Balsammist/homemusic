@@ -20,18 +20,31 @@ impl Ui {
         let seek_ui = Rc::downgrade(self);
         let position_ui = seek_ui.clone();
         let current_ui = seek_ui.clone();
+        let playing_ui = seek_ui.clone();
         let switch_ui = seek_ui.clone();
+        let reload_ui = seek_ui.clone();
         let seek_track = track.reference.clone();
         let lyrics_track = seek_track.clone();
+        let reload_track = track.reference.clone();
         let reader = details::TrackReader {
             audio: self.audio_sources(&track).upcast(),
             current: Rc::new(move || current_ui.upgrade()?.current.borrow().clone()),
+            playing: Rc::new(move || playing_ui.upgrade().is_some_and(|ui| {
+                !ui.player.flag("pause") && !ui.player.flag("idle-active") && !ui.player.loading()
+            })),
             switch: Rc::new(move |track, tab, detached, expanded| {
                 if let Some(ui) = switch_ui.upgrade() {
                     ui.track_reader(track, &tab).restore_presentation(detached, expanded);
                 }
             }),
             initial_tab: tab.into(),
+            reload_lyrics: Rc::new(move || {
+                if let Some(ui) = reload_ui.upgrade()
+                    && let Some(track) = ui.current.borrow().as_ref().filter(|t| t.reference == reload_track)
+                {
+                    ui.now_lyrics.load(&ui, Some(track));
+                }
+            }),
         };
         let artist_track = track.clone();
         let album_track = track.clone();

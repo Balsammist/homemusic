@@ -107,7 +107,7 @@ enum Event {
     EnrichedPage(u64, String, Value, Value),
     ArtistAlbumCounts(u64, HashMap<String, u64>),
     Resolved(u64, Result<Value, String>),
-    NowLyrics(u64, Vec<details::LyricLine>),
+    NowLyrics(u64, Option<lyric_sources::Match>),
     CurrentDownload(String, Option<Value>),
     Notice(Result<Value, String>, String),
     Cover(String, Result<Option<gdk::Texture>, String>),
@@ -1501,8 +1501,8 @@ pub fn build(app: &gtk::Application, present: bool) {
     {
         let u = ui.clone();
         lyrics.connect_clicked(move |_| {
-            if let Some(t) = u.current.borrow().clone() {
-                u.open_details(t);
+            if let Some(track) = u.current.borrow().clone() {
+                u.open_details(track);
             }
         });
     }
@@ -3063,8 +3063,8 @@ impl Ui {
     }
     fn handle(self: &Rc<Self>, event: Event) {
         match event {
-            Event::NowLyrics(generation, lines) => {
-                self.now_lyrics.loaded(generation, lines, self.player.position().unwrap_or(0.));
+            Event::NowLyrics(generation, found) => {
+                self.now_lyrics.loaded(generation, found, self.player.position().unwrap_or(0.));
             }
             Event::Continuation(generation, session, result) => {
                 if generation != self.continuation_generation.get() {
@@ -4905,20 +4905,25 @@ fn install_test_control(ui: &Rc<Ui>) {
                     }
                 }
                 "fixture_text_setting" => {
-                    if let Some(entry) = settings::test_widget(cmd["widget"].as_str().unwrap_or_default())
-                        .and_downcast::<gtk::Entry>()
+                    let widget = settings::test_widget(cmd["widget"].as_str().unwrap_or_default());
+                    let value = cmd["text"].as_str().unwrap_or_default();
+                    if let Some(entry) = widget.as_ref().and_then(|w| w.downcast_ref::<gtk::Entry>())
                         .filter(|entry| entry.is_sensitive())
                     {
-                        entry.set_text(cmd["text"].as_str().unwrap_or_default());
+                        entry.set_text(value);
                         entry.emit_activate();
+                    } else if let Some(view) = widget.and_downcast::<gtk::TextView>() {
+                        view.buffer().set_text(value);
                     }
                 }
                 "fixture_click_settings" => {
-                    if let Some(widget) = settings::test_widget(cmd["widget"].as_str().unwrap_or_default())
-                        .and_downcast::<gtk::Button>()
-                        .filter(|button| button.is_sensitive())
+                    let widget = settings::test_widget(cmd["widget"].as_str().unwrap_or_default())
+                        .filter(|widget| widget.is_sensitive());
+                    if let Some(button) = widget.as_ref().and_then(|w| w.downcast_ref::<gtk::Button>())
                     {
-                        widget.emit_clicked();
+                        button.emit_clicked();
+                    } else if let Some(button) = widget.and_downcast::<gtk::MenuButton>() {
+                        button.popup();
                     }
                 }
                 "fixture_focus_setting" => {
@@ -5040,6 +5045,7 @@ fn install_test_control(ui: &Rc<Ui>) {
                 .and_downcast::<motion::Stage>().map(|stage| stage.probe()).unwrap_or(Value::Null);
             value["player_lyrics_visible"] = json!(u.lyrics_button.is_visible());
             value["player_live_lyrics_visible"] = json!(u.now_lyrics.widget().is_visible());
+            value["lyrics_preview"] = settings::lyrics_preview_probe();
             value["player_cover_fit"] = json!(u.mini_picture.content_fit() == gtk::ContentFit::Cover);
             value["timeline_fraction"] = json!(u.timeline.fraction.get());
             value["timeline_rect"] = json!(u.timeline.canvas.compute_bounds(&u.window)

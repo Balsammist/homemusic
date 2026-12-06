@@ -1187,12 +1187,20 @@ def run(output):
             second.rpc('preferences')
             second.rpc('fixture_select_settings', widget='settings-sections', index=7)
             second.until(lambda s: s.get('settings-sections') == 7)
+            sample = second.until(lambda s: (s.get('lyrics_preview') or {}).get('loaded'))['lyrics_preview']
+            assert not sample['live']
+            second.rpc('fixture_select_settings', widget='pref-lyrics_camera', index=0)
+            second.rpc('fixture_select_settings', widget='pref-lyrics_camera', index=2)
+            second.rpc('fixture_select_settings', widget='pref-lyrics_camera', index=1)
+            second.until(lambda s: (s.get('lyrics_preview') or {}).get('scroll', 0.) > sample['scroll'] + 35.)
+            checks.append('lyrics_settings_scroll_the_full_sample_and_switch_camera_modes')
+            second.rpc('fixture_select_settings', widget='pref-lyrics_alignment', index=0)
             second.rpc('fixture_select_settings', widget='pref-lyrics_alignment', index=1)
-            second.rpc('fixture_select_settings', widget='pref-lyrics_size', index=2)
-            second.rpc('fixture_select_settings', widget='pref-lyrics_spacing', index=0)
+            second.rpc('fixture_value_setting', widget='pref-lyrics_size_px', value=32.)
+            second.rpc('fixture_value_setting', widget='pref-lyrics_spacing_ratio', value=1.1)
             second.rpc('fixture_toggle_setting', widget='pref-lyrics_follow', enabled=False)
             second.rpc('fixture_select_settings', widget='pref-lyrics_animation', index=1)
-            second.rpc('fixture_select_settings', widget='pref-lyrics_animation', index=2)
+            second.rpc('fixture_select_settings', widget='pref-lyrics_animation', index=0)
             second.rpc('fixture_select_settings', widget='pref-lyrics_word_animation', index=1)
             second.rpc('fixture_select_settings', widget='pref-lyrics_provider_first', index=1)
             second.rpc('fixture_toggle_setting', widget='pref-lyrics_in_player', enabled=False)
@@ -1202,7 +1210,7 @@ def run(output):
             prefs = json.loads((second.root/'settings.json').read_text())
             assert (prefs['lyrics_animation'], prefs['lyrics_provider_first']) == (2, 1)
             assert prefs['lyrics_word_animation'] == 1
-            assert (prefs['lyrics_alignment'], prefs['lyrics_size'], prefs['lyrics_spacing'], prefs['lyrics_follow']) == (1, 2, 0, False)
+            assert (prefs['lyrics_alignment'], prefs['lyrics_size_px'], prefs['lyrics_spacing_ratio'], prefs['lyrics_follow']) == (1, 32, 1.1, False)
             captures.append(second.screenshot('settings-lyrics-center-large'))
             second.rpc('history_back')
             second.until(lambda s: s['page'] == '/api/playlists/large' and s['items'] == 300)
@@ -1270,8 +1278,82 @@ def run(output):
             (folders[0]/'lyrics.txt').write_text('Saved plain lyrics\nSecond plain line\n')
             second.rpc('details_index',index=0)
             second.until(lambda s:s.get('lyrics') and not s['lyrics']['synced'] and s['lyrics']['line_count']==2)
+            second.rpc('fixture_click_settings', widget='reader-lyrics-edit')
+            second.until(lambda _: second.rpc(probe_widget='reader-lyrics-editor-text')['widget_rect'])
+            manual = '[00:00.00]First edited line\n[00:02.00]Second edited line'
+            second.rpc('fixture_text_setting', widget='reader-lyrics-editor-text', text=manual)
+            second.rpc('fixture_click_settings', widget='reader-lyrics-save')
+            second.until(lambda s: s['lyrics']['synced'] and s['lyrics']['active_index'] == 0)
+            prefs = json.loads((second.root/'settings.json').read_text())
+            playing_ref = second.rpc()['canonical_ref']
+            assert prefs['track_custom_lyrics'][playing_ref] == manual
             second.rpc('close_dialogs')
+            second.until(lambda s: not s['reader_inline'])
+            second.rpc('details_index', index=0)
+            second.until(lambda s: s['lyrics']['synced'] and s['lyrics']['active_index'] == 0)
+            second.rpc('fixture_click_settings', widget='reader-lyrics-edit')
+            second.until(lambda _: second.rpc(probe_widget='reader-lyrics-remove')['widget_rect'])
+            second.rpc('fixture_click_settings', widget='reader-lyrics-remove')
+            second.until(lambda s: not s['lyrics']['synced'] and s['lyrics']['line_count'] == 2)
+            second.rpc('close_dialogs')
+            second.until(lambda s: not s['reader_inline'])
+            second.rpc('preferences')
+            second.rpc('fixture_select_settings', widget='settings-sections', index=7)
+            second.until(lambda s: s.get('settings-sections') == 7)
+            second.rpc('fixture_toggle_setting', widget='pref-lyrics_in_player', enabled=True)
+            second.until(lambda s: s['player_lyrics_visible'])
+            second.rpc('history_back')
+            second.until(lambda s: s['page'] == '/api/playlists/large')
+            second.rpc('fixture_click_settings', widget='player-lyrics')
+            reader = second.until(lambda s: s.get('reader') and s['reader']['presence'] == 1.
+                                  and s.get('lyrics', {}).get('tab') == 'lyrics'
+                                  and s['lyrics'].get('line_count') == 2)
+            x, _, w, _ = reader['reader']['bounds']
+            assert w > 500 and abs(x + w / 2 - reader['width'] / 2) <= 2, reader['reader']
+            assert second.rpc(probe_widget='reader-lyrics-search')['widget_rect'] is None
+            assert second.rpc(probe_widget='reader-lyrics-offset')['widget_rect'] is None
+            pencil = second.rpc(probe_widget='reader-lyrics-edit')['widget_rect']
+            assert pencil and pencil[2] <= 40, pencil
+            second.rpc('fixture_click_settings', widget='reader-lyrics-actions')
+            second.until(lambda _: second.rpc(probe_widget='reader-lyrics-copy')['widget_rect'])
+            second.rpc('fixture_click_settings', widget='reader-lyrics-copy')
+            second.until(lambda _: second.rpc(probe_widget='reader-lyrics-copy')['widget_rect'] is None)
+            second.rpc('fixture_click_settings', widget='reader-lyrics-edit')
+            second.until(lambda _: second.rpc(probe_widget='reader-lyrics-editor-text')['widget_rect'])
+            second.rpc('fixture_click_settings', widget='reader-lyrics-edit')
+            second.until(lambda _: second.rpc(probe_widget='reader-lyrics-editor-text')['widget_rect'] is None)
+            second.rpc('fixture_click_settings', widget='reader-lyrics-edit')
+            second.until(lambda _: second.rpc(probe_widget='reader-lyrics-editor-text')['widget_rect'])
+            timed = ('<tt xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>'
+                     '<p begin="0s" end="3s"><span begin="0s" end="3s">Lead voice</span>'
+                     '<span ttm:role="x-bg" begin="0.5s" end="1.75s">'
+                     '<span begin="0.5s" end="1.75s">Backing voice</span></span></p>'
+                     '<p begin="12s" end="16s">The next line is long enough to wrap across the reader '
+                     'so the line height and the gap between two cues can be checked separately.</p></div></body></tt>')
+            second.rpc('fixture_text_setting', widget='reader-lyrics-editor-text', text=timed)
+            second.rpc('fixture_click_settings', widget='reader-lyrics-save')
+            second.until(lambda s: s['lyrics']['synced'])
+            second.rpc('seek', position=1.0)
+            second.until(lambda s: s['lyrics'].get('backing_active') and s['lyrics'].get('backing_highlight'))
+            second.rpc('seek', position=2.2)
+            second.until(lambda s: s['lyrics'].get('backing_active') is False
+                         and s['lyrics'].get('backing_highlight') is False)
+            second.until(lambda s: s['lyrics']['sync_visible'])
+            second.rpc('fixture_click_settings', widget='lyrics-sync')
+            second.rpc('seek', position=5.0)
+            second.until(lambda s: s['lyrics'].get('gap_painted') and s['lyrics'].get('active_index') is None
+                         and abs(s['lyrics']['focus_screen_y'] - s['lyrics']['viewport_anchor']) < 2.)
+            captures.append(second.screenshot('lyrics-instrumental-gap'))
+            second.rpc('seek', position=12.5)
+            second.until(lambda s: s['lyrics'].get('active_index') == 1
+                         and abs(s['lyrics']['focus_screen_y'] - s['lyrics']['viewport_anchor']) < 2.
+                         and s['lyrics'].get('focus_wrapped')
+                         and abs((s['lyrics'].get('neighbor_gap') or 0.) - 16.) < 1.)
+            captures.append(second.screenshot('track-reader-lyrics'))
+            second.rpc('close_dialogs')
+            second.until(lambda s: not s['reader_inline'])
             checks.append('explicit_download_companions_partial_failure_and_saved_synced_and_plain_lyrics_offline')
+            checks.append('main_lyrics_reader_editor_backing_vocals_and_animated_gap')
 
             second.rpc('clear_fixture_playback')
             second.rpc('navigate',page='likes')

@@ -45,7 +45,9 @@ const APPEARANCE: &[&str] = &[
 ];
 const LYRICS: &[&str] = &[
     "lyrics_size",
+    "lyrics_size_px",
     "lyrics_spacing",
+    "lyrics_spacing_ratio",
     "lyrics_alignment",
     "lyrics_focus",
     "lyrics_follow",
@@ -53,8 +55,10 @@ const LYRICS: &[&str] = &[
     "lyrics_offset",
     "lyrics_active_alignment",
     "lyrics_agents",
+    "lyrics_show_background",
     "lyrics_neutral",
     "lyrics_animation",
+    "lyrics_camera",
     "lyrics_word_animation",
     "lyrics_in_player",
     "lyrics_live_in_player",
@@ -66,18 +70,31 @@ const LYRICS: &[&str] = &[
     "lyrics_lrcred",
     "lyrics_kugou",
     "lyrics_simpmusic",
+    "lyrics_betterlyrics",
+    "lyrics_unison",
     "lyrics_provider_first",
     "lyrics_romanize",
     "lyrics_romanize_main",
     "lyrics_romanize_script",
     "lyrics_subtitle_size",
+    "lyrics_subtitle_px",
     "lyrics_translation",
+    "lyrics_source_translation",
     "lyrics_translate_language",
     "lyrics_translate_formality",
     "lyrics_deepl_key",
 ];
 const DOWNLOADS: &[&str] = &["download_artwork", "download_lyrics", "download_info"];
 const MAX_QUEUE_DISPLAY_LIMIT: u64 = 1000;
+
+thread_local! {
+    static LYRIC_SETTINGS_REVISION: Cell<u64> = const { Cell::new(0) };
+    static LYRIC_PREVIEW_PROBE: RefCell<Value> = const { RefCell::new(Value::Null) };
+}
+
+pub(super) fn lyrics_preview_probe() -> Value {
+    LYRIC_PREVIEW_PROBE.with(|probe| probe.borrow().clone())
+}
 
 pub(super) fn queue_display_limit() -> usize {
     read_pref("queue_display_limit")
@@ -272,7 +289,15 @@ impl Settings {
 impl Ui {
     pub(super) fn save_preferences(&self, values: &[(&str, Value)], remove: &[&str]) -> bool {
         match crate::config::update_settings(values, remove) {
-            Ok(()) => true,
+            Ok(()) => {
+                if values.iter().any(|(key, _)| LYRICS.contains(key)) || remove.iter().any(|key| LYRICS.contains(key)) {
+                    LYRIC_SETTINGS_REVISION.with(|revision| revision.set(revision.get().wrapping_add(1)));
+                }
+                if values.iter().any(|(key, _)| *key == "lyrics_offset") || remove.contains(&"lyrics_offset") {
+                    self.now_lyrics.refresh_offset(self.current.borrow().as_ref());
+                }
+                true
+            }
             Err(error) => {
                 self.notice(&format!("Не удалось сохранить настройки · {error}"), true);
                 false
@@ -995,74 +1020,56 @@ impl Ui {
 
     fn lyric_settings(self: &Rc<Self>, page: &gtk::Box) {
         let display = group(page, "Оформление текста");
-        let preview = vbox(12);
-        preview.add_css_class("lyrics-preview");
-        preview.set_hexpand(true);
-        for (words, state) in [
-            ("Сквозь тишину за окном", "karaoke-past"),
-            ("Первый свет на горизонте", "karaoke-active"),
-            ("Город проснётся потом", "karaoke-future"),
-        ] {
-            let line = label(words, "karaoke-line");
-            line.set_wrap(true);
-            line.add_css_class(state);
-            preview.append(&line);
-        }
-        update_lyrics_preview(&preview);
-        let weak = preview.downgrade();
-        let update = move |u: &Rc<Self>| {
-            if let Some(preview) = weak.upgrade() {
-                update_lyrics_preview(&preview);
-            }
+        let appearance = LyricsAppearance::current();
+        let preview = self.lyrics_settings_preview(appearance);
+        append_preview(&display, "Предпросмотр текста", &preview);
+        let update = |u: &Rc<Self>| {
             let settings = Value::Object(crate::config::read_settings().unwrap_or_default());
             u.now_lyrics.configure(u, &settings);
         };
-        for (title, description, key, choices, initial) in [
-            (
-                "Размер текста",
-                "В синхронизированных строках и обычном тексте.",
-                "lyrics_size",
-                ["Мелкий", "Обычный", "Крупный"],
-                pref_index("lyrics_size", 1, 3),
-            ),
-            (
-                "Интервал между строками",
-                "Расстояние между строками караоке.",
-                "lyrics_spacing",
-                ["Плотный", "Обычный", "Широкий"],
-                pref_index("lyrics_spacing", 1, 3),
-            ),
-            (
-                "Выравнивание",
-                "Расположение строк в окне текста.",
-                "lyrics_alignment",
-                ["По левому краю", "По центру", "По правому краю"],
-                pref_index("lyrics_alignment", 0, 3),
-            ),
+        for (title, key, min, max, step, initial) in [
+            ("Размер текста", "lyrics_size_px", 10., 40., 1., appearance.size as f64),
+            ("Интервал в длинных строках", "lyrics_spacing_ratio", 1., 2.5, 0.1, appearance.spacing),
+            ("Размер дополнительного текста", "lyrics_subtitle_px", 10., 40., 1., appearance.subtitle_size as f64),
         ] {
-            self.choice(
-                &display,
-                title,
-                description,
-                key,
-                &choices,
-                initial,
-                |index| json!(index),
-                update.clone(),
-            );
+            let control = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, max, step);
+            control.set_widget_name(&format!("pref-{key}"));
+            control.set_draw_value(true);
+            control.set_width_request(164);
+            control.set_value(initial);
+            let saved = Cell::new(initial);
+            let ui = Rc::downgrade(self);
+            let update = update.clone();
+            control.connect_value_changed(move |control| {
+                let value = (control.value() / step).round() * step;
+                let value = (value * 10.).round() / 10.;
+                if (saved.get() - value).abs() < 0.001 {
+                    return;
+                }
+                if let Some(ui) = ui.upgrade()
+                    && ui.save_preferences(&[(key, json!(value))], &[])
+                {
+                    saved.set(value);
+                    update(&ui);
+                } else {
+                    control.set_value(saved.get());
+                }
+            });
+            display.append(&row(title, "", &control));
         }
-        let weak = preview.downgrade();
+        self.choice(
+            &display, "Выравнивание", "", "lyrics_alignment",
+            &["По левому краю", "По центру", "По правому краю"],
+            pref_index("lyrics_alignment", 1, 3), |index| json!(index), update.clone(),
+        );
+        let update_focus = update.clone();
         self.toggle(
             &display,
             "Приглушать соседние строки",
             "Текущая строка остаётся самой заметной.",
             "lyrics_focus",
             true,
-            move |_, _| {
-                if let Some(preview) = weak.upgrade() {
-                    update_lyrics_preview(&preview);
-                }
-            },
+            move |ui, _| update_focus(ui),
         );
         self.choice(
             &display,
@@ -1091,13 +1098,23 @@ impl Ui {
         );
         self.choice(
             &display,
-            "Подсветка караоке",
-            "Способ подсветки слов в активной строке.",
+            "Стиль анимации",
+            "",
             "lyrics_animation",
-            &["Строкой", "По словам", "Плавная"],
-            pref_index("lyrics_animation", 2, 3),
-            |index| json!(index),
+            &["Apple Music", "Braccato", "Expressive", "Простая", "Без анимации"],
+            LyricsStyle::current().choice(),
+            |index| json!([2, 3, 4, 1, 0][index as usize]),
             update.clone(),
+        );
+        self.choice(
+            &display,
+            "Движение текста",
+            "Выразительная прокрутка добавляет плавное движение соседних строк.",
+            "lyrics_camera",
+            &["Стандартное", "Выразительное", "Без анимации"],
+            pref_index("lyrics_camera", 1, 3),
+            |index| json!(index),
+            |_| {},
         );
         self.choice(
             &display,
@@ -1119,38 +1136,20 @@ impl Ui {
         );
         self.toggle(
             &display,
+            "Всегда показывать фоновые строки",
+            "Показывать бэк-вокал вместе с основным текстом, даже когда он не звучит.",
+            "lyrics_show_background",
+            false,
+            |_, _| {},
+        );
+        self.toggle(
+            &display,
             "Размывать дальние строки",
             "Степень размытия растёт с расстоянием от текущей строки.",
             "lyrics_soft_focus",
             false,
             |_, _| {},
         );
-        let sample_row = preview
-            .first_child()
-            .and_then(|row| row.next_sibling())
-            .and_downcast::<gtk::Label>();
-        let origin = Cell::new(None);
-        preview.add_tick_callback(move |preview, clock| {
-            if let Some(line) = &sample_row {
-                if !gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations())
-                    || !preview.has_css_class("karaoke-sample")
-                {
-                    if line.attributes().is_some() {
-                        line.set_attributes(None);
-                    }
-                    return glib::ControlFlow::Continue;
-                }
-                super::details::paint_lyric_sample(
-                    line,
-                    clock.frame_time(),
-                    &origin,
-                    preview.has_css_class("karaoke-smooth-sample"),
-                );
-            }
-            glib::ControlFlow::Continue
-        });
-        append_preview(&display, "Предпросмотр текста", &preview);
-
         let sync = group(page, "Синхронизация");
         self.toggle(
             &sync,
@@ -1173,7 +1172,7 @@ impl Ui {
             "Учитывать конец строки",
             "В паузах между строками подсветка исчезает, если источник задал окончание.",
             "lyrics_real_timing",
-            true,
+            false,
             |_, _| {},
         );
         self.toggle(
@@ -1231,17 +1230,18 @@ impl Ui {
             "Сравнивает ответы включённых источников, чтобы найти пословный тайминг.",
             "lyrics_prefer_words",
             true,
-            |_, _| {},
+            |u, _| u.now_lyrics.load(u, u.current.borrow().as_ref()),
         );
+        let provider_names: Vec<_> = super::lyric_sources::PROVIDERS.iter().map(|(name, _, _)| *name).collect();
         self.choice(
             &sources,
             "Первый источник",
             "При одинаковом качестве текст берётся из приоритетного источника.",
             "lyrics_provider_first",
-            &["LRCLIB", "lrc.red", "KuGou", "SimpMusic"],
-            pref_index("lyrics_provider_first", 0, 4),
+            &provider_names,
+            pref_index("lyrics_provider_first", 0, provider_names.len() as u64),
             |index| json!(index),
-            |_| {},
+            |u| u.now_lyrics.load(u, u.current.borrow().as_ref()),
         );
         for &(name, _, key) in super::lyric_sources::PROVIDERS {
             let description = if key == "lyrics_simpmusic" {
@@ -1249,9 +1249,17 @@ impl Ui {
             } else {
                 ""
             };
-            self.toggle(&sources, name, description, key, true, |_, _| {});
+            self.toggle(&sources, name, description, key, true, |u, _| u.now_lyrics.load(u, u.current.borrow().as_ref()));
         }
         let translate = group(page, "Перевод");
+        self.toggle(
+            &translate,
+            "Перевод из источника",
+            "Показывает перевод, если он входит в полученный текст песни.",
+            "lyrics_source_translation",
+            true,
+            |_, _| {},
+        );
         self.choice(
             &translate,
             "Перевод через DeepL",
@@ -1366,22 +1374,219 @@ impl Ui {
             |index| json!(index),
             |_| {},
         );
-        self.choice(
-            &romanize,
-            "Размер дополнительного текста",
-            "",
-            "lyrics_subtitle_size",
-            &["Мелкий", "Обычный", "Крупный"],
-            pref_index("lyrics_subtitle_size", 1, 3),
-            |index| json!(index),
-            |_| {},
-        );
         self.reset_section(
             page,
             "Сбросить настройки текста",
             LYRICS,
             Self::apply_appearance,
         );
+    }
+
+    fn lyrics_settings_preview(self: &Rc<Self>, appearance: LyricsAppearance) -> gtk::Box {
+        use super::{details::{Lyrics, LyricsSurface}, lyric_sources};
+        let preview = vbox(6);
+        preview.set_widget_name("lyrics-settings-preview");
+        let surface = LyricsSurface::new(appearance);
+        surface.scroll.set_widget_name("lyrics-preview-viewport");
+        surface.root.set_height_request(320);
+        surface.root.add_css_class("lyrics-preview-surface");
+        let plain = label("", "plain-lyrics");
+        plain.set_wrap(true);
+        plain.set_visible(false);
+        surface.body.append(&plain);
+        let status = label("", "muted");
+        status.set_margin_top(12);
+        let retry = button("Повторить", None, "tonal");
+        retry.set_halign(gtk::Align::Start);
+        retry.set_visible(false);
+        let provider = label("", "small muted");
+        preview.append(&surface.root);
+        preview.append(&status);
+        preview.append(&retry);
+        preview.append(&provider);
+
+        let live = Rc::new(Cell::new(false));
+        let position = Rc::new(Cell::new(f64::NAN));
+        let offset = Rc::new(Cell::new(0.));
+        let moving = Rc::new(Cell::new(false));
+        let sample_seek = Rc::new(Cell::new(None::<f64>));
+        let last_frame = Rc::new(Cell::new(None::<i64>));
+        let ui = Rc::downgrade(self);
+        let seek: Rc<dyn Fn(f64)> = {
+            let live = live.clone();
+            let sample_seek = sample_seek.clone();
+            Rc::new(move |seconds| {
+                if live.get() {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.seek_to(seconds);
+                    }
+                } else {
+                    sample_seek.set(Some(seconds));
+                }
+            })
+        };
+        let read_position = position.clone();
+        let is_moving = moving.clone();
+        surface.bind(0, move || read_position.get(), || true, move || is_moving.get(), offset.clone());
+
+        let ui = Rc::downgrade(self);
+        preview.connect_map(move |_| {
+            if let Some(ui) = ui.upgrade() {
+                ui.now_lyrics.set_settings_preview_visible(&ui, true);
+            }
+        });
+        let ui = Rc::downgrade(self);
+        let reset_frame = last_frame.clone();
+        preview.connect_unmap(move |_| {
+            if let Some(ui) = ui.upgrade() {
+                ui.now_lyrics.set_settings_preview_visible(&ui, false);
+            }
+            reset_frame.set(None);
+            LYRIC_PREVIEW_PROBE.with(|probe| probe.replace(Value::Null));
+        });
+
+        let attempt = Rc::new(Cell::new(0u64));
+        let retry_attempt = attempt.clone();
+        retry.connect_clicked(move |_| retry_attempt.set(retry_attempt.get().wrapping_add(1)));
+        let (send, receive) = async_channel::unbounded();
+        let ui = Rc::downgrade(self);
+        let mut current_appearance = appearance;
+        let mut prefs_revision = None;
+        let mut requested = None;
+        let mut pending = false;
+        let mut sample: Option<Rc<lyric_sources::Match>> = None;
+        let mut shown: Option<Rc<lyric_sources::Match>> = None;
+        let mut sample_start = 0.;
+        let mut sample_position = 0.;
+
+        // GTK tick callbacks take Fn; this closure owns the preview's playback state.
+        let update = RefCell::new(move |frame: i64| {
+            let Some(ui) = ui.upgrade() else { return glib::ControlFlow::Break; };
+            let revision = LYRIC_SETTINGS_REVISION.with(Cell::get);
+            let mut restyle = false;
+            if prefs_revision != Some(revision) {
+                prefs_revision = Some(revision);
+                let next_appearance = LyricsAppearance::current();
+                restyle = current_appearance != next_appearance;
+                current_appearance = next_appearance;
+                surface.configure(current_appearance);
+            }
+            let playing = !ui.player.flag("pause") && !ui.player.flag("idle-active");
+            let current = ui.now_lyrics.preview_document().filter(|found| {
+                playing && match &found.lyrics {
+                    Lyrics::Synced(lines) => lines.iter().any(|line| !line.words.trim().is_empty()),
+                    Lyrics::Plain(text) => !text.trim().is_empty(),
+                    Lyrics::Notice(_) => false,
+                }
+            });
+            let use_live = current.is_some();
+            let was_live = live.replace(use_live);
+            let key = attempt.get();
+            if !use_live && requested.as_ref() != Some(&key) {
+                requested = Some(key);
+                sample = None;
+                pending = true;
+                let send = send.clone();
+                if !super::details::reader_workers().run(move || {
+                    let result = lyric_sources::preview_sample();
+                    let _ = send.send_blocking((key, result));
+                }) {
+                    pending = false;
+                }
+            }
+            while let Ok((key, result)) = receive.try_recv() {
+                if requested.as_ref() == Some(&key) {
+                    sample = result.map(Rc::new);
+                    pending = false;
+                    sample_start = sample.as_ref().and_then(|song| match &song.lyrics {
+                        Lyrics::Synced(lines) => lines.iter().find(|line| !line.words.trim().is_empty())
+                            .map(|line| line.seconds),
+                        _ => None,
+                    }).unwrap_or(0.);
+                    sample_position = sample_start;
+                }
+            }
+
+            let next = current.or_else(|| sample.clone());
+            let document_changed = match (&shown, &next) {
+                (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
+                (None, None) => false,
+                _ => true,
+            };
+            if document_changed || restyle || was_live != use_live {
+                surface.clear();
+                shown = next;
+                plain.set_visible(false);
+                provider.set_visible(false);
+                if let Some(song) = &shown {
+                    if !use_live && song.source.is_some() {
+                        provider.set_label(lyric_sources::PREVIEW_TITLE);
+                        provider.set_visible(true);
+                    } else if let Some(source) = song.source.as_ref().and_then(|source| source.name()) {
+                        provider.set_label(&format!("Источник текста · {source}"));
+                        provider.set_visible(true);
+                    }
+                    match &song.lyrics {
+                        Lyrics::Synced(lines) => surface.populate(lines.clone(), &[], seek.clone(), offset.clone(), 0),
+                        Lyrics::Plain(words) => {
+                            current_appearance.format_label(&plain);
+                            plain.set_label(words);
+                            plain.set_visible(true);
+                        }
+                        Lyrics::Notice(_) => {}
+                    }
+                }
+            }
+            let loading = !use_live && pending;
+            let unavailable = !loading && shown.is_none();
+            status.set_visible(loading || unavailable);
+            status.set_label(if loading { "Загружаем текст для предпросмотра…" } else { "Текст для предпросмотра не найден" });
+            retry.set_visible(unavailable);
+            let elapsed = last_frame.replace(Some(frame))
+                .map_or(0., |previous| ((frame - previous) as f64 / 1_000_000.).max(0.));
+            if use_live {
+                position.set(ui.player.position().unwrap_or(f64::NAN));
+                offset.set(ui.now_lyrics.preview_position(0.));
+                moving.set(!ui.player.loading());
+            } else if let Some(song) = &shown {
+                if was_live {
+                    sample_position = sample_start;
+                }
+                let last_cue = match &song.lyrics {
+                    Lyrics::Synced(lines) => lines.last()
+                        .map_or(0., |line| line.timed_end().unwrap_or(line.seconds + 4.)),
+                    _ => 0.,
+                };
+                let duration = song.duration_s.unwrap_or(last_cue).max(last_cue);
+                if let Some(seconds) = sample_seek.take() {
+                    sample_start = seconds.clamp(0., duration);
+                    sample_position = sample_start;
+                } else {
+                    sample_position = (sample_position + elapsed).min(duration);
+                }
+                position.set(sample_position);
+                offset.set(current_appearance.offset_seconds);
+                moving.set(sample_position < duration);
+            } else {
+                position.set(f64::NAN);
+                moving.set(false);
+            }
+            if crate::config::test() {
+                LYRIC_PREVIEW_PROBE.with(|probe| probe.replace(json!({
+                    "live": use_live,
+                    "position": position.get().is_finite().then_some(position.get()),
+                    "scroll": surface.scroll.vadjustment().value(),
+                    "loaded": shown.is_some(),
+                    "word_timed_lines": shown.as_ref().map_or(0, |song| match &song.lyrics {
+                        Lyrics::Synced(lines) => lines.iter().filter(|line| line.timing.len() >= 2).count(),
+                        _ => 0,
+                    }),
+                })));
+            }
+            glib::ControlFlow::Continue
+        });
+        preview.add_tick_callback(move |_, clock| (update.borrow_mut())(clock.frame_time()));
+        preview
     }
 
     fn playback_settings(self: &Rc<Self>, page: &gtk::Box) {
@@ -2256,21 +2461,59 @@ fn progress_style(settings: &Value) -> u32 {
         })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LyricsStyle {
+    None = 0,
+    Simple = 1,
+    Apple = 2,
+    Braccato = 3,
+    Expressive = 4,
+}
+
+impl LyricsStyle {
+    fn saved(value: &Value) -> Self {
+        match value.as_u64() {
+            Some(0) => Self::None,
+            Some(1) => Self::Simple,
+            Some(3) => Self::Braccato,
+            Some(4) => Self::Expressive,
+            _ => Self::Apple,
+        }
+    }
+
+    fn current() -> Self {
+        Self::saved(&read_pref("lyrics_animation"))
+    }
+
+    fn choice(self) -> u32 {
+        match self {
+            Self::Apple => 0,
+            Self::Braccato => 1,
+            Self::Expressive => 2,
+            Self::Simple => 3,
+            Self::None => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct LyricsAppearance {
     size: u64,
-    spacing: u64,
+    spacing: f64,
     alignment: u64,
     active_alignment: Option<u64>,
     agents: bool,
+    pub(super) show_background: bool,
     neutral: bool,
     pub(super) soft_focus: bool,
     focus: bool,
-    pub(super) animation: u64,
+    animation: LyricsStyle,
+    pub(super) camera: super::lyric_display::CameraMotion,
     word_animation: u64,
     pub(super) real_timing: bool,
     pub(super) hide_status: bool,
     pub(super) romanize: bool,
+    pub(super) source_translation: bool,
     pub(super) romanize_main: bool,
     pub(super) romanize_script: usize,
     pub(super) subtitle_size: u64,
@@ -2283,23 +2526,31 @@ impl LyricsAppearance {
     pub(super) fn current() -> Self {
         let value = Value::Object(crate::config::read_settings().unwrap_or_default());
         Self {
-            size: value["lyrics_size"].as_u64().unwrap_or(1),
-            spacing: value["lyrics_spacing"].as_u64().unwrap_or(1),
-            alignment: value["lyrics_alignment"].as_u64().unwrap_or_default(),
+            size: value["lyrics_size_px"].as_f64().map(|size| size.clamp(10., 40.).round() as u64)
+                .unwrap_or_else(|| value["lyrics_size"].as_u64().map_or(36, |preset| [17, 22, 28][preset.min(2) as usize])),
+            spacing: value["lyrics_spacing_ratio"].as_f64().map(|ratio| ratio.clamp(1., 2.5))
+                .unwrap_or_else(|| value["lyrics_spacing"].as_u64().map_or(1.3, |preset| [1.1, 1.3, 1.8][preset.min(2) as usize])),
+            alignment: value["lyrics_alignment"].as_u64().unwrap_or(1),
             active_alignment: value["lyrics_active_alignment"]
                 .as_u64()
                 .and_then(|v| v.checked_sub(1)),
             agents: value["lyrics_agents"].as_bool().unwrap_or(true),
+            show_background: value["lyrics_show_background"].as_bool().unwrap_or(false),
             neutral: value["lyrics_neutral"].as_bool().unwrap_or(false),
             soft_focus: value["lyrics_soft_focus"].as_bool().unwrap_or(false),
-            animation: value["lyrics_animation"].as_u64().unwrap_or(2).min(2),
+            animation: LyricsStyle::saved(&value["lyrics_animation"]),
+            camera: super::lyric_display::CameraMotion::from_choice(
+                value["lyrics_camera"].as_u64().unwrap_or(1),
+            ),
             word_animation: value["lyrics_word_animation"].as_u64().unwrap_or(0).min(2),
-            real_timing: value["lyrics_real_timing"].as_bool().unwrap_or(true),
+            real_timing: value["lyrics_real_timing"].as_bool().unwrap_or(false),
             hide_status: value["lyrics_hide_status"].as_bool().unwrap_or(false),
             romanize: value["lyrics_romanize"].as_bool().unwrap_or(false),
+            source_translation: value["lyrics_source_translation"].as_bool().unwrap_or(true),
             romanize_main: value["lyrics_romanize_main"].as_bool().unwrap_or(false),
             romanize_script: value["lyrics_romanize_script"].as_u64().unwrap_or(0).min(7) as usize,
-            subtitle_size: value["lyrics_subtitle_size"].as_u64().unwrap_or(1),
+            subtitle_size: value["lyrics_subtitle_px"].as_f64().map(|size| size.clamp(10., 40.).round() as u64)
+                .unwrap_or_else(|| value["lyrics_subtitle_size"].as_u64().map_or(16, |preset| [13, 16, 20][preset.min(2) as usize])),
             focus: value["lyrics_focus"].as_bool().unwrap_or(true),
             follow: value["lyrics_follow"].as_bool().unwrap_or(true),
             seek: value["lyrics_seek"].as_bool().unwrap_or(true),
@@ -2310,42 +2561,41 @@ impl LyricsAppearance {
         }
     }
 
-    pub(super) fn word_animation(&self, has_timings: bool) -> u64 {
+    pub(super) fn word_animation(&self, has_timings: bool) -> LyricsStyle {
         match self.word_animation {
             0 => self.animation,
             1 if has_timings => self.animation,
-            _ => 0,
+            _ => LyricsStyle::None,
         }
+    }
+
+    pub(super) fn neutral_color(&self) -> bool {
+        self.neutral
     }
 
     pub(super) fn decorate(&self, parent: &impl IsA<gtk::Widget>) {
         let parent = parent.as_ref();
+        for class in parent.css_classes().iter() {
+            if class.starts_with("lyrics-text-px-") || class.starts_with("lyrics-secondary-px-")
+                || class.starts_with("lyrics-leading-")
+            {
+                parent.remove_css_class(class);
+            }
+        }
+        parent.add_css_class(&format!("lyrics-text-px-{}", self.size));
+        parent.add_css_class(&format!("lyrics-secondary-px-{}", self.subtitle_size));
+        parent.add_css_class(&format!("lyrics-leading-{}", (self.spacing * 10.).round() as u32));
         for (class, active) in [
-            ("lyrics-small", self.size == 0),
-            ("lyrics-large", self.size == 2),
-            ("lyrics-compact", self.spacing == 0),
-            ("lyrics-airy", self.spacing == 2),
             ("lyrics-focus", self.focus),
             ("lyrics-neutral", self.neutral),
             ("lyrics-soft-focus", self.soft_focus),
-            ("lyrics-subtitle-small", self.subtitle_size == 0),
-            ("lyrics-subtitle-large", self.subtitle_size == 2),
-            ("karaoke-sample", self.word_animation(true) != 0),
-            ("karaoke-smooth-sample", self.word_animation(true) == 2),
+            ("lyrics-braccato", self.word_animation(true) == LyricsStyle::Braccato),
         ] {
             if active {
                 parent.add_css_class(class);
             } else {
                 parent.remove_css_class(class);
             }
-        }
-    }
-
-    pub(super) fn spacing(&self) -> i32 {
-        match self.spacing {
-            0 => 4,
-            2 => 20,
-            _ => 12,
         }
     }
 
@@ -2368,17 +2618,6 @@ impl LyricsAppearance {
         };
         label.set_xalign(alignment);
         label.set_justify(justification);
-    }
-}
-
-fn update_lyrics_preview(preview: &gtk::Box) {
-    let appearance = LyricsAppearance::current();
-    appearance.decorate(preview);
-    preview.set_spacing(appearance.spacing());
-    let mut child = preview.first_child();
-    while let Some(line) = child.and_downcast::<gtk::Label>() {
-        appearance.format_line(&line, line.has_css_class("karaoke-active"), false);
-        child = line.next_sibling();
     }
 }
 

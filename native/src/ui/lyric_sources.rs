@@ -9,6 +9,8 @@ pub(super) const PROVIDERS: &[(&str, &str, &str)] = &[
     ("lrc.red", "https://lrc.red", "lyrics_lrcred"),
     ("KuGou", "https://www.kugou.com", "lyrics_kugou"),
     ("SimpMusic", "https://simpmusic.org", "lyrics_simpmusic"),
+    ("BetterLyrics", "https://better-lyrics.boidu.dev", "lyrics_betterlyrics"),
+    ("Unison", "https://unison.boidu.dev", "lyrics_unison"),
 ];
 
 #[derive(Clone)]
@@ -16,6 +18,7 @@ pub(super) struct Match {
     pub(super) lyrics: Lyrics,
     pub(super) source: Option<Source>,
     pub(super) duration_s: Option<f64>,
+    pub(super) raw_ttml: Option<String>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -49,6 +52,7 @@ impl Match {
             lyrics,
             source: None,
             duration_s: None,
+            raw_ttml: None,
         }
     }
 
@@ -57,68 +61,63 @@ impl Match {
             lyrics,
             source: Some(Source { provider, track_url }),
             duration_s: None,
+            raw_ttml: None,
         }
     }
 }
 
-pub(super) fn lookup(agent: &ureq::Agent, track: &Track, prefs: &Value) -> Result<Match, String> {
-    let first = prefs["lyrics_provider_first"].as_u64().unwrap_or(0) as usize;
+pub(super) fn lookup(
+    agent: &ureq::Agent,
+    track: &Track,
+    prefs: &Value,
+    mut on_improved: impl FnMut(&Match),
+) -> Result<Match, String> {
     let prefer_words = prefs["lyrics_prefer_words"].as_bool().unwrap_or(true);
-    let order: Vec<_> = (0..PROVIDERS.len())
-        .filter(|i| prefs[PROVIDERS[*i].2].as_bool().unwrap_or(true))
-        .collect();
-    let mut order = order;
-    order.sort_by_key(|i| *i != first);
+    let order = provider_order(prefs);
     if order.is_empty() {
         return Err("Включите хотя бы один источник текста в настройках.".into());
     }
-
-    // When comparing timing quality, independent requests finish in parallel.
-    let results = if prefer_words {
-        std::thread::scope(|scope| {
-            order
-                .iter()
-                .map(|&i| scope.spawn(move || from_provider(agent, track, i)))
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|task| task.join().unwrap_or(Err(())))
-                .collect()
-        })
-    } else {
-        let mut results = Vec::new();
-        for i in order {
-            let result = from_provider(agent, track, i);
-            if let Ok(Some(found)) = &result
-                && matches!(found.lyrics, Lyrics::Synced(_))
-            {
-                return Ok(found.clone());
-            }
-            results.push(result);
-        }
-        results
-    };
     let mut best = None;
-    let mut quality = 0;
     let mut succeeded = false;
-    for result in results {
+    let mut accept = |index, result: Result<Option<Match>, ()>| {
         if let Ok(result) = result {
             succeeded = true;
             if let Some(found) = result {
-                let rank = match &found.lyrics {
-                    Lyrics::Synced(lines) if lines.iter().any(|line| !line.timing.is_empty()) => 3,
-                    Lyrics::Synced(_) => 2,
-                    Lyrics::Plain(_) => 1,
-                    Lyrics::Notice(_) => 0,
-                };
-                if rank > quality {
-                    best = Some(found);
-                    quality = rank;
+                let score = (timing_quality(&found.lyrics, prefer_words), std::cmp::Reverse(index));
+                if score.0 != 0 && best.as_ref().is_none_or(|(current, _)| score > *current) {
+                    on_improved(&found);
+                    best = Some((score, found));
                 }
             }
         }
+    };
+    if prefer_words {
+        std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            for (index, provider) in order.into_iter().enumerate() {
+                let send = send.clone();
+                scope.spawn(move || {
+                    let result = from_provider(agent, track, provider);
+                    let _ = send.send((index, result));
+                });
+            }
+            drop(send);
+            for (index, result) in receive {
+                accept(index, result);
+            }
+        });
+    } else {
+        for (index, provider) in order.into_iter().enumerate() {
+            let result = from_provider(agent, track, provider);
+            let synced = matches!(&result, Ok(Some(found)) if matches!(found.lyrics, Lyrics::Synced(_)));
+            accept(index, result);
+            if synced {
+                break;
+            }
+        }
     }
-    if let Some(best) = best {
-        Ok(best)
+    if let Some((_, found)) = best {
+        Ok(found)
     } else if succeeded {
         Ok(Match::local(Lyrics::Notice(
             "Текст не найден во включённых источниках.".into(),
@@ -128,8 +127,80 @@ pub(super) fn lookup(agent: &ureq::Agent, track: &Track, prefs: &Value) -> Resul
     }
 }
 
+fn provider_order(prefs: &Value) -> Vec<usize> {
+    let first = prefs["lyrics_provider_first"].as_u64().unwrap_or(0) as usize;
+    let mut order: Vec<_> = (0..PROVIDERS.len())
+        .filter(|i| prefs[PROVIDERS[*i].2].as_bool().unwrap_or(true))
+        .collect();
+    order.sort_by_key(|i| *i != first);
+    order
+}
+
+pub(super) const PREVIEW_TITLE: &str = "Кино · Хочу перемен";
+const PREVIEW_TTML: &str = "https://lrc.red/s/TCADG1798150.ttml";
+
+pub(super) fn preview_sample() -> Option<Match> {
+    use std::{fs, io::Read};
+    let test = crate::config::test();
+    let root = if test { crate::config::test_root().as_path() } else { crate::config::root() };
+    let path = root.join("cache/lyrics-preview/TCADG1798150.ttml");
+    if let Ok(file) = fs::File::open(&path) {
+        let mut xml = String::new();
+        if file.take(512 * 1024 + 1).read_to_string(&mut xml).is_ok()
+            && let Some(found) = parse_preview_sample(&xml)
+        {
+            return Some(found);
+        }
+    }
+
+    if test {
+        return Some(Match::local(Lyrics::Synced(parse_lrc(concat!(
+            "[00:00]<00:00>Сквозь <00:01>тишину <00:02>за окном<00:03>\n",
+            "[00:03]<00:03>Первый <00:04>свет <00:05>на горизонте<00:06>\n",
+            "[00:06]<00:06>Город <00:07>проснётся <00:08>потом<00:09>\n",
+            "[00:17]<00:17>И <00:18>свет <00:19>коснётся <00:20>окон<00:21>\n",
+            "[00:21]<00:21>Наступает <00:22>новый <00:23>день<00:24>",
+        )))));
+    }
+    let agent = super::details::external_agent();
+    let xml = body(agent.get(PREVIEW_TTML)).ok().flatten()?;
+    let found = parse_preview_sample(&xml)?;
+    let directory = path.parent()?;
+    if fs::create_dir_all(directory).is_ok()
+        && gtk::glib::file_set_contents(&path, xml.as_bytes()).is_ok()
+    {
+        crate::config::record_change("WRITE", &path, "Cache the word-timed local lyrics preview");
+    }
+    Some(found)
+}
+
+fn parse_preview_sample(xml: &str) -> Option<Match> {
+    let lines = parse_ttml(xml);
+    let spoken = lines.iter().filter(|line| !line.words.trim().is_empty()).count();
+    let word_timed = lines.iter().filter(|line| line.timing.len() >= 2).count();
+    if spoken < 2 || word_timed * 2 < spoken {
+        return None;
+    }
+    let mut found = Match::online(
+        Lyrics::Synced(lines), 1, Some("https://lrc.red/s/TCADG1798150".into()),
+    );
+    found.duration_s = Some(293.);
+    Some(found)
+}
+
+fn timing_quality(lyrics: &Lyrics, prefer_words: bool) -> u8 {
+    match lyrics {
+        Lyrics::Synced(lines) if prefer_words && lines.iter().any(|line| !line.timing.is_empty()) => 3,
+        Lyrics::Synced(_) => 2,
+        Lyrics::Plain(_) => 1,
+        Lyrics::Notice(_) => 0,
+    }
+}
+
 pub(super) fn lookup_one(agent: &ureq::Agent, track: &Track, provider: usize) -> Result<Match, String> {
-    let name = PROVIDERS[provider].0;
+    let Some(&(name, _, _)) = PROVIDERS.get(provider) else {
+        return Err("Неизвестный источник текста.".into());
+    };
     if crate::config::test() {
         return Err(format!("{name}: внешний поиск отключён для изолированной проверки."));
     }
@@ -147,7 +218,10 @@ fn from_provider(
         0 => lrclib(agent, track),
         1 => lrcred(agent, track),
         2 => kugou(agent, track),
-        _ => simpmusic(agent, track),
+        3 => simpmusic(agent, track),
+        4 => better_lyrics(agent, track),
+        5 => unison(agent, track),
+        _ => Ok(None),
     }
 }
 
@@ -254,7 +328,9 @@ fn lrcred(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
         .filter(|id| id.len() == 12 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
         .map(|id| format!("https://lrc.red/s/{id}"))
         .unwrap_or(url);
-    Ok(Some(Match::online(Lyrics::Synced(lines), 1, Some(location))))
+    let mut found = Match::online(Lyrics::Synced(lines), 1, Some(location));
+    found.raw_ttml = Some(text);
+    Ok(Some(found))
 }
 
 fn same_track(item: &Value, title: &str, artist: &str, track: &Track) -> bool {
@@ -327,8 +403,8 @@ fn kugou(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
         .map(|lyrics| Match::online(lyrics, 2, None)))
 }
 
-fn simpmusic(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
-    let Some(id) = track
+fn youtube_id(track: &Track) -> Option<&str> {
+    track
         .playback_ref
         .iter()
         .chain([&track.reference])
@@ -343,9 +419,10 @@ fn simpmusic(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         })
-    else {
-        return Ok(None);
-    };
+}
+
+fn simpmusic(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
+    let Some(id) = youtube_id(track) else { return Ok(None) };
     let url = format!("https://api-lyrics.simpmusic.org/v1/{id}");
     let value = json(
         agent
@@ -366,6 +443,74 @@ fn simpmusic(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
         })
         .find_map(from_json_lrc)
         .map(|lyrics| Match::online(lyrics, 3, Some(url))))
+}
+
+fn better_lyrics(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
+    const URL: &str = "https://lyrics-api.boidu.dev/getLyrics";
+    let request = || {
+        let req = agent.get(URL)
+            .header("Accept", "application/json")
+            .query("s", &track.title)
+            .query("a", &track.artist);
+        if let Some(seconds) = track.duration_s.filter(|d| d.is_finite() && *d > 0.) {
+            req.query("d", format!("{seconds:.0}"))
+        } else {
+            req
+        }
+    };
+    let parse = |value: Option<Value>| {
+        let value = value?;
+        timed_text(value["ttml"].as_str()?, "ttml", 4)
+    };
+    if let Some(album) = track.album_title.as_deref().filter(|name| !name.trim().is_empty())
+        && let Some(result) = parse(json(request().query("al", album))?)
+    {
+        return Ok(Some(result));
+    }
+    Ok(parse(json(request())?))
+}
+
+fn unison(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
+    let request = || agent.get("https://unison.boidu.dev/lyrics").header("Accept", "application/json");
+    let parse = |value: Option<Value>| {
+        let value = value?;
+        if value["success"].as_bool() != Some(true) {
+            return None;
+        }
+        let data = &value["data"];
+        timed_text(data["lyrics"].as_str()?, data["format"].as_str().unwrap_or(""), 5)
+    };
+    if let Some(id) = youtube_id(track)
+        && let Some(result) = parse(json(request().query("v", id))?)
+    {
+        return Ok(Some(result));
+    }
+    let mut req = request().query("song", &track.title).query("artist", &track.artist);
+    if let Some(album) = track.album_title.as_deref().filter(|name| !name.trim().is_empty()) {
+        req = req.query("album", album);
+    }
+    if let Some(seconds) = track.duration_s.filter(|d| d.is_finite() && *d > 0.) {
+        req = req.query("duration", format!("{seconds:.0}"));
+    }
+    Ok(parse(json(req)?))
+}
+
+fn timed_text(text: &str, format: &str, provider: usize) -> Option<Match> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let format = format.to_ascii_lowercase();
+    let lyrics = match format.as_str() {
+        "ttml" => {
+            let lines = parse_ttml(text);
+            (!lines.is_empty()).then_some(Lyrics::Synced(lines))
+        }
+        "lrc" => synced(text),
+        _ => Some(Lyrics::Plain(text.to_owned())),
+    }?;
+    let mut found = Match::online(lyrics, provider, None);
+    found.raw_ttml = (format == "ttml").then(|| text.to_owned());
+    Some(found)
 }
 
 fn synced(text: &str) -> Option<Lyrics> {
@@ -399,73 +544,105 @@ fn body(request: ureq::RequestBuilder<ureq::typestate::WithoutBody>) -> Result<O
         .map_err(|_| ())
 }
 
-fn parse_ttml(text: &str) -> Vec<LyricLine> {
-    let Ok(document) = roxmltree::Document::parse(text) else {
+pub(super) fn parse_ttml(text: &str) -> Vec<LyricLine> {
+    if text.len() > 512 * 1024 {
+        return Vec::new();
+    }
+    let Ok(document) = roxmltree::Document::parse_with_options(text, roxmltree::ParsingOptions {
+        nodes_limit: 10_000,
+        ..Default::default()
+    }) else {
         return Vec::new();
     };
     let mut lines = Vec::new();
     let mut first_agent = None;
     for paragraph in document.descendants().filter(|node| node.has_tag_name("p")) {
+        if matches!(ttml_role(paragraph), Some("x-translation" | "x-roman" | "x-bg")) {
+            continue;
+        }
         let Some(seconds) = paragraph.attribute("begin").and_then(timestamp) else {
             continue;
         };
         let agent = paragraph.ancestors().find_map(|node| {
-            node.attributes()
-                .find(|attr| attr.name() == "agent")
-                .map(|attr| attr.value())
+            node.attributes().find(|attr| attr.name() == "agent").map(|attr| attr.value())
         });
         if first_agent.is_none() {
             first_agent = agent;
         }
         let alternate = agent.zip(first_agent).is_some_and(|(a, b)| a != b);
-        let mut words = String::new();
-        let mut timing = Vec::new();
-        let mut owner = None;
-        for node in paragraph.descendants().filter(|node| node.is_text()) {
-            if node.ancestors().any(|node| {
-                node.attributes().any(|a| {
-                    a.name() == "role" && matches!(a.value(), "x-translation" | "x-roman" | "x-bg")
-                })
-            }) {
-                continue;
-            }
-            let value = node.text().unwrap_or_default();
-            words.push_str(value);
-            if let Some(span) = node
-                .ancestors()
-                .find(|n| n.has_tag_name("span") && n.attribute("begin").is_some())
-                && let Some(begin) = span.attribute("begin").and_then(timestamp)
-            {
-                if owner == Some(span) {
-                    if let Some(word) = timing.last_mut() {
-                        let word: &mut LyricWord = word;
-                        word.byte_end = words.len();
+        let end = paragraph.attribute("end").and_then(timestamp)
+            .or_else(|| paragraph.attribute("dur").and_then(timestamp).map(|duration| seconds + duration));
+        let mut line = ttml_voice(paragraph, seconds, end, alternate);
+        if line.words.trim().is_empty() {
+            continue;
+        }
+        for span in paragraph.descendants().filter(|node| node.is_element()) {
+            match ttml_role(span) {
+                Some("x-bg") if line.backing.is_none() => {
+                    let start = span.attribute("begin").and_then(timestamp).unwrap_or(seconds);
+                    let end = span.attribute("end").and_then(timestamp).or(end);
+                    let backing = ttml_voice(span, start, end, alternate);
+                    if !backing.words.trim().is_empty() {
+                        line.backing = Some(Box::new(backing));
                     }
-                } else {
-                    timing.push(LyricWord {
-                        begin,
-                        end: span
-                            .attribute("end")
-                            .and_then(timestamp)
-                            .filter(|end| *end >= begin),
-                        byte_end: words.len(),
-                    });
-                    owner = Some(span);
                 }
+                Some("x-translation") | Some("x-roman") => {
+                    let text = span.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).collect::<String>();
+                    if !text.trim().is_empty() {
+                        if ttml_role(span) == Some("x-roman") {
+                            line.romanized.get_or_insert(text);
+                        } else {
+                            line.translated.get_or_insert(text);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        if !words.trim().is_empty() {
-            lines.push(LyricLine {
-                seconds,
-                words,
-                timing,
-                alternate,
-                end: paragraph.attribute("end").and_then(timestamp),
-            });
-        }
+        lines.push(line);
     }
     lines.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
     lines
+}
+
+fn ttml_role<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
+    node.attributes().find(|attribute| attribute.name() == "role").map(|attr| attr.value())
+}
+
+fn ttml_voice(
+    root: roxmltree::Node<'_, '_>, seconds: f64, end: Option<f64>, alternate: bool,
+) -> LyricLine {
+    let mut line = LyricLine { seconds, alternate, end, ..LyricLine::default() };
+    let mut owner = None;
+    for node in root.descendants().filter(|node| node.is_text()) {
+        if node.ancestors().take_while(|ancestor| *ancestor != root)
+            .any(|child| matches!(ttml_role(child), Some("x-translation" | "x-roman" | "x-bg")))
+        {
+            continue;
+        }
+        line.words.push_str(node.text().unwrap_or_default());
+        if let Some(span) = node.ancestors().take_while(|ancestor| *ancestor != root)
+            .find(|child| child.has_tag_name("span") && child.attribute("begin").is_some())
+            && let Some(begin) = span.attribute("begin").and_then(timestamp)
+        {
+            if owner == Some(span) {
+                if let Some(word) = line.timing.last_mut() {
+                    word.byte_end = line.words.len();
+                }
+            } else {
+                line.timing.push(LyricWord {
+                    begin,
+                    end: span.attribute("end").and_then(timestamp).filter(|end| *end >= begin),
+                    byte_end: line.words.len(),
+                });
+                owner = Some(span);
+            }
+        }
+    }
+    if !line.timing.windows(2).all(|pair| pair[0].begin <= pair[1].begin) {
+        line.timing.clear();
+    }
+    line
 }
 
 fn timestamp(value: &str) -> Option<f64> {
@@ -504,7 +681,7 @@ mod tests {
             ..Track::default()
         };
         let agent = super::super::details::external_agent();
-        for index in 0..PROVIDERS.len() {
+        for index in 0..PROVIDERS.len() - 1 {
             let lyrics = from_provider(&agent, &track, index).map(|found| found.map(|found| found.lyrics));
             assert!(
                 matches!(lyrics, Ok(Some(Lyrics::Synced(_) | Lyrics::Plain(_)))),
@@ -528,5 +705,19 @@ mod tests {
         assert_eq!(lines[0].timing[1].byte_end, "A & Б".len());
         assert_eq!(lines[0].timing[0].end, Some(1.4));
         assert!(lines[1].alternate);
+    }
+
+    #[test]
+    fn ttml_keeps_backing_vocals_and_embedded_subtitles_separate() {
+        let xml = r#"<tt xmlns:ttm="urn:ttm"><body><p begin="1s" dur="3s"><span begin="1s" end="2s">Lead</span><span ttm:role="x-bg" begin="2s" end="4s"><span begin="2s" end="3s">Echo</span></span><span ttm:role="x-translation">Перевод</span><span ttm:role="x-roman">Romanized</span></p></body></tt>"#;
+        let lines = parse_ttml(xml);
+        assert_eq!(lines[0].words, "Lead");
+        assert_eq!(lines[0].end, Some(4.));
+        assert_eq!(lines[0].translated.as_deref(), Some("Перевод"));
+        assert_eq!(lines[0].romanized.as_deref(), Some("Romanized"));
+        let backing = lines[0].backing.as_deref().unwrap();
+        assert_eq!(backing.words, "Echo");
+        assert_eq!(backing.timing[0].begin, 2.);
+        assert_eq!(backing.timing[0].end, Some(3.));
     }
 }

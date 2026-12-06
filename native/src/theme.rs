@@ -191,6 +191,18 @@ pub fn reload(provider: &gtk::CssProvider) {
     };
     let mut css = scaled_stylesheet(prefs["text_size"].as_u64().unwrap_or(1))
         .replacen("font-family: sans-serif", &format!("font-family: {family}"), 1);
+    for px in 10..=40 {
+        css.push_str(&format!(
+            "\n.lyrics-text-px-{px} .karaoke-line, .lyrics-text-px-{px} .plain-lyrics {{ font-size: {px}px; }}\n\
+             .lyrics-secondary-px-{px} .lyrics-subtitle, .lyrics-secondary-px-{px} .lyrics-backing {{ font-size: {px}px; }}\n"
+        ));
+    }
+    for leading in 10..=25 {
+        let ratio = f64::from(leading) / 10.;
+        css.push_str(&format!(
+            ".lyrics-leading-{leading} .lyrics-wrapped {{ line-height: {ratio:.1}em; }}\n"
+        ));
+    }
     let source = if light { light_pairs } else { pairs };
     let variant = prefs["palette_variant"].as_u64().unwrap_or(0);
     let custom = match prefs["palette_source"].as_str() {

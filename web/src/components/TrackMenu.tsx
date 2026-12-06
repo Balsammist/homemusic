@@ -1,16 +1,18 @@
 import { useState } from 'react';
 import { createPortal } from 'react-dom';
-import { api } from '../api/client';
+import { api, errorMessage } from '../api/client';
+import type { VocalLabel, VocalObservation } from '../api/types';
 import { setDisliked, useDisliked, type DislikeTarget } from '../lib/dislikes';
 import { STANDALONE } from '../lib/embedded';
-import { addToQueue, next, playNext, stopListening, useListen, type ListenTrack } from '../lib/listen';
+import { useAsync } from '../lib/hooks';
+import { addToQueue, getListenState, next, playNext, stopListening, useListen, type ListenTrack } from '../lib/listen';
 import { canPlayAll } from '../lib/player';
 import { enc, navigate } from '../lib/router';
-import { attempt } from '../lib/ui';
-import { artistSeed, canWave, startWave, trackSeed } from '../lib/wave';
+import { attempt, toast } from '../lib/ui';
+import { artistSeed, canWave, refreshWaveLanguage, startWave, trackSeed } from '../lib/wave';
 import { Icon, type IconName } from './Icon';
 import { PlaylistPicker, type PlaylistPick } from './pickers';
-import { IconButton, Sheet, cx } from './ui';
+import { Button, IconButton, Notice, Sheet, Spinner, cx } from './ui';
 
 export interface MenuTrack {
   title: string;
@@ -76,6 +78,7 @@ async function addToPlaylist(track: MenuTrack, pick: PlaylistPick): Promise<bool
 function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extra?: MenuExtra[]; inPlayer?: boolean; onClose: () => void }) {
   const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [languageTarget, setLanguageTarget] = useState<{ ref: string; title: string } | null>(null);
   const trackWave = trackSeed(track);
   const artistWave = artistSeed(track);
   const target: DislikeTarget = { ref: track.ref, nd_song_id: track.nd_song_id, artist: track.artist, title: track.title };
@@ -88,6 +91,7 @@ function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extr
   const queueable = !!track.listen && !canPlayAll() && !playing;
   const albumTo = track.album_ref ? `/album/${enc(track.album_ref)}` : STANDALONE && track.nd_album_id ? `/lib/album/${enc(track.nd_album_id)}` : null;
   const artistTo = track.artist_ref ? `/artist/${enc(track.artist_ref)}` : STANDALONE && track.nd_artist_id ? `/lib/artist/${enc(track.nd_artist_id)}` : null;
+  const languageRef = STANDALONE ? vocalLanguageRef(track, inPlayer) : undefined;
   const go = (to: string) => {
     onClose();
     navigate(to);
@@ -99,6 +103,8 @@ function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extr
       if (ok && !on && playing && !next()) stopListening();
     });
   };
+
+  if (languageTarget) return <VocalLanguageEditor target={languageTarget} onClose={onClose} />;
 
   if (picking)
     return (
@@ -183,6 +189,10 @@ function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extr
             }}
           />
         )}
+        {languageRef && <MenuItem icon="note" label="Язык вокала…" onClick={() => {
+          const ref = vocalLanguageRef(track, inPlayer);
+          if (ref) setLanguageTarget({ ref, title: track.title });
+        }} />}
         <MenuItem
           icon="ban"
           active={disliked}
@@ -202,6 +212,84 @@ function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extr
       </div>
     </Sheet>
   );
+}
+
+function vocalLanguageRef(track: MenuTrack, inPlayer?: boolean) {
+  const player = getListenState();
+  const current = inPlayer && !!track.ref && track.ref === player.track?.ref;
+  const songRef = track.nd_song_id ? `nd:${track.nd_song_id}` : undefined;
+  const resolvedLibrary = player.info?.source_ref?.startsWith('nd:') ? player.info.source_ref :
+    player.info?.nd_song_id ? `nd:${player.info.nd_song_id}` : undefined;
+  // An opted-in wave has already selected the recording key used for its language policy.
+  const refs = current ? [player.track?.playback_ref, resolvedLibrary, track.ref, songRef] : [track.ref, songRef];
+  return refs.find((ref) => !!ref && ref.length <= 128 && /^(?:(?:dz|nd|mb|hm):[^\s:]+|file:[^\s:]+:[^\s]+)$/.test(ref));
+}
+
+const vocalChoices: { title: string; label: VocalLabel }[] = [
+  { title: 'Русский', label: { status: 'vocal', vocal_languages: ['ru'] } },
+  { title: 'Английский', label: { status: 'vocal', vocal_languages: ['en'] } },
+  { title: 'Русский и английский', label: { status: 'vocal', vocal_languages: ['en', 'ru'] } },
+  { title: 'Инструментальный', label: { status: 'instrumental', vocal_languages: [] } },
+  { title: 'Неизвестный язык', label: { status: 'unknown', vocal_languages: [] } },
+];
+
+function vocalLabelText(observation: VocalObservation) {
+  const codes = [...observation.vocal_languages].sort().join(',');
+  return vocalChoices.find(({ label }) => label.status === observation.status && label.vocal_languages.join(',') === codes)?.title
+    ?? observation.vocal_languages.join(', ');
+}
+
+function VocalLanguageEditor({ target, onClose }: { target: { ref: string; title: string }; onClose: () => void }) {
+  const observation = useAsync((signal) => api.vocalLanguage(target.ref, signal), [target.ref]);
+  const [selected, setSelected] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+  const current = observation.data;
+  const manual = current?.language_source === 'manual';
+  const choice = selected === '' ? undefined : vocalChoices[Number(selected)];
+
+  async function save(label?: VocalLabel) {
+    setSaving(true);
+    setError(undefined);
+    try {
+      if (label) await api.setVocalLanguage(target.ref, label);
+      else await api.resetVocalLanguage(target.ref);
+      refreshWaveLanguage();
+      toast(label ? 'Язык вокала сохранён' : 'Ваша метка языка вокала сброшена', 'success');
+      onClose();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <Sheet open onClose={() => { if (!saving) onClose(); }} title="Язык вокала">
+    <p className="mb-3 text-sm text-muted">{target.title}</p>
+    {observation.loading && <div role="status" aria-label="Загружаем метку"><Spinner size={20} /></div>}
+    {(observation.error || error) && <div role="alert" className="mb-3"><Notice kind="error">{error ?? observation.error}</Notice></div>}
+    {observation.error && <Button variant="ghost" onClick={() => observation.reload()}>Повторить</Button>}
+    {current && <form aria-busy={saving} onSubmit={(event) => {
+      event.preventDefault();
+      if (choice && !saving) void save(choice.label);
+    }}>
+      <p className="mb-3 text-sm text-muted">
+        {current.language_source === 'none' ? 'Язык вокала пока не определён.' :
+          `${manual ? 'Ваша метка' : current.language_source === 'local_tag' ? 'Теги файла' : 'Метка сервера'}: ${vocalLabelText(current)}`}
+      </p>
+      <label className="label">
+        Новая метка
+        <select className="input mt-1" value={selected} onChange={(event) => setSelected(event.target.value)} disabled={saving} autoFocus>
+          <option value="" disabled>Выберите значение</option>
+          {vocalChoices.map(({ title }, index) => <option key={title} value={index}>{title}</option>)}
+        </select>
+      </label>
+      <div className="mt-3 flex flex-wrap justify-end gap-2">
+        {manual && <Button variant="ghost" onClick={() => void save()} disabled={saving}>Сбросить мою метку</Button>}
+        <Button type="submit" variant="primary" disabled={saving || !choice}>Сохранить</Button>
+      </div>
+    </form>}
+  </Sheet>;
 }
 
 function MenuItem({ icon, label, hint, active, onClick }: { icon: IconName; label: string; hint?: string; active?: boolean; onClick: () => void }) {

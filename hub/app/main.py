@@ -39,6 +39,7 @@ async def lifespan(app: FastAPI):
     db.init_engine()
 
     from app import listen
+    from app.catalog.lyrics_language import enrichment_loop
     from app.housekeeping import scheduler_loop
     from app.jobs.downloads import playlist_adds_loop
     from app.jobs.queue import WorkerPool, recover_stale
@@ -60,6 +61,7 @@ async def lifespan(app: FastAPI):
         tasks.append(asyncio.create_task(scrobbles_loop(), name="scrobbles"))
         tasks.append(asyncio.create_task(schedule_loop(), name="mixes"))
         tasks.append(asyncio.create_task(playlist_adds_loop(), name="playlist-adds"))
+        tasks.append(asyncio.create_task(enrichment_loop(), name="lyrics-language"))
     log.info("hub started")
     try:
         yield

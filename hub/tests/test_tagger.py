@@ -255,6 +255,19 @@ def test_retag_from_scratch_drops_old_fields(audio_file: Path) -> None:
 
 
 @needs_ffmpeg
+def test_retag_preserves_id3_vocal_language(audio_file: Path) -> None:
+    from mutagen.id3 import ID3, TLAN
+
+    if audio_file.suffix != ".mp3":
+        pytest.skip("ID3 fixture")
+    tags = ID3()
+    tags.add(TLAN(encoding=3, text=["rus", "eng"]))
+    tags.save(audio_file)
+    assert write_tags(audio_file, TagData(title="Song", artist="Artist")) == ["rus", "eng"]
+    assert ID3(audio_file)["TLAN"].text == ["rus", "eng"]
+
+
+@needs_ffmpeg
 def test_update_tags_keeps_rest(audio_file: Path) -> None:
     t = full_tags()
     write_tags(audio_file, t)

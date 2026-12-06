@@ -19,7 +19,7 @@ from typing import Any, Literal
 import mutagen
 from mutagen.aiff import AIFF
 from mutagen.flac import FLAC, Picture
-from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, TSRC, TXXX
+from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TLAN, TPE1, TPE2, TPOS, TRCK, TSRC, TXXX
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
 from mutagen.oggflac import OggFLAC
@@ -45,7 +45,7 @@ CUSTOM_FIELDS: dict[str, str] = {
 }
 
 _ID3_TEXT = {"TITLE": TIT2, "ARTIST": TPE1, "ALBUMARTIST": TPE2, "ALBUM": TALB, "DATE": TDRC, "GENRE": TCON,
-             "ISRC": TSRC}
+             "ISRC": TSRC, "LANGUAGE": TLAN}
 _ID3_TXXX_ALIASES = {"RELEASETYPE": "MusicBrainz Album Type"}
 _MP4_ATOMS = {"TITLE": "©nam", "ARTIST": "©ART", "ALBUMARTIST": "aART", "ALBUM": "©alb", "DATE": "©day",
               "GENRE": "©gen"}
@@ -404,11 +404,27 @@ def _ogg_cover(c: dict[str, list[str]]) -> bytes | None:
 # --------------------------------------------------------------------------- public API
 
 
-def write_tags(path: Path, t: TagData) -> None:
-    """Replace all tags in the file with `t` (retag from scratch). Supports mp3, m4a, flac, ogg, opus, wav, aiff."""
+def _language_tags(f: mutagen.FileType) -> list[str]:
+    tags = f.tags
+    if tags is None:
+        return []
+    if isinstance(f, (MP3, WAVE, AIFF)):
+        if frame := tags.get("TLAN"):
+            return list(frame.text)
+        return [v for frame in tags.getall("TXXX") if frame.desc.upper() == "LANGUAGE" for v in frame.text]
+    if isinstance(f, MP4):
+        return [value.decode("utf-8", errors="replace") for value in tags.get(_MP4_FREEFORM + "LANGUAGE", [])]
+    return list(tags.get("LANGUAGE", []))
+
+
+def write_tags(path: Path, t: TagData) -> list[str]:
+    """Write managed tags, retain the file's language fields, and return their raw values."""
     path = Path(path)
     f = _open(path)
     c = _to_canonical(t)
+    languages = _language_tags(f)
+    if languages:
+        c["LANGUAGE"] = languages
     if isinstance(f, MP3):
         tags = ID3()
         _fill_id3(tags, c, t.cover)
@@ -448,6 +464,7 @@ def write_tags(path: Path, t: TagData) -> None:
         f.save()
     else:
         raise UnsupportedFormat(f"tag writing not supported for {type(f).__name__}: {path.name}")
+    return languages
 
 
 def _read_raw(path: Path) -> tuple[mutagen.FileType, dict[str, list[str]], bytes | None]:

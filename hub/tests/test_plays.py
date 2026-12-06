@@ -465,6 +465,110 @@ async def test_malformed_event_is_rejected_alone(env):
     assert [r.event_id for r in await stored()] == [good["event_id"]]
 
 
+async def test_explicit_recommendation_events_can_arrive_out_of_order(env):
+    import asyncio
+
+    c = env["client"]
+    assert "recommendation_events_v1" in (await c.get("/healthz")).json()["capabilities"]
+    context = dict(ref="dz:100", request_id="request:1", offer_id="offer:1", item_id="item:1", session_id="wave:1",
+                   preset_id="builtin/default", preset_revision=7, recommendation_source="wave",
+                   ranker_version="ranker.3", model_version="model.1", device_id="installation-1")
+    at = datetime.now(UTC) - timedelta(hours=3)
+    exposure = ev("exposure", at=at, **context)
+    selection = ev("select", at=at + timedelta(seconds=1), **context)
+    replay = ev("replay", at=at + timedelta(seconds=2), **context)
+    save = ev("save", at=at + timedelta(seconds=3), **context)
+    observed = [exposure, selection, replay, save]
+    assert (await post(c, replay, selection, save))["accepted"] == 3
+    delivered, retried = await asyncio.gather(post(c, *observed), post(c, *observed))
+    assert sorted((x["accepted"], x["duplicates"]) for x in (delivered, retried)) == [(0, 4), (1, 3)]
+    # A retry carrying inconsistent, but valid, telemetry cannot overwrite the row.
+    assert (await post(c, {**exposure, "item_id": "item:corrected"}))["duplicates"] == 1
+    rows = await stored()
+    assert [x.kind for x in rows] == ["exposure", "select", "replay", "save"]
+    assert rows[0].ts == at.replace(tzinfo=None)
+    assert all(x.nd_song_id == "ndK" and x.playback_id is None for x in rows)
+    for row in rows:
+        assert {key: getattr(row, key) for key in context} == context
+    assert (await c.get("/api/plays/recent")).json() == {"tracks": []}
+    assert (await c.get("/api/dislikes")).json() == []
+    assert (await c.get("/api/starred")).json()["subjects"] == []
+
+
+async def test_recommendation_context_and_terminal_reasons_are_validated_individually(env):
+    c = env["client"]
+    attempt = dict(ref="dz:100", playback_id="attempt", device_id="device", listened_ms=10000)
+    valid = [
+        ev("skip", end_reason="next", **attempt), ev("skip", position_s=5, **attempt),
+        ev("error", end_reason="network", **attempt), ev("error", **attempt),
+        ev("interrupted", end_reason="app_closed", **attempt), ev("finish", end_reason="natural_end", **attempt),
+        ev("select", ref="dz:100", context="search", request_id="search:1"),
+        ev("start", ref="dz:100"),
+    ]
+    invalid = [
+        ev("exposure", ref="dz:100", request_id="request", item_id="item"),
+        ev("start", ref="dz:100", offer_id="offer", item_id="item"),
+        ev("replay", ref="dz:100", ranker_version=" "),
+        ev("save", ref="dz:100", preset_revision=1),
+        ev("select", ref="dz:100", preset_id="id", preset_revision=True),
+        ev("select", ref="dz:100", preset_id="id", preset_revision=2**31),
+        ev("skip", end_reason="network", **attempt),
+        ev("error", end_reason="next", **attempt),
+        ev("error", end_reason="unknown_reason", **attempt),
+        ev("start", end_reason="natural_end", **attempt),
+        ev("save", target_type="album", ref="dz:100"),
+        ev("exposure", ref="dz:100", event_id=42),
+    ]
+    result = await post(c, *invalid, *valid)
+    assert result["accepted"] == len(valid) and result["duplicates"] == 0
+    assert [r["index"] for r in result["rejected"]] == list(range(len(invalid)))
+    assert result["rejected"][-1]["event_id"] is None
+    assert [(row.kind, row.end_reason) for row in await stored()] == [
+        (entry["kind"], entry.get("end_reason")) for entry in valid]
+
+
+async def test_recording_mbid_uses_only_verified_source_identity(env):
+    from app.catalog.recordings import bind_source, store_recording
+    from app.db import session_scope
+
+    studio = "e6dc068b-5426-41af-b8f8-37c62baa7620"
+    live = "897e61ae-709c-424f-a5b7-a3a6038bb985"
+    studio_isrc, live_isrc = "GBABC2612345", "GBABC2612346"
+    async with session_scope() as s:
+        await store_recording(s, {"id": studio, "isrcs": [studio_isrc]}, {})
+        await store_recording(s, {"id": live, "isrcs": [live_isrc]}, {})
+        assert await bind_source(s, "dz:100", studio, isrc=studio_isrc)
+        assert await bind_source(s, "nd:ndK", studio, isrc=studio_isrc)
+        assert await bind_source(s, "nd:live", live, isrc=live_isrc)
+
+    choices = [
+        ev("select", ref="dz:100"), ev("select", nd_song_id="ndK"),
+        ev("select", ref="dz:100", nd_song_id="live"), ev("select", ref="dz:100", nd_song_id="ndX"),
+        ev("select", ref="dz:unknown", recording_mbid=studio), ev("like", target_type="album", ref="dz:100"),
+    ]
+    assert (await post(env["client"], *choices))["accepted"] == len(choices)
+    rows = await stored()
+    assert [e.recording_mbid for e in rows] == [studio, studio, None, None, None, None]
+    assert (rows[2].ref, rows[2].nd_song_id) == ("dz:100", "live")
+
+
+async def test_economy_import_listens_use_validated_starts_and_retry(env, monkeypatch):
+    from unittest.mock import AsyncMock, call
+
+    from app.imports import core
+
+    listened = AsyncMock()
+    monkeypatch.setattr(core, "listened", listened)
+    c = env["client"]
+    start = ev("start", ref="dz:100")
+    save = ev("save", ref="dz:101")
+    malformed = ev("start", ref="dz:102", end_reason="network")
+    assert (await post(c, start, save, malformed))["accepted"] == 2
+    listened.assert_awaited_once_with(1, "dz:100")
+    assert (await post(c, {**save, "kind": "start"}, {**start, "ref": "dz:103"}, start))["duplicates"] == 3
+    assert listened.await_args_list == [call(1, "dz:100"), call(1, "dz:100")]
+
+
 async def test_wrong_client_clock_gets_the_time_the_event_came(env):
     c = env["client"]
     past = datetime.now(UTC) - timedelta(days=3)  # an offline queue: kept as it is
@@ -621,6 +725,39 @@ def test_migration_carries_dislikes_of_past_imports(tmp_path):
                    (1, "dz:2", "ndA", "А", "Б", "yandex_import", "2026-10-03 10:00:00")]
     con.close()
     command.downgrade(cfg, "a7c3e9f2b1d4")
+
+
+def test_recommendation_event_migration_preserves_legacy_history(db_file):
+    import sqlite3
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    import app.db
+
+    root = Path(app.db.__file__).resolve().parent.parent
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "migrations"))
+    cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file.as_posix()}")
+    cfg.attributes["configure_logger"] = False
+    command.downgrade(cfg, "72a1bd6f34c0")
+    with sqlite3.connect(db_file) as con:
+        con.execute("INSERT INTO users (id, nd_username, nd_password_enc, is_admin, created_at) "
+                    "VALUES (1, 'admin', 'x', 1, '2026-10-01 10:00:00')")
+        con.execute("INSERT INTO play_events (user_id, event_id, ts, received_at, kind, ref, client, context) "
+                    "VALUES (1, 'legacy-skip', '2026-10-01 11:00:00', '2026-10-01 11:00:00', "
+                    "'skip', 'dz:1', 'pwa', 'wave:legacy')")
+    command.upgrade(cfg, "9c62f8b741ae")
+    with sqlite3.connect(db_file) as con:
+        assert con.execute("SELECT event_id, kind, context, offer_id, item_id, end_reason, recording_mbid "
+                           "FROM play_events").fetchall() == [
+            ("legacy-skip", "skip", "wave:legacy", None, None, None, None)]
+    command.downgrade(cfg, "72a1bd6f34c0")
+    with sqlite3.connect(db_file) as con:
+        assert con.execute("SELECT event_id, kind, context FROM play_events").fetchall() == [
+            ("legacy-skip", "skip", "wave:legacy")]
+        assert "offer_id" not in {row[1] for row in con.execute("PRAGMA table_info(play_events)")}
 
 
 async def test_late_accept_chain_has_separate_capability_and_preserves_original_date(env):

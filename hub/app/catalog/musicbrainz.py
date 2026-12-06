@@ -6,6 +6,7 @@ import hashlib
 import re
 from datetime import date
 from typing import Any
+from uuid import UUID
 
 import httpx
 
@@ -17,6 +18,21 @@ from app.net import RateLimiter, make_client, request_with_backoff
 BASE_URL = "https://musicbrainz.org/ws/2"
 TTL_S = 86400
 _LUCENE_SPECIAL = re.compile(r'([+\-&|!(){}\[\]^"~*?:\\/])')
+_ISRC = re.compile(r"[A-Z]{2}[A-Z0-9]{3}[0-9]{7}", re.ASCII)
+
+
+def normalize_isrc(value: str | None) -> str | None:
+    cleaned = (value or "").strip().replace("-", "").upper()
+    return cleaned if _ISRC.fullmatch(cleaned) else None
+
+
+def normalize_mbid(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(UUID(value))
+    except ValueError:
+        return None
 
 
 class MusicBrainzError(Exception):
@@ -102,6 +118,53 @@ class MusicBrainzClient:
     async def aclose(self) -> None:
         if self._own_client:
             await self._client.aclose()
+
+    async def _lookup(self, entity: str, identifier: str, include: str) -> dict[str, Any]:
+        async def produce() -> dict[str, Any]:
+            params = {"fmt": "json"}
+            if include:
+                params["inc"] = include
+            response = await request_with_backoff(
+                self._client, "GET", f"{BASE_URL}/{entity}/{identifier}",
+                limiter=self._limiter, params=params, retries=1,
+            )
+            if response.status_code == 404:
+                return {}
+            if response.status_code != 200:
+                raise MusicBrainzError(f"MB {entity} lookup -> HTTP {response.status_code}")
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise MusicBrainzError(f"MB {entity} lookup: invalid JSON") from exc
+            if not isinstance(data, dict):
+                raise MusicBrainzError(f"MB {entity} lookup: invalid response")
+            return data
+
+        return await cached(_key("mb:lookup-v1", entity, identifier, include), TTL_S, produce)
+
+    async def lookup_recording(self, mbid: str) -> dict[str, Any]:
+        key = normalize_mbid(mbid)
+        if not key:
+            raise ValueError("invalid MusicBrainz recording ID")
+        return await self._lookup("recording", key, "artist-credits+isrcs+work-rels")
+
+    async def lookup_isrc(self, isrc: str) -> list[dict[str, Any]]:
+        key = normalize_isrc(isrc)
+        if not key:
+            raise ValueError("invalid ISRC")
+        data = await self._lookup("isrc", key, "artist-credits")
+        rows = data.get("recordings", [])
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not normalize_mbid(row.get("id")) for row in rows
+        ):
+            raise MusicBrainzError("MB ISRC lookup: invalid recording list")
+        return rows
+
+    async def lookup_work(self, mbid: str) -> dict[str, Any]:
+        key = normalize_mbid(mbid)
+        if not key:
+            raise ValueError("invalid MusicBrainz work ID")
+        return await self._lookup("work", key, "")
 
     async def _search(self, entity: str, query: str, limit: int) -> dict[str, Any]:
         resp = await request_with_backoff(

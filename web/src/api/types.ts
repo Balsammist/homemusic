@@ -402,6 +402,7 @@ export interface DownloadIn {
 /** GET /api/listen: what plays for a catalog track before it is downloaded. */
 export interface ListenOut {
   ref: string;
+  source_ref?: string | null;
   /** full: the file a download would take; preview: Deezer's 30 s preview (no source has it); library: own file */
   kind: 'full' | 'preview' | 'library';
   artist: string;
@@ -1027,11 +1028,31 @@ export interface WaveSeedIn {
 export interface WaveStartIn {
   seed?: WaveSeedIn | null;
   mode?: MixMode | null;
+  language_policy?: WaveLanguagePolicy;
   /** analytics only: where it was started (`home_card`, `catalog_card`, `track_menu`, `artist_menu`, `player`,
    * `artist_page`, `radio`, `search_file`; the app's `restart`), the client (`pwa`, `pwa-app`) */
   origin?: WaveOrigin | null;
   client?: string | null;
   restart_of?: string | null;
+}
+
+export interface WaveLanguagePolicy {
+  mode: 'any' | 'auto' | 'strict';
+  languages?: string[];
+  allow_instrumental?: boolean;
+  allow_mixed?: boolean;
+  allow_unknown?: boolean;
+}
+
+export interface VocalLabel {
+  status: 'vocal' | 'instrumental' | 'unknown';
+  vocal_languages: string[];
+}
+
+export interface VocalObservation extends VocalLabel {
+  language_source: string;
+  language_confidence: number;
+  feature_version: number;
 }
 
 export type WaveOrigin = 'home_card' | 'catalog_card' | 'track_menu' | 'artist_menu' | 'player' | 'artist_page' | 'radio'
@@ -1049,6 +1070,8 @@ export interface WaveTrackOut extends TrackOut {
   generator_title: string;
   familiar: boolean;
   sim?: number | null;
+  vocal_language?: VocalObservation | null;
+  vocal_language_ref?: string | null;
 }
 
 // «Умное перемешивание» (MIXES.md 8, hub/API.md «Умное перемешивание»)
@@ -1107,4 +1130,6 @@ export interface WaveOut {
   /** sources still answer: an empty `tracks` — ask again in a few seconds */
   pending: boolean;
   recorded?: PlayEventsOut | null;
+  language_policy?: WaveLanguagePolicy | null;
+  deficit?: 'language_candidates_exhausted' | null;
 }

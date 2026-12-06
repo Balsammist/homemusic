@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import PlayEventIn
 from app.catalog.models import split_ref
+from app.catalog.recordings import identities
 from app.db import session_scope
 from app.models import CatalogCache, DownloadItem, Dislike, Import, ImportItem, NavidromeSync, PlayEvent, Track, User, utcnow
 
@@ -155,6 +156,7 @@ class Recorded:
     accepted: int = 0
     duplicates: int = 0
     rejected: list[dict[str, Any]] = field(default_factory=list)
+    catalog_starts: set[tuple[str, str]] = field(default_factory=set)
 
 
 async def _track_length(s: AsyncSession, nd_song_id: str, duration_s: float | None) -> timedelta:
@@ -245,11 +247,17 @@ async def record_events(s: AsyncSession, user_id: int, raw: Iterable[Any], now: 
         try:
             events.append(PlayEventIn.model_validate(item))
         except ValidationError as e:
-            out.rejected.append({"index": i, "event_id": item.get("event_id") if isinstance(item, dict) else None,
+            event_id = item.get("event_id") if isinstance(item, dict) else None
+            out.rejected.append({"index": i, "event_id": event_id if isinstance(event_id, str) else None,
                                  "detail": "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors())})
     ids = {e.event_id for e in events}
     seen = set((await s.execute(select(PlayEvent.event_id).where(PlayEvent.user_id == user_id,
                                                                   PlayEvent.event_id.in_(ids)))).scalars())
+    recording_refs = {
+        ref for e in events if e.target_type == "track" and e.event_id not in seen
+        for ref in (e.ref, f"nd:{e.nd_song_id}" if e.nd_song_id else None) if ref
+    }
+    verified = await identities(s, recording_refs)
     # Causal retractions can restore an old decision after its mirror was already
     # delivered. Requeue the resulting state, not the causal event's kind.
     causal_batch = any(e.reverts_event_id for e in events)
@@ -261,18 +269,28 @@ async def record_events(s: AsyncSession, user_id: int, raw: Iterable[Any], now: 
         before_favorites = await snapshot(s, user_id, now)
     fill = Ids(s)
     for e in events:
+        if e.kind == "start" and e.ref and not e.ref.startswith("nd:"):
+            out.catalog_starts.add((e.event_id, e.ref))
         if e.event_id in seen:
             out.duplicates += 1
             continue
         seen.add(e.event_id)
         ref, nd = await fill.complete(e.ref, e.nd_song_id) if e.target_type == "track" else (e.ref, None)
+        recording_mbid = verified.get(e.ref) if e.target_type == "track" and e.ref else None
+        if e.target_type == "track" and e.nd_song_id:
+            exact_mbid = verified.get(f"nd:{e.nd_song_id}")
+            recording_mbid = exact_mbid if recording_mbid in (None, exact_mbid) else None
         metadata = await _listening_metadata(s, e, nd) if e.kind in ("start", "progress", "interrupted", "error", "skip", "finish") else None
         values = dict(user_id=user_id, event_id=e.event_id, ts=event_time(e.ts, now), kind=e.kind, ref=ref,
                       nd_song_id=nd, position_s=e.position_s, duration_s=e.duration_s, context=e.context,
                       client=e.client, received_at=now, playback_id=e.playback_id, device_id=e.device_id,
                       listened_ms=e.listened_ms, track_metadata=metadata, target_type=e.target_type, nd_album_id=e.nd_album_id,
                       nd_artist_id=e.nd_artist_id, target_data=e.target_data, reverts_event_id=e.reverts_event_id,
-                      launch_id=e.launch_id, launch_origin=e.launch_origin)
+                      launch_id=e.launch_id, launch_origin=e.launch_origin,
+                      request_id=e.request_id, offer_id=e.offer_id, item_id=e.item_id, session_id=e.session_id,
+                      preset_id=e.preset_id, preset_revision=e.preset_revision, recommendation_source=e.recommendation_source,
+                      ranker_version=e.ranker_version, model_version=e.model_version, end_reason=e.end_reason,
+                      recording_mbid=recording_mbid)
         res = await s.execute(sqlite_insert(PlayEvent).values(**values).on_conflict_do_nothing())
         if not res.rowcount:  # a concurrent request stored it first
             out.duplicates += 1

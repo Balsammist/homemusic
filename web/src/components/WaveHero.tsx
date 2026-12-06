@@ -2,6 +2,7 @@ import { toggle, useListen } from '../lib/listen';
 import { canWave, startWave, useWave } from '../lib/wave';
 import { Icon } from './Icon';
 import { Spinner } from './ui';
+import { WaveLanguageControls, useWaveLanguage } from './Wave';
 import { WaveGlow } from './WaveGlow';
 
 /** «Моя волна» as the hero of «Главная» on a computer (`useDesktop()`): no card, a living soft blob glows right on the
@@ -9,13 +10,14 @@ import { WaveGlow } from './WaveGlow';
  * button sit on top of it. The blob's colors come from the current track's cover; it is bigger while the wave plays and
  * shrinks (slowly) on pause. Everywhere else `WaveCard` is used instead. */
 export function WaveHero() {
-  const { title, starting } = useWave();
+  const { title, starting, languagePolicy, deficit } = useWave();
   const wave = useListen((s) => !!s.track && s.context.startsWith('wave:'));
   const phase = useListen((s) => s.phase);
   const cover = useListen((s) => s.track?.cover_small_url ?? s.track?.cover_url ?? null);
+  const on = wave && title === 'Моя волна';
+  const language = useWaveLanguage(on ? languagePolicy : null);
   if (!canWave()) return null;
   const busy = starting === '';
-  const on = wave && title === 'Моя волна';
   const playing = on && phase === 'playing';
   // wanted to play (loading the next track counts): the button then offers a pause
   const running = on && (playing || phase === 'loading' || phase === 'resolving');
@@ -28,7 +30,9 @@ export function WaveHero() {
     ['playing', 'Играет — подстраивается под каждый пропуск и ♥'],
     ['paused', 'На паузе — продолжим с того же места'],
   ];
-  const label = busy ? 'Моя волна: запускаем' : running ? 'Моя волна: пауза' : on ? 'Моя волна: продолжить' : 'Моя волна: слушать';
+  const changeLanguage = on && language.changed;
+  const label = busy ? 'Моя волна: запускаем' : changeLanguage ? 'Моя волна: применить язык' :
+    running ? 'Моя волна: пауза' : on ? 'Моя волна: продолжить' : 'Моя волна: слушать';
 
   return (
     <div className="relative mt-1 flex h-[360px] items-center justify-center">
@@ -52,14 +56,17 @@ export function WaveHero() {
         </div>
         <button
           type="button"
-          onClick={() => (on ? toggle() : void startWave(null, 'home_card'))}
+          onClick={() => (on && !changeLanguage ? toggle() : void startWave(null, 'home_card', language.policy))}
           disabled={starting !== null}
           aria-label={label}
           className="mt-3 inline-flex h-14 w-14 items-center justify-center rounded-full bg-fg text-bg shadow-lg transition hover:scale-105 active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white disabled:opacity-90"
           style={{ textShadow: 'none' }}
         >
-          {busy ? <Spinner size={24} /> : running ? <Icon name="pause" size={24} stroke={3} /> : <Icon name="play" size={24} stroke={2.4} className="translate-x-px" />}
+          {busy ? <Spinner size={24} /> : running && !changeLanguage ? <Icon name="pause" size={24} stroke={3} /> : <Icon name="play" size={24} stroke={2.4} className="translate-x-px" />}
         </button>
+        <div className="mt-4 rounded-xl bg-raised px-3 py-2 text-left" style={{ textShadow: 'none' }}>
+          <WaveLanguageControls language={language} disabled={starting !== null} exhausted={on && !!deficit} />
+        </div>
       </div>
     </div>
   );

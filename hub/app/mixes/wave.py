@@ -26,6 +26,7 @@ import asyncio
 import logging
 import math
 import random
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -37,18 +38,19 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.schemas import RECOMMENDATION_EVENT_KINDS, WaveMood
 from app.catalog.models import CatalogTrack, split_ref
 from app.config import get_settings
 from app.db import session_scope
 from app.jobs.queue import enqueue, notify
 from app.library.owned import ACTIVE_STATUSES
 from app.matching.normalize import fingerprint
-from app.mixes import build, embedder, sources
+from app.mixes import build, embedder, sources, vocal
 from app.mixes.resolve import catalog_track, library_track
 from app.mixes.taste import EARLY_SKIP_S, Profile, TasteTrack, artist_key, build_profile, skip_weight
 from app.mixes.taste_math import V2Profile, saturation
 from app.mixes.taste_snapshot import TasteEvent
-from app.models import DownloadBatch, DownloadItem, PlayEvent, Track, User, WaveItem, WaveSession, utcnow
+from app.models import DownloadBatch, DownloadItem, PlayEvent, Recording, Track, User, WaveItem, WaveSession, utcnow
 from app.services import svc
 
 log = logging.getLogger(__name__)
@@ -64,14 +66,23 @@ SIGNALS_MAX = 10  # the session's latest likes / skips its sound centers are mad
 SKIP_ARTIST_PENALTY = 0.6  # per early skip of the artist in this session
 SOUND_WEIGHT = 1.0  # × (closeness to the session's likes − to its skips)
 CONTINUITY_WEIGHT = 0.20  # modest measured sound continuity, below queued retention bonus
+ANCHOR_WEIGHT = 0.45
+MOOD_BONUS = 0.55
 QUEUED_BONUS = 0.3  # a track the client has queued already is not swapped for a hair better one
 SESSION_RADIO = "session_radio"
 ARTIST_SONGS = "artist_songs"
+LANGUAGE_LIBRARY = "language_library"
 ARTIST_SONGS_MAX = 60  # the seed artist's library songs put in the pool
 ARTIST_ALBUMS_MAX = 30  # ... read from this many of their albums
 SESSION_WEIGHTS = {"seed": 10.0, SESSION_RADIO: 1.2, ARTIST_SONGS: 1.2}
 TITLES = {"seed": "С чего началась волна", SESSION_RADIO: "Похоже на понравившееся",
-          ARTIST_SONGS: "Песни исполнителя"}
+          ARTIST_SONGS: "Песни исполнителя", LANGUAGE_LIBRARY: "Подходит по языку вокала"}
+MOOD_GENRES = {
+    "calm": {"ambient", "chill", "chillout", "downtempo", "lo-fi", "lounge", "sleep", "relaxation",
+             "эмбиент", "лаунж"},
+    "energetic": {"dance", "dance pop", "drum and bass", "hard rock", "hardcore", "metal", "punk",
+                  "techno", "thrash metal", "танцевальная музыка", "метал", "панк", "техно"},
+}
 IDLE = timedelta(hours=24)  # a session not asked for this long is over
 KEEP = timedelta(days=7)  # ... and this long: its state is cleared to a summary (`CLEARED_KEYS`), the row stays
 CLEARED_KEYS = ("version", "taste_model", "gens", "started", "started_familiar", "skips", "seeds_used", "downloads")
@@ -130,7 +141,7 @@ class State:
     pool: dict[str, build.Cand] = field(default_factory=dict)  # by ref: not handed out
     out: dict[str, build.Cand] = field(default_factory=dict)  # handed out, not started (the client's queue)
     played: list[Played] = field(default_factory=list)
-    heard: set[str] = field(default_factory=set)  # fingerprints of every track started: never again
+    heard: set[str] = field(default_factory=set)  # session deduplication keys for tracks that started
     skips: dict[str, int] = field(default_factory=dict)  # artist key -> early skips in the session
     pos: list[str] = field(default_factory=list)  # vector keys of the session's likes and finished tracks
     neg: list[str] = field(default_factory=list)  # ... of its early skips and dislikes
@@ -141,15 +152,24 @@ class State:
     downloads: list[str] = field(default_factory=list)  # refs downloaded for the session
     gens: dict[str, Any] = field(default_factory=dict)  # generator -> {tracks, seconds, error?, off?}
     seed_artist: str | None = None  # artist key of a wave by an artist: it plays more often (`SEED_ARTIST_GAP`)
+    language_policy: vocal.LanguagePolicy | None = None
+    language_anchor: str | None = None
+    offered_languages: dict[str, vocal.VocalObservation] = field(default_factory=dict)
+    mood: WaveMood | None = None
+    anchor_key: str | None = None
 
     def dump(self) -> dict[str, Any]:
-        return {"version": self.version, "taste_model": self.taste_model, "seen": sorted(self.seen),
+        data = {"version": self.version, "taste_model": self.taste_model, "seen": sorted(self.seen),
                 "signals": self.signals, "positive_weights": self.positive_weights, "space": self.space,
                 "pool": [cand_json(c) for c in self.pool.values()], "out": [cand_json(c) for c in self.out.values()],
                 "played": [p.__dict__ for p in self.played], "heard": sorted(self.heard), "skips": self.skips,
                 "pos": self.pos, "neg": self.neg, "radios": self.radios, "seeds_used": self.seeds_used,
                 "started": self.started, "started_familiar": self.started_familiar, "downloads": self.downloads,
-                "gens": self.gens, "seed_artist": self.seed_artist}
+                "gens": self.gens, "seed_artist": self.seed_artist, "mood": self.mood, "anchor_key": self.anchor_key}
+        if self.language_policy is not None:
+            data.update(language_policy=self.language_policy.model_dump(), language_anchor=self.language_anchor,
+                        offered_languages={ref: label.model_dump() for ref, label in self.offered_languages.items()})
+        return data
 
     @classmethod
     def load(cls, d: dict[str, Any]) -> State:
@@ -161,14 +181,29 @@ class State:
                  radios=list(d.get("radios") or []), seeds_used=list(d.get("seeds_used") or []),
                  started=int(d.get("started") or 0), started_familiar=int(d.get("started_familiar") or 0),
                  downloads=list(d.get("downloads") or []), gens=dict(d.get("gens") or {}),
-                 heard=set(d.get("heard") or []), seed_artist=d.get("seed_artist"))
+                 heard=set(d.get("heard") or []), seed_artist=d.get("seed_artist"), mood=d.get("mood"),
+                 anchor_key=d.get("anchor_key"))
         st.pool = {c.track.ref: c for c in map(cand_of, d.get("pool") or [])}
         st.out = {c.track.ref: c for c in map(cand_of, d.get("out") or [])}
         st.played = [Played(**p) for p in d.get("played") or []]
+        if policy := d.get("language_policy"):
+            st.language_policy = vocal.LanguagePolicy.model_validate(policy)
+            st.language_anchor = d.get("language_anchor")
+            st.offered_languages = {ref: vocal.VocalObservation.model_validate(label)
+                                    for ref, label in (d.get("offered_languages") or {}).items() if ref in st.out}
         return st
 
-    def known_fps(self) -> set[str]:
-        return self.heard | {fp_of(c) for c in [*self.pool.values(), *self.out.values()]}
+    @property
+    def strict_language(self) -> bool:
+        return self.language_policy is not None and self.language_policy.mode == "strict"
+
+    def selection_key(self, candidate: build.Cand) -> str:
+        return playback_ref(candidate) if self.strict_language else fp_of(candidate)
+
+    def mark_heard(self, candidate: build.Cand) -> None:
+        self.heard.add(self.selection_key(candidate))
+        if self.strict_language:
+            self.heard.add(candidate.track.ref)
 
 
 @dataclass
@@ -184,6 +219,7 @@ class Runtime:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     tasks: set[asyncio.Task] = field(default_factory=set)
     refilling: bool = False
+    strict_short: bool = True
     # a session of another kind (the smart shuffle, app.mixes.smart) keeps its state in its own row, and a track
     # played to its end is not downloaded for it
     save: Callable[[str, Runtime], Awaitable[None]] | None = None
@@ -286,7 +322,7 @@ def refill_generators(p: Profile, st: State) -> dict[str, build.Gen]:
     """More of the pool: the radios of the next profile seeds the session has not used (round and round)."""
     cfg = get_settings().cfg.mixes
     pool = [t for t in p.seeds(cfg.seeds * 4) if t.key not in st.seeds_used]
-    if not pool:
+    if not pool and not st.strict_language:
         st.seeds_used.clear()
         pool = p.seeds(cfg.seeds * 4)
     seeds = pool[:REFILL_SEEDS]
@@ -316,28 +352,43 @@ async def absorb(rt: Runtime, results: list[build.GenResult]) -> int:
         g["seconds"] = round(g["seconds"] + r.seconds, 2)
         if r.error:
             g["error"], g["off"] = r.error, r.off
-    merged = build.merge(results)
-    by_fp = {fp_of(c): c for c in st.pool.values()}
-    known = st.known_fps()
+    merged = build.merge(results, exact_refs=st.strict_language)
+    if not merged:
+        return 0
+    started = time.perf_counter()
+    if st.strict_language:
+        await build.link_library(merged)
+    by_key = {st.selection_key(c): c for c in st.pool.values()}
+    known = st.heard | {st.selection_key(c) for c in st.out.values()}
     fresh: dict[str, build.Cand] = {}
     for c in merged.values():
-        fp = fp_of(c)
-        if (have := by_fp.get(fp)) is not None:
+        key = st.selection_key(c)
+        if (have := by_key.get(key) or st.pool.get(c.track.ref)) is not None:
             for g, pos in c.gens.items():
                 have.gens[g] = min(have.gens.get(g, pos), pos)
             have.score = build.score(have, weights(), p)
-        elif fp not in known:
+        elif key not in known and c.track.ref not in st.out and c.track.ref not in st.heard:
             fresh[c.track.ref] = c
+            by_key[key] = c
     if not fresh:
         return 0
-    await build.link_library(fresh)
+    if not st.strict_language:
+        await build.link_library(fresh)
+    linked = time.perf_counter()
     cfg = get_settings().cfg.mixes
-    kept = [c for c in fresh.values() if not (rt.blocked and rt.blocked(c)) and build.keep(c, p, cfg)]
+    kept = [
+        c for c in fresh.values()
+        if (st.anchor_key is None or playback_ref(c) not in st.heard)
+        and not (rt.blocked and rt.blocked(c))
+        and build.keep(c, p, cfg)
+    ]
     if not isinstance(p, V2Profile):
         await _sound(p, kept)
     for c in kept:
         c.score = build.score(c, weights(), p)
         st.pool[c.track.ref] = c
+    log.debug("wave enrichment fresh=%d kept=%d library_sql_ms=%.2f total_ms=%.2f",
+              len(fresh), len(kept), (linked - started) * 1000, (time.perf_counter() - started) * 1000)
     return len(kept)
 
 
@@ -407,13 +458,13 @@ def _refill(sid: str, rt: Runtime) -> None:
     chosen = []
     if v2:
         pool = [t for t in profile.seeds(get_settings().cfg.mixes.seeds * 4) if t.key not in rt.state.seeds_used]
-        if not pool:
+        if not pool and not rt.state.strict_language:
             rt.state.seeds_used.clear()
             pool = profile.seeds(get_settings().cfg.mixes.seeds * 4)
         chosen = pool[:REFILL_SEEDS]
         rt.state.seeds_used.extend(t.key for t in chosen)
     gens = {} if v2 else refill_generators(rt.profile, rt.state)
-    if not gens and not v2:
+    if not gens and (not v2 or (not chosen and rt.state.strict_language)):
         return
     rt.refilling = True
 
@@ -565,6 +616,8 @@ def value(c: build.Cand, st: State, vectors: dict[str, list[float]], pos: list[f
     v = c.score - SKIP_ARTIST_PENALTY * st.skips.get(c.artist, 0) + (QUEUED_BONUS if queued else 0.0)
     vec = vectors.get(c.key)
     if vec is not None:
+        if st.anchor_key:
+            v += ANCHOR_WEIGHT * max(0.0, build._cos(vec, vectors.get(st.anchor_key)))
         if st.taste_model == "v2":
             nearest = max((max(0.0, build._cos(vec, vectors.get(key))) for key in st.neg), default=0.0)
             v += SOUND_WEIGHT * (build._cos(vec, pos) - .5 * nearest)
@@ -576,7 +629,8 @@ def value(c: build.Cand, st: State, vectors: dict[str, list[float]], pos: list[f
 def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: int = BATCH,
          queued: set[str] = frozenset(), first: build.Cand | None = None,
          values: dict[str, float] | None = None, excluded: set[str] = frozenset(),
-         preceding: tuple[str, ...] = (), previous_key: str | None = None) -> list[build.Cand]:
+         preceding: tuple[str, ...] = (), previous_key: str | None = None,
+         preferences: dict[str, float] | None = None) -> list[build.Cand]:
     """The next `n`: the best by `value` keeping the mode's familiar share, an artist at most once in `ARTIST_GAP`
     tracks (counting the played ones; the artist of a wave by an artist — once in `SEED_ARTIST_GAP`); with nothing else left, the gap gives way (never the same artist twice in a
     row). «Не нравится» set since the candidate came in drops it. `queued` — refs the client has ahead already.
@@ -585,6 +639,9 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
     neg = None if st.taste_model == "v2" else _center(st.neg, vectors)
     pool = [c for c in [*st.out.values(), *st.pool.values()] if c is not first and c.track.ref not in excluded and not _disliked(c, p)]
     vals = {id(c): value(c, st, vectors, pos, neg, c.track.ref in queued) for c in pool}
+    if preferences:
+        for c in pool:
+            vals[id(c)] += preferences.get(c.track.ref, 0)
     if values is not None:
         values.update((c.track.ref, vals[id(c)]) for c in pool)
     ranked = sorted(pool, key=lambda c: -vals[id(c)])
@@ -617,16 +674,54 @@ def _disliked(c: build.Cand, p: Profile) -> bool:
                       artist_ref=t.artist_ref)
 
 
+async def _mood_preferences(mood: WaveMood, candidates: list[build.Cand]) -> dict[str, float]:
+    from app.catalog.recordings import identities
+
+    refs = {playback_ref(c) for c in candidates}
+    local_ids = sorted(ref[3:] for ref in refs if ref.startswith("nd:"))
+    tags: dict[str, set[str]] = {}
+    async with session_scope() as s:
+        for offset in range(0, len(local_ids), 500):
+            stmt = select(Track.nd_song_id, Track.genre).where(
+                Track.nd_song_id.in_(local_ids[offset:offset + 500]), Track.genre.is_not(None))
+            for song_id, genre in await s.execute(stmt):
+                tags[f"nd:{song_id}"] = {tag.strip().casefold() for tag in re.split(r"[;,/]", genre)}
+        mbids = await identities(s, refs)
+        recordings = sorted(set(mbids.values()))
+        track_tags = {}
+        for offset in range(0, len(recordings), 500):
+            stmt = select(Recording.mbid, Recording.metadata_json).where(
+                Recording.mbid.in_(recordings[offset:offset + 500]))
+            for mbid, metadata in await s.execute(stmt):
+                track_tags[mbid] = {item["name"].strip().casefold() for item in metadata.get("lastfm_track_tags", [])
+                                    if item.get("name")}
+        for ref, mbid in mbids.items():
+            tags.setdefault(ref, set()).update(track_tags.get(mbid, ()))
+
+    desired = MOOD_GENRES[mood]
+    opposing = MOOD_GENRES["calm" if mood == "energetic" else "energetic"]
+    preferences = {}
+    for c in candidates:
+        evidence = tags.get(playback_ref(c), set())
+        direction = bool(evidence & desired) - bool(evidence & opposing)
+        if direction:
+            preferences[c.track.ref] = MOOD_BONUS * direction
+    return preferences
+
+
 async def _vectors(rt: Runtime) -> dict[str, list[float]]:
     """Vectors of the best candidates and of the session's likes and skips (asked once, missing ones again a minute
     later)."""
     st = rt.state
+    extra_keys = [*st.pos, *st.neg, *(x.key for x in st.played[-1:])]
+    if st.anchor_key:
+        extra_keys.append(st.anchor_key)
     if st.taste_model == "v2":
         from app.mixes.taste_select import geometry_scores
         p = rt.profile
         assert isinstance(p, V2Profile)
         candidates = [*st.out.values(), *st.pool.values()]
-        rt.vectors = await geometry_scores(p, candidates, [*st.pos, *st.neg, *(x.key for x in st.played[-1:])])
+        rt.vectors = await geometry_scores(p, candidates, extra_keys)
         st.space = {"model": p.geometry.model, "space_id": p.geometry.space_id,
                     "dim": p.geometry.dim} if p.geometry else None
         for c in candidates:
@@ -643,11 +738,11 @@ async def _vectors(rt: Runtime) -> dict[str, list[float]]:
                 except embedder.EmbedderDown:
                     pass
         return rt.vectors
-    if not embedder.configured() or not (st.pos or st.neg):
+    if not embedder.configured() or not (st.pos or st.neg or st.anchor_key):
         return rt.vectors
     best = sorted([*st.out.values(), *st.pool.values()], key=lambda c: -c.score)[:VECTORS_TOP]
     now = time.monotonic()
-    keys = [k for k in dict.fromkeys([*st.pos, *st.neg, *(x.key for x in st.played[-1:]), *(c.key for c in best)])
+    keys = [k for k in dict.fromkeys([*extra_keys, *(c.key for c in best)])
             if k not in rt.vectors and rt.asked.get(k, 0) < now - ASK_AGAIN_S]
     if keys:
         try:
@@ -681,7 +776,7 @@ def _start(st: State, c: build.Cand) -> Played:
     st.pool.pop(c.track.ref, None)
     x = _as_played(c)
     st.played = [*st.played, x][-HISTORY_MAX:]
-    st.heard.add(fp_of(c))
+    st.mark_heard(c)
     st.started += 1
     st.started_familiar += c.familiar
     return x
@@ -701,6 +796,7 @@ def _as_played(c: build.Cand) -> Played:
 
 async def learn(sid: str, rt: Runtime, events: list[PlayEvent]) -> None:
     """What the session's events say: starts, early skips, likes, tracks played to the end."""
+    events = [e for e in events if e.kind not in RECOMMENDATION_EVENT_KINDS]
     if rt.state.taste_model == "v2":
         await _learn_v2(sid, rt, events)
         return
@@ -821,6 +917,26 @@ class Batch:
     tracks: list[build.Cand]
     pending: bool  # sources still answering in the background
     recorded: Any = None
+    language_policy: vocal.LanguagePolicy | None = None
+    language_observations: dict[str, vocal.VocalObservation] = field(default_factory=dict)
+    deficit: str | None = None
+    mood: WaveMood | None = None
+
+
+def playback_ref(candidate: build.Cand) -> str:
+    return f"nd:{candidate.nd_song_id}" if candidate.nd_song_id else candidate.track.ref
+
+
+def _batch(sid: str, rt: Runtime, seed: dict[str, Any] | None, tracks: list[build.Cand], recorded=None) -> Batch:
+    policy = rt.state.language_policy
+    pending = any(not task.done() for task in rt.tasks)
+    observations = {c.track.ref: rt.state.offered_languages[c.track.ref] for c in tracks
+                    if c.track.ref in rt.state.offered_languages}
+    deficit = "language_candidates_exhausted" if (
+        policy and policy.mode == "strict" and len(tracks) < BATCH and not pending
+    ) else None
+    return Batch(sid, title_of(seed), rt.mode, seed, tracks, pending, recorded, policy, observations, deficit,
+                 rt.state.mood)
 
 
 async def _artist_songs(nd, artist_id: str, name: str) -> list[CatalogTrack]:
@@ -980,7 +1096,8 @@ async def has_personal_seeds(s: AsyncSession, user: User) -> bool:
 
 async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, origin: str | None = None,
                 client: str | None = None, restart_of: str | None = None,
-                request: dict[str, Any] | None = None) -> Batch:
+                request: dict[str, Any] | None = None, language_policy: vocal.LanguagePolicy | None = None,
+                mood: WaveMood | None = None, seed_as_anchor: bool = False) -> Batch:
     """A new session. `origin`, `client`, `restart_of` and `request` (the start's body as it came) are kept for the
     analytics only."""
     from app.mixes.core import settings_of
@@ -990,6 +1107,21 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         await clear_old(s)
         mode = mode or (await settings_of(s, user.id)).mode
     seed_track, seed_artist = await _seed(seed, user) if seed else (None, None)
+    seed_json = ({"ref": seed_track.ref, "artist": seed_track.artist, "title": seed_track.title} if seed_track
+                 else {k: v for k, v in (("artist_ref", seed_artist.get("ref")), ("artist", seed_artist["name"]),
+                                         ("nd_artist_id", seed_artist.get("nd_artist_id"))) if v}
+                 if seed_artist else None)
+    strict = language_policy is not None and language_policy.mode == "strict"
+    local = await vocal.library_candidates(user.id, language_policy) if strict else []
+    if (strict and not language_policy.allow_unknown and not local and (seed_track is None or seed_as_anchor)
+            and not await vocal.has_matching_catalog_evidence(user.id, language_policy)):
+        sid = uuid.uuid4().hex[:16]
+        state = State(taste_model=cfg.taste_model, language_policy=language_policy, mood=mood)
+        async with session_scope() as s:
+            s.add(WaveSession(id=sid, user_id=user.id, mode=mode, seed_json=seed_json, state_json=state.dump(),
+                              origin=origin, client=client, restart_of=restart_of,
+                              taste_model=cfg.taste_model, request_json=request))
+        return _batch(sid, Runtime(user_id=user.id, mode=mode, state=state), seed_json, [])
     async with session_scope() as s:
         profile = await build_profile(s, user, model=cfg.taste_model)
     if isinstance(profile, V2Profile):
@@ -998,43 +1130,74 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
     seeds: list[TasteTrack] = []
     if seed_track is None and seed_artist is None:
         seeds = await personal_seeds(profile, cfg.seeds)
-        if not seeds:
+        if not seeds and not strict:
             raise WaveError(409, "Волне не от чего оттолкнуться: послушайте что-нибудь или выберите исполнителей")
     sid = uuid.uuid4().hex[:16]
-    rt = Runtime(user_id=user.id, mode=mode, state=State(taste_model=cfg.taste_model), profile=profile)
+    rt = Runtime(user_id=user.id, mode=mode,
+                 state=State(taste_model=cfg.taste_model, language_policy=language_policy, mood=mood), profile=profile)
     rt.state.seeds_used = [t.key for t in seeds]
     rt.state.seed_artist = artist_key(seed_artist["name"]) if seed_artist else None
-    seed_json = ({"ref": seed_track.ref, "artist": seed_track.artist, "title": seed_track.title} if seed_track
-                 else {k: v for k, v in (("artist_ref", seed_artist.get("ref")), ("artist", seed_artist["name"]),
-                                         ("nd_artist_id", seed_artist.get("nd_artist_id"))) if v}
-                 if seed_artist else None)
-    async with session_scope() as s:
-        s.add(WaveSession(id=sid, user_id=user.id, mode=mode, seed_json=seed_json, state_json={}, origin=origin,
-                          client=client, restart_of=restart_of, taste_model=cfg.taste_model, request_json=request))
-    _rt[sid] = rt
     async with rt.lock:
         first = None
         if seed_track is not None:
             first = build.Cand(track=seed_track, gens={"seed": 0})
             await build.link_library({seed_track.ref: first})
+            if language_policy is not None or seed_as_anchor:
+                explicit_ref = (seed or {}).get("ref") or ""
+                explicit_nd = (seed or {}).get("nd_song_id") or (explicit_ref[3:] if explicit_ref.startswith("nd:") else None)
+                if explicit_nd:
+                    if first.nd_song_id != explicit_nd:
+                        first.library_track_id = None
+                    first.nd_song_id = explicit_nd
             if _disliked(first, profile):
-                first = None
+                if not seed_as_anchor:
+                    first = None
             else:
                 first.familiar = build.keep(first, profile, cfg) and first.familiar
                 first.score = build.score(first, weights(), profile)
+        if first is not None and language_policy is not None and (
+            (strict and not seed_as_anchor) or (language_policy.mode == "auto" and not language_policy.languages)
+        ):
+            ref = playback_ref(first)
+            label = (await vocal.observations(user.id, {ref})).get(ref, vocal.UNKNOWN)
+            if not language_policy.accepts(label):
+                raise WaveError(409, "language_seed_mismatch")
+            if (language_policy.mode == "auto" and label.language_confidence >= vocal.MIN_CONFIDENCE
+                    and len(label.vocal_languages) == 1):
+                rt.state.language_anchor = label.vocal_languages[0]
         if first is not None:
-            rt.state.heard.add(fp_of(first))  # the radios' copies of the seed stay out
-        await _gather(sid, rt, list(generators(profile, seed_track, seed_artist, seeds).items()),
-                      lambda: len(rt.state.pool) >= BATCH)
+            rt.state.mark_heard(first)  # the radios' copies of the seed stay out
+            if seed_as_anchor:
+                rt.state.anchor_key = first.key
+                rt.state.heard.update({first.track.ref, playback_ref(first)})
+                first = None
+        async with session_scope() as s:
+            s.add(WaveSession(id=sid, user_id=user.id, mode=mode, seed_json=seed_json, state_json={}, origin=origin,
+                              client=client, restart_of=restart_of, taste_model=cfg.taste_model, request_json=request))
+        _rt[sid] = rt
+        started = time.perf_counter()
+        if seeds or seed_track is not None or seed_artist is not None:
+            await _gather(sid, rt, list(generators(profile, seed_track, seed_artist, seeds).items()),
+                          lambda: not strict and len(rt.state.pool) >= BATCH)
+        if strict:
+            await absorb(rt, [build.GenResult(LANGUAGE_LIBRARY, local)])
+        log.debug("wave retrieval model=%s pool=%d pending=%d elapsed_ms=%.2f",
+                  cfg.taste_model, len(rt.state.pool), len(rt.tasks), (time.perf_counter() - started) * 1000)
         tracks = await _hand_out(sid, rt, set(), first)
-        pending = bool(rt.tasks)
-    return Batch(sid, title_of(seed_json), mode, seed_json, tracks, pending)
+        if strict:
+            rt.strict_short = len(tracks) < BATCH
+            if rt.strict_short:
+                _refill(sid, rt)
+        return _batch(sid, rt, seed_json, tracks)
 
 
 async def next_batch(user: User, sid: str, played: list[Any], queued: list[str], *, append: bool = False) -> Batch:
     rt = await _runtime(sid, user)
-    if not rt.state.pool and rt.tasks:  # nothing to pick from yet: the sources still answer (outside the lock)
-        await asyncio.wait(set(rt.tasks), timeout=get_settings().wave_wait_s)
+    strict = rt.state.strict_language
+    pending = {task for task in rt.tasks if not task.done()}
+    if pending and (rt.strict_short if strict else not rt.state.pool):
+        await asyncio.wait(pending, timeout=get_settings().wave_wait_s,
+                           return_when=asyncio.FIRST_COMPLETED if strict else asyncio.ALL_COMPLETED)
     async with rt.lock:
         async with session_scope() as s:
             recorded, events = await record(s, sid, user.id, played)
@@ -1049,11 +1212,14 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
         await _profile(rt, user)  # Must follow the event transaction, including external state changes.
         await learn(sid, rt, events)
         st = rt.state
-        if len(st.pool) < POOL_LOW:
+        if not strict and len(st.pool) < POOL_LOW:
             _refill(sid, rt)
         tracks = await _hand_out(sid, rt, {q for q in queued if q in st.out}, excluded=set(queued) if append else frozenset(), append=append)
-        pending = bool(rt.tasks)
-    return Batch(sid, title_of(seed_json), rt.mode, seed_json, tracks, pending, recorded)
+        if strict:
+            rt.strict_short = len(tracks) < BATCH
+            if rt.strict_short:
+                _refill(sid, rt)
+        return _batch(sid, rt, seed_json, tracks, recorded)
 
 
 async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand | None = None, *, excluded: set[str] = frozenset(), append: bool = False) -> list[build.Cand]:
@@ -1075,21 +1241,50 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     # bounded slice, and a session restart must not hand out its earlier positions.
     excluded = excluded | set(st.out) if append else excluded
     preceding = tuple(c.artist for c in st.out.values()) if append else ()
-    tracks = pick(st, rt.profile, rt.mode, await _vectors(rt), queued=queued, first=first,
+    labels = {}
+    policy = st.language_policy
+    candidates = [*st.pool.values(), *st.out.values()]
+    if policy is not None:
+        labeled = candidates if first is None else [*candidates, first]
+        observations = await vocal.observations(rt.user_id, {playback_ref(c) for c in labeled})
+        labels = {c.track.ref: observations.get(playback_ref(c), vocal.UNKNOWN) for c in labeled}
+        rejected = {ref for ref, label in labels.items() if not policy.accepts(label)}
+        excluded |= rejected
+        if first is not None and first.track.ref in rejected:
+            first = None
+    preferences = await _mood_preferences(st.mood, [c for c in candidates if c.track.ref not in excluded]) if st.mood else {}
+    if policy is not None and policy.mode == "auto":
+        preferred = policy.languages[0] if policy.languages else st.language_anchor
+        for ref, label in labels.items():
+            if preferred in label.vocal_languages:
+                preferences[ref] = preferences.get(ref, 0) + vocal.AUTO_BONUS * label.language_confidence
+    started = time.perf_counter()
+    vectors = await _vectors(rt)
+    embedded = time.perf_counter()
+    tracks = pick(st, rt.profile, rt.mode, vectors, queued=queued, first=first,
                   values=values, excluded=excluded, preceding=preceding,
-                  previous_key=next(reversed(st.out.values())).key if append and st.out else None)
+                  previous_key=next(reversed(st.out.values())).key if append and st.out else None,
+                  preferences=preferences)
+    picked = time.perf_counter()
     if not append:
         for ref in list(st.out):
             st.pool[ref] = st.out.pop(ref)
     for c in tracks:
         st.pool.pop(c.track.ref, None)
         st.out[c.track.ref] = c
+    if policy is not None:
+        st.offered_languages = {ref: st.offered_languages[ref] for ref in st.out
+                                if append and ref in st.offered_languages}
+        st.offered_languages.update((c.track.ref, labels[c.track.ref]) for c in tracks)
     await _save(sid, rt)
     try:  # its own transaction after the state's: a failure here never costs the wave its answer or its state
         async with session_scope() as s:
             await save_items(s, sid, rt.user_id, tracks, values)
     except Exception:
         log.exception("wave %s: handed out tracks not recorded", sid)
+    log.debug("wave selection model=%s candidates=%d handed=%d vector_ms=%.2f selection_ms=%.2f sql_ms=%.2f",
+              st.taste_model, len(values), len(tracks), (embedded - started) * 1000,
+              (picked - embedded) * 1000, (time.perf_counter() - picked) * 1000)
     stream = [c.track.ref for c in tracks if not c.nd_song_id and c.track.source != "nd"]
     if stream:
         listen.prefetch(rt.user_id, stream)

@@ -85,12 +85,17 @@ async def events(body: PlayEventsIn, user: User = Depends(current_user),
     r = await plays.record_events(s, user.id, body.events)
     # a catalog track the app played from its precache never asked the stream as a listen: its `start` is one
     # (a track of an economy import is downloaded once listened to)
-    refs = {e.get("ref") for e in body.events if isinstance(e, dict) and e.get("kind") == "start"}
-    if refs := sorted(r for r in refs if isinstance(r, str) and r and not r.startswith("nd:")):
+    refs = set()
+    if r.catalog_starts:
+        start_ids = {event_id for event_id, _ in r.catalog_starts}
+        stored = await s.execute(select(PlayEvent.event_id, PlayEvent.ref).where(
+            PlayEvent.user_id == user.id, PlayEvent.kind == "start", PlayEvent.event_id.in_(start_ids)))
+        refs = {ref for event_id, ref in stored if (event_id, ref) in r.catalog_starts}
+    if refs:
         from app.imports.core import listened
 
         await s.commit()
-        for ref in refs:
+        for ref in sorted(refs):
             await listened(user.id, ref)
     return PlayEventsOut(accepted=r.accepted, duplicates=r.duplicates,
                          rejected=[PlayEventRejected(**x) for x in r.rejected])

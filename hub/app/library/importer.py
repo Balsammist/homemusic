@@ -203,10 +203,10 @@ async def import_file(s: AsyncSession, src: Path, spec: ImportSpec) -> Track:
             added_by=spec.added_by,
         )
 
-        await asyncio.to_thread(
+        track.vocal_language_tags = (await asyncio.to_thread(
             tagger.write_tags, src, tagdata_for(track, album, cover=cover, artists=spec.artists,
                                                 track_total=spec.track_total)
-        )
+        )) or None
 
         ext = src.suffix.lstrip(".").lower() or "mp3"
         name = track_filename(spec.disc_no, spec.track_no, spec.title, ext)

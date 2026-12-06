@@ -96,6 +96,7 @@ async def load_snapshot(session, user_id: int, *, now: datetime) -> TasteSnapsho
     """
     from sqlalchemy import or_, select
 
+    from app.api.schemas import RECOMMENDATION_EVENT_KINDS
     from app.favorites import AliasIndex, aliases
     from app.library.owned import quiet
     from app.models import Album, Dislike, DownloadItem, FavoriteSubject, MixSettings, PlayEvent, Track, User
@@ -110,7 +111,7 @@ async def load_snapshot(session, user_id: int, *, now: datetime) -> TasteSnapsho
     rows = list((await session.execute(select(PlayEvent).where(
         PlayEvent.user_id == user_id, PlayEvent.superseded_scrobble.is_(False), PlayEvent.ts <= now,
         *event_window,
-        PlayEvent.kind.not_in(("progress", "interrupted", "error")),
+        PlayEvent.kind.not_in(("progress", "interrupted", "error", *RECOMMENDATION_EVENT_KINDS)),
         or_(PlayEvent.ts >= calendar_cutoff(now),
             PlayEvent.kind.in_(("like", "unlike", "dislike", "undislike")))))).scalars())
     subjects = [Subject(x.target_type, tuple(x.aliases or ()), x.ref, x.nd_id, x.data or {})

@@ -212,6 +212,27 @@ stays that file).
 | `launch_id`, `launch_origin` | optional, analytics only (INSIGHTS.md 6.5; the taste profile, mixes and waves never read them): `launch_id` 1…64 — the same on every event of one launched list (a new one for every new list or queue; `wave:<session_id>` for a wave), `launch_origin` ≤ 32, `^[a-z][a-z0-9_]*$` — where it was launched (below); an unknown code is stored as sent, a malformed one rejects the event. Clients send them when `/healthz` has `launch_events_v1` |
 | `reverts_event_id` | optional id ≤64 of the exact failed like/unlike decision. A compensation removes that decision, including when delivered first; with `favorite_compensation_chains_v1` it may also retract another compensation, restoring the original decision/date. Only same-user canonical typed targets match. Parallel active retractions all need retraction; unknown targets/cycles are inert. Chains cannot override a newer independent decision |
 
+Clients can send recommendation telemetry when `/healthz` advertises `recommendation_events_v1`. Send
+`exposure` when the recommendation is rendered for the listener, `select` when they explicitly choose a
+track (including from search), `replay` when they explicitly play it again, and `save` after a successful
+save. These track events record observations. Use the usual playback, favorite or playlist APIs for the
+corresponding actions. Exposure, selection, replay and save can carry `device_id` without `playback_id`.
+
+- `request_id`, `offer_id` and `item_id` correlate the response, offer and item. An exposure or any event
+  with an offer or item requires all three. An event can carry a request ID on its own. Hub stores the
+  reported correlation for the authenticated account and leaves exposure unrecorded until a client reports it.
+- Hub snapshots a recording MBID from verified source aliases when possible. A reported Navidrome song needs
+  a verified alias of its own, and conflicting source identities leave the MBID unknown. The event retains
+  the original source identifiers for playback and history.
+- `session_id`, `preset_id`, `preset_revision`, `recommendation_source`, `ranker_version` and `model_version`
+  are optional. Revision is an integer from 1 to 2147483647 and requires a preset ID. IDs and versions start
+  with an ASCII alphanumeric character, contain only ASCII letters, digits and `._:/-`, and have at most
+  64 characters. Source is a lowercase code matching `^[a-z][a-z0-9_]*$` of at most 32 characters.
+- Optional `end_reason` values depend on `kind`. For `skip`, use `next`, `previous` or `selected_other`.
+  For `interrupted`, use `app_closed`, `stopped`, `queue_cleared` or `session_ended`. For `error`, use
+  `network`, `decode`, `unavailable` or `output`. For `finish`, use `natural_end` or `left_after_threshold`.
+  An omitted reason remains unknown. The original timing and checkpoint rules apply to these playback events.
+
 `launch_origin` codes: `mix_page` («Слушать всё» on a mix's page), `mix_page_track` (a tap on a mix's track),
 `mix_card` (▶ of the «Микс дня» card), `nd_playlist` (a Navidrome playlist in the app, «Микс дня» too), `album`,
 `artist`, `playlist`, `liked`, `search`, `queue`, `library` (a tap or «Слушать всё» on that screen), `wave` (a wave's
@@ -301,6 +322,46 @@ session the app makes again after a `404`. The Hub keeps them with the session, 
 A session's row is kept for the history: one not asked for 7 days has its state cleared to a summary (it answered
 `404` after 24 h anyway); what it handed out stays in `wave_items` (MIXES.md 7.1).
 
+### Vocal language
+
+`wave_language_v1` in `/healthz` indicates support for optional `language_policy` on `/api/wave/start`.
+The session retains this policy for every refill, including after a Hub restart.
+
+| Policy | Effect |
+|---|---|
+| `{"mode":"any"}` | All vocal languages. |
+| `{"mode":"auto"}` | Soft preference for the known language of a single-language track explicitly used to start the wave. |
+| `{"mode":"auto","languages":["ru"]}` | Prefer one explicitly selected language. Any track remains eligible. |
+| `{"mode":"strict","languages":["ru"]}` | Admit only tracks with a known vocal language in the requested list. Set `allow_mixed` to admit tracks whose known languages are all in the list. `allow_instrumental` and `allow_unknown` are independent opt-ins. |
+
+Strict mode also looks for eligible local recordings with language tags or account-specific corrections.
+An incompatible explicit first track in strict mode returns HTTP `409` with `detail: "language_seed_mismatch"`.
+If strict candidates are exhausted the batch may be partial or empty and returns
+`deficit: "language_candidates_exhausted"`. `pending: true` means sources are still running.
+Opt-in responses echo `language_policy`. Each track has `vocal_language` (status, list, confidence, source and
+feature version). Strict batches also include `vocal_language_ref` for playback. It can identify a Navidrome song
+when the queue item's catalog reference is different. Queue item identity and events use `ref`.
+
+`wave_composition_v1` adds explicit soft language preference and two optional fields to the start body.
+`seed_as_anchor: true` requires a track seed and uses it to select similar tracks while omitting it from
+the queue. The anchor can have a different language than the strict policy. `mood` accepts `calm` or
+`energetic` and changes ranking when recognized library genres or cached tags for the verified recording
+provide a signal. Candidates with missing or contradictory mood metadata receive a neutral score.
+The response echoes `mood`, and both settings persist for subsequent batches.
+
+`GET /api/wave/vocal-language?ref=...` returns the observation for a playback ref.
+`PUT` to the same URL accepts `{"status":"vocal","vocal_languages":["ru"]}` or a status of
+`instrumental` or `unknown` with an empty list. `DELETE` removes the account's correction.
+Manual labels take precedence over language tags captured from exact imported Navidrome entries.
+Corrections affect newly selected tracks. A batch that appends keeps tracks already offered to the client.
+
+The background worker checks local files linked to public catalog IDs using ISRC, artist, title and duration.
+It looks up the public recording's original lyrics through LRCLIB and caches the language observation.
+It stores the result, source and confidence with an expiry. A close release match or agreement between
+matching search entries can qualify for strict mode. A weaker match can influence soft language ranking.
+MusicBrainz work language for a verified recording is also a soft signal. The worker keeps song texts
+in memory for detection and submits no local paths, account identifiers or listening history.
+
 `seed.ref` also accepts `file:<provider>:<id>` from the Files search. The Hub reads the candidate it remembered
 when returning search results; arbitrary URLs or unknown/expired file refs are rejected with `404`
 «Файл не найден: повторите поиск». The exact file is `tracks[0]` (`source: "file"`, `generator: "seed"`), with
@@ -335,6 +396,21 @@ down in this session and so does what sounds like the track (the embedder's vect
 YouTube Music radio joins the pool (`session_radio`), what sounds like it goes up; `finish` of a track the library
 lacks — a quiet download (`query_json.wave`: not shown in «Загрузки», as a mix's). «Не нравится» set anywhere
 (`/api/dislikes`) counts at the next call. A ♥ downloads the track the usual way (the client's ♥ download).
+
+### Recording metadata backfill
+
+The Hub keeps verified MusicBrainz recording identity separately from a playable source ref. Catalog and
+Navidrome aliases require a single MusicBrainz recording returned for the ISRC plus compatible credit, title,
+version and duration. An ambiguous ISRC or a conflicting alias is excluded from identity resolution.
+MusicBrainz work languages are stored as evidence about lyrics. Strict vocal-language admission still uses
+the observations described above.
+
+`python -m app.catalog.enrich --database /path/to/hub.sqlite3 --input batch.jsonl --limit 100` runs an explicit
+enrichment batch against an existing migrated database. Use one `CatalogTrack` JSON object per line, with
+public references or public ISRCs. To walk the local catalogue by ISRC, use `--local-library` and resume with
+`--after` and the reported `next_after`. `--lastfm` requests recording-level tags by verified public MBID.
+Output contains outcome counts. A nonzero exit status indicates a provider failure or incomplete features.
+Retry a failed batch with the original cursor or file so all rows are reconsidered.
 
 ## «Умное перемешивание» (MIXES.md 8)
 A playlist or «Понравившиеся» in the shuffle with recommendations "in the mood of the list" between its songs (Spotify's

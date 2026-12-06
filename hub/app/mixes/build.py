@@ -351,13 +351,13 @@ async def cold_seeds(p: Profile, n: int) -> list[TasteTrack]:
 # --- candidates ---------------------------------------------------------------------------------------------------
 
 
-def merge(results: list[GenResult]) -> dict[str, Cand]:
-    """One candidate per song (the same song from several generators adds up)."""
+def merge(results: list[GenResult], *, exact_refs: bool = False) -> dict[str, Cand]:
+    """Combine source positions by song, or by exact catalog ref when versions matter."""
     out: dict[str, Cand] = {}
     by_fp: dict[str, str] = {}
     for r in results:
         for pos, t in enumerate(r.tracks):
-            fp = fingerprint(t.artist, t.title)
+            fp = t.ref if exact_refs else fingerprint(t.artist, t.title)
             key = by_fp.get(fp) or t.ref
             c = out.get(key)
             if c is None:

@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from app.catalog.models import CatalogAlbum, CatalogArtist, CatalogTrack
+from app.mixes.vocal import LanguagePolicy, VocalObservation
 from app.providers.base import Candidate
 
 # --- auth ------------------------------------------------------------------------------
@@ -758,14 +759,24 @@ class HealthOut(BaseModel):
     # id of the PWA build the Hub serves (index.html <meta name="hm-build">); pages compare it with their own
     web_build: str | None = None
     capabilities: list[str] = ["typed_favorites_v1", "favorite_compensation_chains_v1", "catalog_favorite_download_v1",
-                               "listening_checkpoints_v1", "launch_events_v1", "wave_origin_v1", "smart_shuffle_v1"]
+                               "listening_checkpoints_v1", "launch_events_v1", "wave_origin_v1", "smart_shuffle_v1",
+                               "wave_language_v1", "wave_composition_v1", "recommendation_events_v1"]
 
 
 # --- listening data (MIXES.md 3.2) -------------------------------------------------------------------------------
 
-PlayKind = Literal["start", "progress", "interrupted", "error", "skip", "finish", "like", "unlike", "dislike", "undislike"]
+PlayKind = Literal["start", "progress", "interrupted", "error", "skip", "finish", "like", "unlike", "dislike",
+                   "undislike", "exposure", "select", "replay", "save"]
+RECOMMENDATION_EVENT_KINDS = ("exposure", "select", "replay", "save")
 # where in the interface a wave or a list was launched (INSIGHTS.md 6.3, 6.5): a code, unknown ones are kept as sent
 ORIGIN_PATTERN = r"^[a-z][a-z0-9_]*$"
+AttributionToken = Annotated[str, StringConstraints(max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")]
+END_REASONS = {
+    "skip": ("next", "previous", "selected_other"),
+    "interrupted": ("app_closed", "stopped", "queue_cleared", "session_ended"),
+    "error": ("network", "decode", "unavailable", "output"),
+    "finish": ("natural_end", "left_after_threshold"),
+}
 
 
 class ListeningArtist(BaseModel):
@@ -809,13 +820,24 @@ class PlayEventIn(FavoriteTarget):
     # for a wave) and where it was launched (`mix_page`, `album`...)
     launch_id: str | None = Field(default=None, min_length=1, max_length=64)
     launch_origin: str | None = Field(default=None, max_length=32, pattern=ORIGIN_PATTERN)
+    request_id: AttributionToken | None = None
+    offer_id: AttributionToken | None = None
+    item_id: AttributionToken | None = None
+    session_id: AttributionToken | None = None
+    preset_id: AttributionToken | None = None
+    preset_revision: int | None = Field(default=None, strict=True, ge=1, le=2147483647)
+    recommendation_source: str | None = Field(default=None, max_length=32, pattern=ORIGIN_PATTERN)
+    ranker_version: AttributionToken | None = None
+    model_version: AttributionToken | None = None
+    end_reason: str | None = Field(default=None, max_length=32)
 
     @model_validator(mode="after")
     def _names_a_track(self) -> PlayEventIn:
         playback_kinds = ("start", "progress", "interrupted", "error", "skip", "finish")
-        if self.target_type != "track" and self.kind in playback_kinds:
-            raise ValueError("playback events require a track")
-        if (self.playback_id is None) != (self.device_id is None):
+        if self.target_type != "track" and self.kind in (*playback_kinds, *RECOMMENDATION_EVENT_KINDS):
+            raise ValueError("playback and recommendation events require a track")
+        standalone_device = self.kind in RECOMMENDATION_EVENT_KINDS and self.playback_id is None
+        if not standalone_device and (self.playback_id is None) != (self.device_id is None):
             raise ValueError("playback_id and device_id must be provided together")
         if self.kind in ("progress", "interrupted", "error") and (not self.playback_id or self.listened_ms is None):
             raise ValueError("checkpoint requires playback_id, device_id and listened_ms")
@@ -827,6 +849,13 @@ class PlayEventIn(FavoriteTarget):
             raise ValueError("dislikes support tracks and artists")
         if self.reverts_event_id and (self.kind not in ("like", "unlike") or self.reverts_event_id == self.event_id):
             raise ValueError("only another favorite decision can be reverted")
+        if (self.kind == "exposure" or self.offer_id is not None or self.item_id is not None) and not (
+                self.request_id and self.offer_id and self.item_id):
+            raise ValueError("exposure and offer attribution require request_id, offer_id and item_id")
+        if self.preset_revision is not None and self.preset_id is None:
+            raise ValueError("preset_revision requires preset_id")
+        if self.end_reason is not None and self.end_reason not in END_REASONS.get(self.kind, ()):
+            raise ValueError(f"end_reason is invalid for {self.kind}")
         return self
 
 
@@ -964,6 +993,9 @@ class WaveSeedIn(BaseModel):
         return self
 
 
+WaveMood = Literal["calm", "energetic"]
+
+
 class WaveStartIn(BaseModel):
     seed: WaveSeedIn | None = None  # none: the user's own wave, from the taste profile
     mode: MixMode | None = None  # the familiar share, as a mix's; none — the user's mix mode
@@ -972,6 +1004,16 @@ class WaveStartIn(BaseModel):
     origin: str | None = Field(default=None, max_length=32, pattern=ORIGIN_PATTERN)
     client: str | None = Field(default=None, min_length=1, max_length=32)
     restart_of: str | None = Field(default=None, max_length=32)
+    language_policy: LanguagePolicy | None = None
+    mood: WaveMood | None = None
+    seed_as_anchor: bool = False
+
+    @model_validator(mode="after")
+    def _validate_anchor(self) -> WaveStartIn:
+        seed = self.seed
+        if self.seed_as_anchor and (seed is None or seed.by_artist or not (seed.ref or seed.nd_song_id)):
+            raise ValueError("seed_as_anchor requires a track seed")
+        return self
 
 
 class WaveNextIn(BaseModel):
@@ -991,6 +1033,8 @@ class WaveTrackOut(TrackOut):
     generator_title: str
     familiar: bool
     sim: float | None = None
+    vocal_language: VocalObservation | None = None
+    vocal_language_ref: str | None = None
 
 
 class WaveOut(BaseModel):
@@ -1001,6 +1045,9 @@ class WaveOut(BaseModel):
     tracks: list[WaveTrackOut] = []  # the next ones (up to 5): they replace the client's `queued`
     pending: bool = False  # sources still answer: the pool grows (an empty `tracks` — ask again in a few seconds)
     recorded: PlayEventsOut | None = None  # what became of `played` (next only)
+    language_policy: LanguagePolicy | None = None
+    mood: WaveMood | None = None
+    deficit: Literal["language_candidates_exhausted"] | None = None
 
 
 # --- smart shuffle (MIXES.md 8) ------------------------------------------------------------------------------------

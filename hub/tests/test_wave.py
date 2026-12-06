@@ -187,6 +187,26 @@ async def test_typed_subject_and_compensation_do_not_alias_a_track_in_v1_session
     assert not rt.state.pos and not rt.state.radios and not rt.state.played
 
 
+@pytest.mark.parametrize("model", ["v1", "v2"])
+async def test_observation_events_do_not_enter_legacy_wave_learning(model):
+    from app.mixes.taste_math import V2Profile
+    from app.models import utcnow
+
+    p = V2Profile(user_id=1, now=NOW) if model == "v2" else profile()
+    rt = wave.Runtime(user_id=1, mode="normal", state=wave.State(taste_model=model), profile=p)
+    rt.state.out["dz:1"] = cand(1)
+    reports = [event(kind, "dz:1") for kind in ("exposure", "select", "replay", "save")]
+    for report in reports:
+        report.user_id, report.event_id = 1, report.kind
+        report.ts = report.received_at = utcnow()
+
+    await wave.learn("s", rt, reports)
+
+    assert list(rt.state.out) == ["dz:1"]
+    assert not rt.state.played and not rt.state.signals and not rt.state.seen
+    assert not rt.state.pos and not rt.state.neg
+
+
 async def test_events_start_tracks_and_early_skips_count(monkeypatch: pytest.MonkeyPatch) -> None:
     radios: list[str] = []
 

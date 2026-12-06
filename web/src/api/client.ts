@@ -68,6 +68,8 @@ import type {
   SmartNextIn,
   SmartOut,
   SmartStartIn,
+  VocalLabel,
+  VocalObservation,
   WaveNextIn,
   WaveOut,
   WaveStartIn,
@@ -325,6 +327,11 @@ export const api = {
     request<SmartAddOut>('POST', `/api/smart-shuffle/${encodeURIComponent(id)}/add`, { json: body }),
   waveStart: (body: WaveStartIn) => request<WaveOut>('POST', '/api/wave/start', { json: body }),
   waveNext: (id: string, body: WaveNextIn) => request<WaveOut>('POST', `/api/wave/${encodeURIComponent(id)}/next`, { json: body }),
+  vocalLanguage: (ref: string, signal?: AbortSignal) =>
+    request<VocalObservation>('GET', withQuery('/api/wave/vocal-language', { ref }), { signal }),
+  setVocalLanguage: (ref: string, body: VocalLabel) =>
+    request<VocalObservation>('PUT', withQuery('/api/wave/vocal-language', { ref }), { json: body }),
+  resetVocalLanguage: (ref: string) => request<void>('DELETE', withQuery('/api/wave/vocal-language', { ref })),
 
   // uploads
   uploads: (status = 'uploaded', signal?: AbortSignal) =>

@@ -25,6 +25,7 @@ dependencies = [
     "openai==3.35.1",
     "sse-starlette>=2.2.1",
     "unidecode>=1.4.0",
+    "langdetect==1.0.9",
 ]
 
 [dependency-groups]

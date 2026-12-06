@@ -25,6 +25,8 @@ import { listeningAccount, newEventId, newLaunch, playEvent, routeContext, type 
 
 export interface ListenTrack {
   ref: string;
+  /** Playback source selected by the wave. Keep `ref` as the queue and event identity. */
+  playback_ref?: string;
   /** the library song, when the track is one: the Hub knows a playlist's song by this id (`idOf`) */
   nd_song_id?: string | null;
   /** a recommendation of the smart shuffle (`lib/smartShuffle.ts`): ✨ in the player and the queue; `label` — «Рекомендация
@@ -359,6 +361,7 @@ function play(a: HTMLAudioElement) {
 /** `auto`: reached by the previous track ending; a track that can't be played is then skipped. */
 function start(queue: readonly ListenTrack[], index: number, auto = false, position = 0, autoplay = true) {
   const track = queue[index];
+  const playbackRef = track.playback_ref ?? track.ref;
   const a = el();
   reportEnd();
   // a recommendation of the smart shuffle reports under its session, the playlist's own songs under their list
@@ -368,14 +371,14 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   resolving = ctl;
   pendingSeek = position;
   set({ track, queue, index, context: listContext, phase: autoplay ? 'resolving' : 'paused', info: null, error: null, position, duration: track.duration_s ?? 0 });
-  a.src = listenStreamUrl(track.ref);
+  a.src = listenStreamUrl(playbackRef);
   if (autoplay) play(a);
   else a.load();
   mediaSession(track);
   // the prefetch of this very track (it was next) is the request to wait for: don't abort it
-  if (prefetching?.ref !== track.ref) prefetching?.ctl.abort();
+  if (prefetching?.ref !== playbackRef) prefetching?.ctl.abort();
   prefetching = null;
-  api.listen(track.ref, ctl.signal).then(
+  api.listen(playbackRef, ctl.signal).then(
     (info) => {
       if (resolving !== ctl) return;
       set({ info, duration: info.kind === 'preview' ? (info.duration_s ?? 30) : state.duration });
@@ -395,11 +398,13 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
  * open: once sound plays, the source shown is asked for again (the Hub has it in memory). */
 let refreshed: string | null = null;
 function refreshInfo() {
-  const ref = state.track?.ref;
-  if (!ref || refreshed === ref || state.info?.kind !== 'full') return;
+  const track = state.track;
+  if (!track || state.info?.kind !== 'full') return;
+  const ref = track.playback_ref ?? track.ref;
+  if (refreshed === ref) return;
   refreshed = ref;
   api.listen(ref).then(
-    (info) => state.track?.ref === ref && set({ info }),
+    (info) => state.track === track && set({ info }),
     () => {},
   );
 }
@@ -407,11 +412,14 @@ function refreshInfo() {
 /** Asks the Hub to pick the next track's file now (it remembers the pick), so it starts at once. */
 function prefetchNext() {
   const nextTrack = state.queue[state.index + 1] ?? (state.repeat === 'all' && !onWave() ? state.queue[0] : undefined);
-  if (!nextTrack || prefetching?.ref === nextTrack.ref) return;
+  const ref = nextTrack?.playback_ref ?? nextTrack?.ref;
+  if (prefetching?.ref === ref) return;
   prefetching?.ctl.abort();
+  prefetching = null;
+  if (!ref) return;
   const ctl = new AbortController();
-  prefetching = { ref: nextTrack.ref, ctl };
-  api.listen(nextTrack.ref, ctl.signal).catch(() => {
+  prefetching = { ref, ctl };
+  api.listen(ref, ctl.signal).catch(() => {
     /* the track itself will show the error when it is reached */
   });
 }

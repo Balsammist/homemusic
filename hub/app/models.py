@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -32,6 +32,16 @@ class User(Base):
     email: Mapped[str | None] = mapped_column(String(320), unique=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime)
     recommendations_since: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class VocalLanguageOverride(Base):
+    __tablename__ = "vocal_language_overrides"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    ref: Mapped[str] = mapped_column(String(128), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16))
+    languages: Mapped[list[str]] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class SearchHistory(Base):
@@ -145,6 +155,7 @@ class Track(Base):
     year: Mapped[int | None] = mapped_column(Integer)
     genre: Mapped[str | None] = mapped_column(String(128))
     duration_s: Mapped[int | None] = mapped_column(Integer)
+    vocal_language_tags: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
     bitrate_kbps: Mapped[int | None] = mapped_column(Integer)
     codec: Mapped[str | None] = mapped_column(String(16))
     isrc: Mapped[str | None] = mapped_column(String(16), index=True)
@@ -158,6 +169,30 @@ class Track(Base):
     fingerprint: Mapped[str] = mapped_column(String(1024))  # normalized "artist|title"
     warnings: Mapped[list[Any]] = mapped_column(JSON, default=list)
     added_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+
+class Recording(Base):
+    __tablename__ = "recordings"
+
+    mbid: Mapped[str] = mapped_column(String(36), primary_key=True)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class RecordingSource(Base):
+    __tablename__ = "recording_sources"
+
+    ref: Mapped[str] = mapped_column(String(128), primary_key=True)
+    mbid: Mapped[str | None] = mapped_column(ForeignKey("recordings.mbid", ondelete="CASCADE"), index=True)
+    evidence: Mapped[str] = mapped_column(String(16))
+    evidence_isrc: Mapped[str | None] = mapped_column(String(12))
+
+
+class RecordingISRC(Base):
+    __tablename__ = "recording_isrcs"
+
+    isrc: Mapped[str] = mapped_column(String(12), primary_key=True)
+    mbid: Mapped[str] = mapped_column(ForeignKey("recordings.mbid", ondelete="CASCADE"), primary_key=True, index=True)
 
 
 class CatalogCache(Base):
@@ -365,8 +400,7 @@ class SourceMap(Base):
 
 
 class PlayEvent(Base):
-    """One listening event of a user (MIXES.md 3.2): start/skip/finish of a track, ♥, «Не нравится». From the app,
-    the PWA's own player, or Navidrome's scrobble history (`client` "navidrome")."""
+    """Playback, favorite decisions and explicitly reported recommendation interactions for one account."""
 
     __tablename__ = "play_events"
     __table_args__ = (
@@ -376,13 +410,15 @@ class PlayEvent(Base):
         Index("ix_play_events_user_target_ts", "user_id", "target_type", "ts", "id"),
         Index("ix_play_events_playback", "user_id", "device_id", "playback_id"),
         Index("ix_play_events_user_launch", "user_id", "launch_id"),
+        Index("ix_play_events_user_offer_item", "user_id", "offer_id", "item_id",
+              sqlite_where=text("offer_id IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     event_id: Mapped[str] = mapped_column(String(64))  # the client's id: a resent event is not stored twice
     ts: Mapped[datetime] = mapped_column(DateTime)  # UTC
-    kind: Mapped[str] = mapped_column(String(16))  # start/skip/finish/like/unlike/dislike/undislike
+    kind: Mapped[str] = mapped_column(String(16))
     ref: Mapped[str | None] = mapped_column(String(64))  # catalog track
     nd_song_id: Mapped[str | None] = mapped_column(String(64))  # Navidrome song
     target_type: Mapped[str] = mapped_column(String(16), default="track", server_default="track")
@@ -405,6 +441,17 @@ class PlayEvent(Base):
     # `launch_origin` — where it was launched. The taste profile never reads them.
     launch_id: Mapped[str | None] = mapped_column(String(64))
     launch_origin: Mapped[str | None] = mapped_column(String(32))
+    request_id: Mapped[str | None] = mapped_column(String(64))
+    offer_id: Mapped[str | None] = mapped_column(String(64))
+    item_id: Mapped[str | None] = mapped_column(String(64))
+    session_id: Mapped[str | None] = mapped_column(String(64))
+    preset_id: Mapped[str | None] = mapped_column(String(64))
+    preset_revision: Mapped[int | None] = mapped_column(Integer)
+    recommendation_source: Mapped[str | None] = mapped_column(String(32))
+    ranker_version: Mapped[str | None] = mapped_column(String(64))
+    model_version: Mapped[str | None] = mapped_column(String(64))
+    end_reason: Mapped[str | None] = mapped_column(String(32))
+    recording_mbid: Mapped[str | None] = mapped_column(String(36))
 
 
 class FavoriteSubject(Base):

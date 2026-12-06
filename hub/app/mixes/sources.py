@@ -209,6 +209,16 @@ async def lastfm_artist_tags(artist: str, limit: int = 5) -> list[str]:
     return await cached(f"mix:lfm_artist_tags:{_key(artist)}", TTL_S, produce) or []
 
 
+async def lastfm_recording_tags(mbid: str) -> list[dict[str, Any]]:
+    """Recording-level tags queried by public MBID, without fuzzy title correction."""
+    async def produce() -> list[dict[str, Any]]:
+        body = await _lastfm("track.getTopTags", mbid=mbid, autocorrect=0)
+        return [tag for tag in _as_list((body.get("toptags") or {}).get("tag"))
+                if isinstance(tag, dict) and isinstance(tag.get("name"), str) and tag["name"].strip()][:50]
+
+    return await cached(f"mix:lfm_mbid_tags:{mbid}", TTL_S, produce) or []
+
+
 # --- Yandex Music ------------------------------------------------------------------------------------------------
 
 

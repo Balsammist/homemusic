@@ -249,6 +249,7 @@ impl Settings {
                 saved[*id]
                     .as_str()
                     .and_then(gtk::accelerator_parse)
+                    .map(|(key, mods)| normalize(key, mods))
                     .filter(|binding| allowed(*binding))
                     .unwrap_or(fallback)
             })
@@ -1986,7 +1987,7 @@ impl Ui {
 
     fn shortcut_settings(self: &Rc<Self>, page: &gtk::Box) {
         let help = label(
-            "Выберите поле и нажмите новое сочетание. Tab перемещает фокус, Enter активирует кнопку.",
+            "Активируйте кнопку сочетания и нажмите клавишу или сочетание. Щёлкните вне кнопки, чтобы отменить запись.",
             "muted",
         );
         help.set_wrap(true);
@@ -1997,43 +1998,42 @@ impl Ui {
             .iter()
             .zip(self.settings.shortcuts.borrow().iter().copied())
         {
-            let input = gtk::Entry::new();
+            let input = button(&gtk::accelerator_get_label(key, mods), None, "tonal shortcut-editor");
             input.set_widget_name(&format!("shortcut-{id}"));
-            input.set_editable(false);
-            input.set_width_chars(13);
-            input.set_text(&gtk::accelerator_get_label(key, mods));
+            input.set_width_request(140);
             let draft = Rc::new(Cell::new((key, mods)));
-            let keys = gtk::EventControllerKey::new();
+            let recording = Rc::new(Cell::new(false));
+            let active = recording.clone();
+            input.connect_clicked(move |input| {
+                active.set(true);
+                input.set_label("Нажмите клавишу…");
+            });
+            let focus = gtk::EventControllerFocus::new();
+            let active = recording.clone();
             let value = draft.clone();
             let field = input.downgrade();
-            let u = Rc::downgrade(self);
-            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-            keys.connect_key_pressed(move |_, key, _, mods| {
-                let binding = normalize(key, mods);
-                if matches!(
-                    key,
-                    gdk::Key::Tab
-                        | gdk::Key::ISO_Left_Tab
-                        | gdk::Key::Return
-                        | gdk::Key::KP_Enter
-                        | gdk::Key::Escape
-                ) {
-                    return glib::Propagation::Proceed;
+            focus.connect_leave(move |_| {
+                if active.replace(false) && let Some(field) = field.upgrade() {
+                    let (key, mods) = value.get();
+                    field.set_label(&gtk::accelerator_get_label(key, mods));
                 }
-                if allowed(binding) {
+            });
+            input.add_controller(focus);
+            let value = draft.clone();
+            let field = input.downgrade();
+            let active = recording.clone();
+            watch_bindings(
+                &input,
+                move |_| active.get(),
+                move |binding| {
+                    recording.set(false);
                     value.set(binding);
                     if let Some(field) = field.upgrade() {
-                        field.set_text(&gtk::accelerator_get_label(binding.0, binding.1));
+                        field.set_label(&gtk::accelerator_get_label(binding.0, binding.1));
                     }
-                } else if let Some(u) = u.upgrade() {
-                    u.notice(
-                        "Нажмите сочетание с Ctrl, Alt или Shift либо функциональную клавишу",
-                        true,
-                    );
-                }
-                glib::Propagation::Stop
-            });
-            input.add_controller(keys);
+                    glib::Propagation::Stop
+                },
+            );
             keyboard.append(&row(title, "", &input));
             entries.push(draft);
         }
@@ -2254,64 +2254,61 @@ impl Ui {
         });
     }
 
-    pub(super) fn install_space_shortcut(self: &Rc<Self>, window: &impl IsA<gtk::Window>) {
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    pub(super) fn install_shortcuts(self: &Rc<Self>, window: &impl IsA<gtk::Window>) {
+        let is_main = window.as_ref() == self.window.upcast_ref::<gtk::Window>();
+        let target = window.as_ref().downgrade();
+        let target_window = target.clone();
         let ui = Rc::downgrade(self);
-        keys.connect_key_pressed(move |controller, key, _, mods| {
-            let Some(ui) = ui.upgrade() else { return glib::Propagation::Proceed };
-            if key == gdk::Key::space {
-                let focus = controller.widget().and_downcast::<gtk::Window>()
-                    .and_then(|window| gtk::prelude::RootExt::focus(&window));
-                if focus.as_ref().is_some_and(|widget| {
-                    widget.is::<gtk::Editable>() || widget.is::<gtk::TextView>()
-                        || widget.is_ancestor(&ui.taste.widget)
-                }) {
-                    return glib::Propagation::Proceed;
-                }
-                let play_binding = ui.settings.shortcuts.borrow().iter().zip(SHORTCUTS)
-                    .any(|(binding, (action, ..))| matches!(action, Shortcut::Play) && *binding == normalize(key, mods));
-                if play_binding {
-                    ui.toggle_play();
-                    return glib::Propagation::Stop;
-                }
-                if normalize(key, mods).1.is_empty() && focus.as_ref().is_some_and(in_player_preview) {
-                    return glib::Propagation::Stop;
-                }
-            }
-            glib::Propagation::Proceed
-        });
-        window.as_ref().add_controller(keys);
+        let weak = ui.clone();
+        watch_bindings(
+            window.as_ref(),
+            move |_| {
+                let (Some(window), Some(ui)) = (target.upgrade(), weak.upgrade()) else {
+                    return false;
+                };
+                !gtk::prelude::RootExt::focus(&window).is_some_and(|focus| {
+                    focus.is::<gtk::Editable>()
+                        || focus.is::<gtk::TextView>()
+                        || focus.has_css_class("shortcut-editor")
+                        || focus == *ui.search.upcast_ref::<gtk::Widget>()
+                        || focus.is_ancestor(&ui.search)
+                        || focus.is_ancestor(&ui.taste.widget)
+                })
+            },
+            move |binding| {
+                ui.upgrade().map_or(glib::Propagation::Proceed, |ui| {
+                    let preview = target_window.upgrade()
+                        .and_then(|window| gtk::prelude::RootExt::focus(&window))
+                        .is_some_and(|focus| in_player_preview(&focus));
+                    let action = ui.handle_shortcut(binding, is_main && !preview && !viewer::inline_active());
+                    if preview && binding == (gdk::Key::space, gdk::ModifierType::empty()) {
+                        glib::Propagation::Stop
+                    } else {
+                        action
+                    }
+                })
+            },
+        );
     }
 
-    pub(super) fn handle_shortcut(
+    fn handle_shortcut(
         self: &Rc<Self>,
-        key: gdk::Key,
-        mods: gdk::ModifierType,
+        binding: Binding,
+        main_page: bool,
     ) -> glib::Propagation {
-        let focus = gtk::prelude::RootExt::focus(&self.window);
-        if focus.as_ref().is_some_and(|focus| {
-            focus.is::<gtk::Editable>()
-                || focus.is::<gtk::TextView>()
-                || focus.is_ancestor(&self.search)
-                || focus == &self.search.clone().upcast::<gtk::Widget>()
-                || in_player_preview(focus)
-                || (key == gdk::Key::space
-                    && (focus.is::<gtk::Button>() || focus.is::<gtk::Switch>()))
-        }) {
-            return glib::Propagation::Proceed;
-        }
-        let binding = normalize(key, mods);
         let action = self
             .settings
             .shortcuts
             .borrow()
             .iter()
             .position(|candidate| *candidate == binding);
-        let Some(action) = action else {
+        let Some(action) = action.map(|index| SHORTCUTS[index].0) else {
             return glib::Propagation::Proceed;
         };
-        match SHORTCUTS[action].0 {
+        if !main_page && !matches!(action, Shortcut::Play) {
+            return glib::Propagation::Proceed;
+        }
+        match action {
             Shortcut::Search => {
                 self.search.grab_focus();
             }
@@ -2734,25 +2731,58 @@ fn in_player_preview(widget: &gtk::Widget) -> bool {
 }
 
 fn normalize(key: gdk::Key, mods: gdk::ModifierType) -> Binding {
-    (
-        key.to_lower(),
-        mods & gtk::accelerator_get_default_mod_mask(),
-    )
+    let mods = mods & gtk::accelerator_get_default_mod_mask();
+    if key == gdk::Key::ISO_Left_Tab {
+        return (gdk::Key::Tab, mods | gdk::ModifierType::SHIFT_MASK);
+    }
+    (key.to_lower(), mods)
 }
 
-fn allowed((key, mods): Binding) -> bool {
-    if matches!(
-        key,
-        gdk::Key::Tab
-            | gdk::Key::ISO_Left_Tab
-            | gdk::Key::Return
-            | gdk::Key::KP_Enter
-            | gdk::Key::Escape
-    ) {
-        return false;
-    }
-    (key == gdk::Key::space || (gdk::Key::F1..=gdk::Key::F12).contains(&key) || !mods.is_empty())
-        && gtk::accelerator_valid(key, mods)
+fn allowed((key, _): Binding) -> bool {
+    key != gdk::Key::VoidSymbol && key.name().is_some()
+}
+
+fn watch_bindings(
+    widget: &impl IsA<gtk::Widget>,
+    enabled: impl Fn(Binding) -> bool + 'static,
+    activate: impl Fn(Binding) -> glib::Propagation + 'static,
+) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let enabled = Rc::new(enabled);
+    let activate = Rc::new(activate);
+    let modifier = Rc::new(Cell::new(None));
+    let pressed = modifier.clone();
+    let can_press = enabled.clone();
+    let activate_pressed = activate.clone();
+    keys.connect_key_pressed(move |controller, key, _, mods| {
+        pressed.set(None);
+        let binding = normalize(key, mods);
+        if !can_press(binding) || !allowed(binding) {
+            return glib::Propagation::Proceed;
+        }
+        if controller
+            .current_event()
+            .and_then(|event| event.downcast::<gdk::KeyEvent>().ok())
+            .is_some_and(|event| event.is_modifier())
+        {
+            // Wait for release so a modifier can be assigned alone or held as part of a chord.
+            pressed.set(Some(binding));
+            return glib::Propagation::Proceed;
+        }
+        activate_pressed(binding)
+    });
+    keys.connect_key_released(move |_, key, _, _| {
+        if let Some(binding) = modifier.get()
+            && binding.0 == key.to_lower()
+        {
+            modifier.set(None);
+            if enabled(binding) {
+                activate(binding);
+            }
+        }
+    });
+    widget.add_controller(keys);
 }
 
 fn bindings_conflict(bindings: &[Binding]) -> bool {

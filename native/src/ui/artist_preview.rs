@@ -3,12 +3,14 @@ use super::*;
 pub(super) struct ArtistCard {
     pub widget: gtk::Overlay,
     pub button: gtk::Button,
-    pub name: gtk::Button,
+    pub open: gtk::Button,
     picture: gtk::Picture,
     name_label: gtk::Label,
     description: gtk::Label,
     statistics: gtk::Label,
-    request: RefCell<String>,
+    identity: RefCell<Option<(String, Option<String>)>>,
+    generation: Cell<u64>,
+    requested: Cell<bool>,
 }
 
 impl ArtistCard {
@@ -16,131 +18,164 @@ impl ArtistCard {
         let button = gtk::Button::new();
         button.add_css_class("now-artist-about");
         button.set_halign(gtk::Align::Start);
+        button.set_valign(gtk::Align::Start);
+        button.set_margin_start(16);
+        button.set_margin_top(12);
         button.set_widget_name("now-artist-about");
-        set_action_label(&button, "Об исполнителе");
+        button.set_cursor_from_name(Some("pointer"));
         let body = gtk::Overlay::new();
         body.set_overflow(gtk::Overflow::Hidden);
         body.add_css_class("now-artist-card");
         body.set_widget_name("now-artist-card");
+        let open = gtk::Button::new();
+        open.add_css_class("now-artist-open");
+        open.set_widget_name("now-artist-open");
+        open.set_cursor_from_name(Some("pointer"));
+        let artwork = gtk::Overlay::new();
+        open.set_child(Some(&artwork));
+        body.set_child(Some(&open));
         let picture = gtk::Picture::new();
+        picture.set_widget_name("now-artist-picture");
         picture.set_content_fit(gtk::ContentFit::Cover);
         picture.set_can_shrink(true);
         picture.set_size_request(176, 176);
         picture.set_can_target(false);
-        body.set_child(Some(&picture));
+        artwork.set_child(Some(&picture));
         let copy = vbox(5);
         copy.add_css_class("now-artist-card-text");
         copy.set_valign(gtk::Align::Fill);
         let title = hbox(8);
         title.append(&symbol("avatar-default-symbolic"));
-        title.append(&label("Об исполнителе", ""));
+        title.append(&label("Об исполнителе", "now-artist-about-title"));
         button.set_child(Some(&title));
-        copy.append(&button);
         let spacer = vbox(0);
+        spacer.set_height_request(24);
         spacer.set_vexpand(true);
         copy.append(&spacer);
-        let name = gtk::Button::new();
-        name.add_css_class("now-artist-name");
-        name.set_widget_name("now-artist-name");
-        name.set_halign(gtk::Align::Start);
-        let name_label = label("", "track-title");
+        let name_label = label("", "now-artist-name");
+        name_label.set_widget_name("now-artist-name");
         name_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        name.set_child(Some(&name_label));
-        copy.append(&name);
+        copy.append(&name_label);
         let statistics = label("", "");
         statistics.set_visible(false);
         statistics.set_ellipsize(gtk::pango::EllipsizeMode::End);
         copy.append(&statistics);
         let description = label("", "");
+        description.set_widget_name("now-artist-description");
         description.set_wrap(true);
         description.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         description.set_lines(2);
         description.set_ellipsize(gtk::pango::EllipsizeMode::End);
         description.set_visible(false);
         copy.append(&description);
-        body.add_overlay(&copy);
+        artwork.add_overlay(&copy);
+        artwork.set_measure_overlay(&copy, true);
+        body.add_overlay(&button);
         body.set_visible(false);
         Self {
             widget: body,
             button,
             picture,
-            name,
+            open,
             name_label,
             description,
             statistics,
-            request: RefCell::default(),
+            identity: RefCell::default(),
+            generation: Cell::default(),
+            requested: Cell::default(),
         }
     }
 
     pub(super) fn reset(&self, track: &Track) {
-        self.widget.set_visible(!track.artist.trim().is_empty());
-        if *self.request.borrow() != track.artist {
+        let reference = track.artist_ref.as_ref().filter(|id| !id.is_empty()).cloned()
+            .or_else(|| track.nd_artist_id.as_ref().filter(|id| !id.is_empty()).map(|id| format!("nd:{id}")));
+        let identity = (track.artist.clone(), reference);
+        if self.identity.borrow().as_ref() != Some(&identity) {
+            self.identity.replace(Some(identity));
+            self.generation.set(self.generation.get() + 1);
+            self.requested.set(false);
             self.name_label.set_text(&track.artist);
-            set_action_label(&self.name, &track.artist);
+            self.open.update_property(&[gtk::accessible::Property::Label(
+                &format!("Страница исполнителя · {}", track.artist),
+            )]);
             self.description.set_visible(false);
             self.statistics.set_visible(false);
             self.picture.set_paintable(None::<&gdk::Texture>);
         }
+        self.widget.set_visible(!track.artist.trim().is_empty());
     }
 
     pub(super) fn populate(&self, ui: &Rc<Ui>, track: &Track) {
-        if !self.widget.is_mapped()
-            || track.artist.trim().is_empty()
-            || *self.request.borrow() == track.artist
-        {
+        if !self.widget.is_mapped() || track.artist.trim().is_empty() || self.requested.replace(true) {
             return;
         }
+        let generation = self.generation.get();
+        let reference = self.identity.borrow().as_ref().and_then(|(_, reference)| reference.clone());
         let api = ui.api.clone();
         let data = track.clone();
-        let (sender, receiver) = async_channel::bounded(1);
+        let weak = Rc::downgrade(ui);
+        let (sender, receiver) = async_channel::bounded(2);
         if !ui.enrichment.run(move || {
-            // A catalog portrait is preferred over an image from the article.
-            let reference = data
-                .artist_ref
-                .clone()
-                .or_else(|| data.nd_artist_id.as_ref().map(|id| format!("nd:{id}")));
             let portrait = catalog_portrait(&api, &data, reference.as_deref());
-            let preview = details::artist_preview(&data, portrait.is_none());
-            let image = portrait.or_else(|| preview.as_ref()?.image.clone());
-            let _ = sender.send_blocking((image, preview));
-        }) {
-            return;
-        }
-        self.request.replace(track.artist.clone());
-        let artist = track.artist.clone();
-        let ui = Rc::downgrade(ui);
-        glib::spawn_future_local(async move {
-            let Ok((image, preview)) = receiver.recv().await else {
-                return;
-            };
-            let Some(ui) = ui.upgrade() else { return };
-            let card = &ui.now_artist_card;
-            if *card.request.borrow() != artist
-                || !ui
-                    .current
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|track| track.artist == artist)
+            let needs_image = portrait.is_none();
+            if let Some(portrait) = portrait
+                && sender.send_blocking((Some(portrait), None)).is_err()
             {
                 return;
             }
-            if let Some(image) = image {
-                ui.load_cover(&image, &card.picture);
+            let preview = details::artist_preview(&data, needs_image);
+            let image = if needs_image {
+                preview.as_ref().and_then(|preview| preview.image.as_deref())
+                    .and_then(|url| decode_artwork(&api, url, 384).ok())
+            } else {
+                None
+            };
+            let _ = sender.send_blocking((image, preview));
+        }) {
+            glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let card = &ui.now_artist_card;
+                if card.generation.get() == generation {
+                    card.requested.set(false);
+                    if let Some(track) = ui.current.borrow().as_ref() {
+                        card.populate(&ui, track);
+                    }
+                }
+            });
+            return;
+        }
+        let artist = track.artist.clone();
+        glib::spawn_future_local(async move {
+            while let Ok((image, preview)) = receiver.recv().await {
+                let Some(ui) = weak.upgrade() else { return };
+                let card = &ui.now_artist_card;
+                if card.generation.get() != generation {
+                    return;
+                }
+                if let Some(image) = image {
+                    card.picture.set_paintable(Some(&image));
+                }
+                if let Some(preview) = preview {
+                    let summary = without_repeated_artist(&preview.summary, &artist);
+                    card.description.set_text(summary);
+                    card.description.set_visible(!summary.is_empty());
+                    if let Some(listeners) = preview.listeners {
+                        card.statistics.set_text(&artist::count_label(
+                            listeners as usize,
+                            [
+                                "слушатель Last.fm",
+                                "слушателя Last.fm",
+                                "слушателей Last.fm",
+                            ],
+                        ));
+                        card.statistics.set_visible(true);
+                    }
+                }
             }
-            if let Some(preview) = preview {
-                let summary = without_repeated_artist(&preview.summary, &artist);
-                card.description.set_text(summary);
-                card.description.set_visible(!summary.is_empty());
-                if let Some(listeners) = preview.listeners {
-                    card.statistics.set_text(&artist::count_label(
-                        listeners as usize,
-                        [
-                            "слушатель Last.fm",
-                            "слушателя Last.fm",
-                            "слушателей Last.fm",
-                        ],
-                    ));
-                    card.statistics.set_visible(true);
+            if let Some(ui) = weak.upgrade() {
+                let card = &ui.now_artist_card;
+                if card.generation.get() == generation && card.picture.paintable().is_none() {
+                    card.requested.set(false);
                 }
             }
         });
@@ -160,41 +195,35 @@ fn without_repeated_artist<'a>(summary: &'a str, artist: &str) -> &'a str {
     }
 }
 
-fn catalog_portrait(api: &Api, track: &Track, reference: Option<&str>) -> Option<String> {
-    let candidate = reference
-        .filter(|reference| !reference.starts_with("nd:"))
+fn catalog_portrait(api: &Api, track: &Track, reference: Option<&str>) -> Option<gdk::Texture> {
+    let mut tried = std::collections::HashSet::new();
+    let mut load = |artist: &Value| {
+        if !artist["name"].as_str().is_some_and(|name| details::same(name, &track.artist)) {
+            return None;
+        }
+        ["picture_url", "picture_small_url", "cover_url"].into_iter()
+            .filter_map(|field| artist[field].as_str())
+            .filter(|url| !url.is_empty() && tried.insert((*url).to_owned()))
+            .find_map(|url| decode_artwork(api, url, 384).ok())
+    };
+    reference
         .and_then(|reference| {
+            let path = if let Some(id) = reference.strip_prefix("nd:") {
+                format!("/api/nd/artists/{id}")
+            } else {
+                format!("/api/catalog/artist/{reference}")
+            };
             let value = api
-                .get_with_timeout(
-                    &format!("/api/catalog/artist/{reference}"),
-                    Duration::from_secs(4),
-                )
+                .get_with_timeout(&path, Duration::from_secs(4))
                 .ok()?;
-            let artist = &value["artist"];
-            details::same(artist["name"].as_str()?, &track.artist)
-                .then(|| artist["picture_url"].as_str().map(str::to_owned))
-                .flatten()
-        });
-    candidate.or_else(|| {
-        let value = api
-            .query_with_timeout(
+            load(&value["artist"])
+        })
+        .or_else(|| {
+            let value = api.query_with_timeout(
                 "/api/search",
                 &[("q", &track.artist)],
                 Duration::from_secs(4),
-            )
-            .ok()?;
-        let artist = value["artists"].as_array()?.iter().find(|artist| {
-            artist["name"]
-                .as_str()
-                .is_some_and(|name| details::same(name, &track.artist))
-        })?;
-        ["picture_url", "picture_small_url"]
-            .into_iter()
-            .find_map(|field| {
-                artist[field]
-                    .as_str()
-                    .filter(|url| !url.is_empty())
-                    .map(str::to_owned)
-            })
-    })
+            ).ok()?;
+            value["artists"].as_array()?.iter().find_map(load)
+        })
 }

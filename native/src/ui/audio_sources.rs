@@ -306,9 +306,9 @@ impl Ui {
             })
             .or_else(|| download["provider"].as_str().map(str::to_owned));
         self.source_label.set_visible(caption.is_some());
+        self.source_label.set_tooltip_text(caption.as_deref());
         if let Some(caption) = caption {
             self.source_label.set_text(&format!("· {caption}"));
-            self.source_label.set_tooltip_text(Some(&caption));
         }
     }
 

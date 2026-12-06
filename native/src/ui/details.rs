@@ -2437,13 +2437,14 @@ pub(super) struct ArtistPreview {
 pub(super) fn artist_preview(track: &Track, needs_image: bool) -> Option<ArtistPreview> {
     let artist = Track { artist: track.artist.clone(), ..Track::default() };
     let agent = external_agent();
-    let info = fetch_info(&agent, &artist).ok()?;
-    let wiki = info.source.as_ref().is_some_and(|(_, url)| url.contains(".wikipedia.org/"));
-    let summary = info.text.split("\n\n").find(|part| {
+    let info = fetch_info(&agent, &artist).ok();
+    let wiki = info.as_ref().and_then(|info| info.source.as_ref())
+        .is_some_and(|(_, url)| url.contains(".wikipedia.org/"));
+    let summary = info.as_ref().map_or("", |info| info.text.as_str()).split("\n\n").find(|part| {
         !part.starts_with("Статья на английском") && !part.starts_with("Об исполнителе:")
     }).unwrap_or("").trim();
-    let image = info.image.or_else(|| {
-        if wiki || !needs_image || crate::config::test() {
+    let image = info.as_ref().and_then(|info| info.image.clone()).or_else(|| {
+        if !needs_image || crate::config::test() {
             return None;
         }
         let name = &artist.artist;
@@ -2454,10 +2455,13 @@ pub(super) fn artist_preview(track: &Track, needs_image: bool) -> Option<ArtistP
             })
         })
     });
+    if info.is_none() && image.is_none() {
+        return None;
+    }
     Some(ArtistPreview {
         summary: if wiki { trim_wiki_lead(summary) } else { summary.into() },
         image,
-        listeners: info.stats.and_then(|stats| stats.listeners),
+        listeners: info.as_ref().and_then(|info| info.stats.as_ref()).and_then(|stats| stats.listeners),
     })
 }
 

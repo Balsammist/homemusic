@@ -110,7 +110,7 @@ enum Event {
     NowLyrics(u64, Option<lyric_sources::Match>),
     CurrentDownload(String, Option<Value>),
     Notice(Result<Value, String>, String),
-    Cover(String, Result<Option<gdk::Texture>, String>),
+    Cover(String, Result<gdk::Texture, String>),
     Collection(u64, Result<Value, String>),
     AlbumMetadata(u64, Option<String>, Result<Value, String>),
     NowMetadata(u64, Option<Track>),
@@ -455,6 +455,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     center.set_hexpand(true);
     let navigation_stage = motion::Stage::new(&center);
     let interactive_root = ripple::wrap(&root);
+    interactive_root.add_overlay(&navigation_stage.home_collapse_layer());
     window.set_child(Some(&viewer::stage(&interactive_root, &body_overlay)));
     let page_surface = gtk::Overlay::new();
     page_surface.set_hexpand(true);
@@ -834,13 +835,13 @@ pub fn build(app: &gtk::Application, present: bool) {
     now_byline.append(&now_album);
     let now_lyrics = lyric_display::NowLyrics::new();
     details_panel.append(now_lyrics.widget());
-    let source_label = label("", "small muted now-source");
+    let source_label = label("", "now-source");
     source_label.set_widget_name("now-source-caption");
     source_label.set_single_line_mode(true);
     source_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    source_label.set_valign(gtk::Align::Center);
     source_label.set_visible(false);
     let source_button = button("Источник аудио", None, "now-action now-source-action");
+    source_button.set_widget_name("now-source-action");
     set_action_label(&source_button, "Источник аудио");
     let source_row = hbox(8);
     let source_glyph = gtk::Overlay::new();
@@ -850,10 +851,11 @@ pub fn build(app: &gtk::Application, present: bool) {
     source_glyph.set_child(Some(&source_icon));
     source_row.append(&source_glyph);
     source_row.set_valign(gtk::Align::Center);
-    let source_text = layout::priority_line(6);
+    let source_text = hbox(6);
     source_text.set_hexpand(true);
     source_text.set_valign(gtk::Align::Center);
     let source_title = label("Источник", "");
+    source_title.set_widget_name("now-source-title");
     source_title.set_valign(gtk::Align::Baseline);
     source_label.set_valign(gtk::Align::Baseline);
     source_text.append(&source_title);
@@ -1322,11 +1324,11 @@ pub fn build(app: &gtk::Application, present: bool) {
             }
         });
         let weak = Rc::downgrade(&u);
-        u.now_artist_card.name.connect_clicked(move |source| {
+        u.now_artist_card.open.connect_clicked(move |_| {
             let Some(u) = weak.upgrade() else { return };
             let track = u.current.borrow().clone();
             if let Some(track) = track {
-                u.capture_navigation_source(source);
+                u.capture_navigation_source(&u.now_artist_card.widget);
                 u.open_artist(&track);
             }
         });
@@ -1705,29 +1707,17 @@ pub fn build(app: &gtk::Application, present: bool) {
             }
         });
     }
-    ui.install_space_shortcut(&ui.window);
+    ui.install_shortcuts(&ui.window);
     if let Some(app) = ui.window.application() {
         let weak = Rc::downgrade(&ui);
         app.connect_window_added(move |_, window| {
             if let Some(ui) = weak.upgrade()
                 && window != ui.window.upcast_ref::<gtk::Window>()
             {
-                ui.install_space_shortcut(window);
+                ui.install_shortcuts(window);
             }
         });
     }
-    let keys = gtk::EventControllerKey::new();
-    {
-        let u = ui.clone();
-        keys.connect_key_pressed(move |_, key, _, mods| {
-            if viewer::inline_active() {
-                glib::Propagation::Proceed
-            } else {
-                u.handle_shortcut(key, mods)
-            }
-        });
-    }
-    ui.window.add_controller(keys);
     autoscroll::install(&ui.window);
     for (label, action) in [
         (&ui.mini_title, 0),
@@ -2517,6 +2507,11 @@ impl Ui {
     fn show_wave_page(self: &Rc<Self>, page: &str) {
         self.animate_navigation(page, false);
         self.record_navigation(page);
+        self.switching_nav.set(true);
+        for (button, name) in &self.nav_buttons {
+            button.set_active(name == "home");
+        }
+        self.switching_nav.set(false);
         self.set_page_loading(true);
         self.home_scroll.set_visible(false);
         self.settings_view.set_visible(false);
@@ -4010,7 +4005,7 @@ impl Ui {
                     }
                     return;
                 }
-                if let Ok(Some(texture)) = result {
+                if let Ok(texture) = result {
                     self.cover_retries.borrow_mut().remove(&url);
                     if let Some(waiters) = waiters {
                         for weak in waiters {
@@ -4176,14 +4171,8 @@ impl Ui {
             let result = if visible_request && !wanted.lock().unwrap().contains(&key) {
                 Err("Artwork request no longer visible".into())
             } else {
-                api.image(&url).map(|bytes| {
-                    // Decode and scale on the artwork worker. Only the resulting
-                    // immutable texture crosses into the GTK frame loop.
-                    let input = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
-                    gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
-                        &input, size, size, true, gio::Cancellable::NONE,
-                    ).ok().map(|pixbuf| gdk::Texture::for_pixbuf(&pixbuf))
-                })
+                // Only the immutable texture crosses into the GTK frame loop.
+                decode_artwork(&api, &url, size)
             };
             let _ = tx.send_blocking(Event::Cover(key, result));
         }) {
@@ -4550,6 +4539,13 @@ fn label(text: &str, classes: &str) -> gtk::Label {
         l.add_css_class(c);
     }
     l
+}
+fn decode_artwork(api: &Api, url: &str, size: i32) -> Result<gdk::Texture, String> {
+    let bytes = api.image(url)?;
+    let input = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
+    gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(&input, size, size, true, gio::Cancellable::NONE)
+        .map(|image| gdk::Texture::for_pixbuf(&image))
+        .map_err(|error| error.to_string())
 }
 fn hbox(spacing: i32) -> gtk::Box {
     gtk::Box::new(gtk::Orientation::Horizontal, spacing)

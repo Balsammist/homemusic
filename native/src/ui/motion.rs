@@ -185,6 +185,7 @@ pub(super) fn state(widget: &gtk::Widget) -> (f64, f32) {
 
 #[derive(Clone)]
 pub(super) struct Origin {
+    scales_page: bool,
     bounds: graphene::Rect,
     content: Option<gtk::gsk::RenderNode>,
     radius: f32,
@@ -219,6 +220,8 @@ mod stage {
         pub(super) active: RefCell<Option<Passage>>,
         pub(super) frame_gaps: RefCell<Vec<i64>>,
         pub(super) bounds: Cell<Option<graphene::Rect>>,
+        pub(super) home_bounds: Cell<Option<graphene::Rect>>,
+        pub(super) home_layer: glib::WeakRef<HomeCollapseLayer>,
         pub(super) running: Cell<bool>,
         pub(super) origin: Cell<Option<graphene::Rect>>,
         pub(super) first_paint_us: Cell<Option<i64>>,
@@ -305,9 +308,9 @@ mod stage {
                 let bounds = between(&target, &area, (1. - t).powi(2));
                 let visible = bounds.intersection(&area);
                 self.bounds.set(visible);
-                if let Some(visible) = visible {
-                    // Reuse the outgoing page at its original scale. An axis-aligned
-                    // clip lets the renderer skip the content already revealed.
+                if let Some(visible) = visible
+                    && !origin.as_ref().is_some_and(|origin| origin.scales_page)
+                {
                     snapshot.push_clip(&visible);
                     snapshot.append_color(&stage.surface_color(), &visible);
                     snapshot.append_node(&passage.previous);
@@ -380,6 +383,15 @@ impl Stage {
         stage.set_hexpand(true);
         stage.append(content);
         stage
+    }
+
+    pub(super) fn home_collapse_layer(&self) -> HomeCollapseLayer {
+        let layer: HomeCollapseLayer = glib::Object::new();
+        layer.set_can_target(false);
+        layer.set_accessible_role(gtk::AccessibleRole::Presentation);
+        layer.imp().stage.set(Some(self));
+        self.imp().home_layer.set(Some(&layer));
+        layer
     }
 
     fn visible_area(&self) -> graphene::Rect {
@@ -489,6 +501,7 @@ impl Stage {
             snapshot.pop();
         }
         Some(Origin {
+            scales_page: widget.widget_name() == "home-button",
             bounds,
             content: snapshot.to_node(),
             radius: if widget.has_css_class("album-tile") {
@@ -528,6 +541,10 @@ impl Stage {
             return;
         }
         self.finish_transition();
+        imp.home_bounds.set(None);
+        if let Some(layer) = imp.home_layer.upgrade() {
+            layer.queue_draw();
+        }
         if !enabled(mode) || !self.is_mapped() {
             imp.active.take();
             imp.origin.set(None);
@@ -555,6 +572,20 @@ impl Stage {
             .or_else(|| imp.last.borrow().clone());
         let Some(previous) = previous else {
             return;
+        };
+        let previous = if matches!(&pattern, Transition::Dismiss(Some(origin)) if origin.scales_page) {
+            // Capture the viewport once so Cairo only scales one texture per frame.
+            let area = self.visible_area();
+            if let Some(renderer) = self.native().and_then(|native| native.renderer())
+                && area.width() > 0. && area.height() > 0.
+            {
+                let image = renderer.render_texture(&previous, Some(&area));
+                gtk::gsk::TextureNode::new(&image, &area).upcast()
+            } else {
+                previous
+            }
+        } else {
+            previous
         };
         imp.origin.set(match &pattern {
             Transition::Container(origin, _) | Transition::Dismiss(Some(origin)) => Some(origin.bounds),
@@ -597,6 +628,11 @@ impl Stage {
             }
             passage.progress = (now - passage.timeline_us).max(0) as f32 / passage.duration_us;
             stage.queue_draw();
+            if matches!(&passage.pattern, Transition::Dismiss(Some(origin)) if origin.scales_page)
+                && let Some(layer) = imp.home_layer.upgrade()
+            {
+                layer.queue_draw();
+            }
             if passage.progress >= 1. || !stage.settings().is_gtk_enable_animations() || !stage.is_mapped() {
                 *active = None;
                 imp.running.set(false);
@@ -636,11 +672,80 @@ impl Stage {
             "first_paint_us": imp.first_paint_us.get(),
             "frame_gaps_us": *imp.frame_gaps.borrow(),
             "container": imp.bounds.get().map(|r| [r.x(), r.y(), r.width(), r.height()]),
+            "home_collapse": imp.home_bounds.get().map(|r| [r.x(), r.y(), r.width(), r.height()]),
             "origin": imp.origin.get().map(|r| [r.x(), r.y(), r.width(), r.height()]),
             "duration_ms": imp.active.borrow().as_ref().map(|p| p.duration_us / 1000.),
             "lateral": imp.active.borrow().as_ref().is_some_and(|p| matches!(p.pattern, Transition::Lateral(_))),
         })
     }
+}
+
+mod home_collapse {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Layer {
+        pub(super) stage: glib::WeakRef<Stage>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Layer {
+        const NAME: &'static str = "HomeMusicHomeCollapse";
+        type Type = super::HomeCollapseLayer;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Layer {}
+    impl WidgetImpl for Layer {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let Some(stage) = self.stage.upgrade() else { return };
+            let imp = stage.imp();
+            let active = imp.active.borrow();
+            let Some(passage) = active.as_ref().filter(|_| stage.settings().is_gtk_enable_animations())
+                else { return };
+            let Transition::Dismiss(Some(origin)) = &passage.pattern else { return };
+            let area = stage.visible_area();
+            if !origin.scales_page || area.width() <= 0. || area.height() <= 0. {
+                return;
+            }
+            let Some(position) = stage.compute_point(&*self.obj(), &graphene::Point::new(0., 0.))
+                else { return };
+            let amount = (1. - passage.progress.clamp(0., 1.)).powi(2);
+            let bounds = between(&origin.bounds, &area, amount);
+            imp.home_bounds.set(Some(bounds));
+            let radius = origin.radius + (24. - origin.radius) * amount;
+            let surface = stage.surface_color();
+            snapshot.translate(&position);
+            snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(bounds, radius));
+            snapshot.append_color(&surface, &bounds);
+            let scale = (bounds.width() / area.width()).min(bounds.height() / area.height());
+            let x = bounds.x() + (bounds.width() - area.width() * scale) * 0.5;
+            let y = bounds.y() + (bounds.height() - area.height() * scale) * 0.5;
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(x, y));
+            snapshot.scale(scale, scale);
+            snapshot.translate(&graphene::Point::new(-area.x(), -area.y()));
+            snapshot.append_node(&passage.previous);
+            snapshot.restore();
+            if let Some(content) = origin.content.as_ref() {
+                let opacity = (1. - amount / 0.28).clamp(0., 1.);
+                let mut veil = surface;
+                veil.set_alpha(opacity);
+                snapshot.append_color(&veil, &bounds);
+                snapshot.translate(&graphene::Point::new(bounds.x(), bounds.y()));
+                snapshot.push_opacity(f64::from(opacity));
+                snapshot.append_node(content);
+                snapshot.pop();
+            }
+            snapshot.pop();
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct HomeCollapseLayer(ObjectSubclass<home_collapse::Layer>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
 pub(super) fn reveal(revealer: &gtk::Revealer, visible: bool, mode: u32) {

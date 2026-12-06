@@ -2272,7 +2272,7 @@ impl Ui {
         let weak = ui.clone();
         watch_bindings(
             window.as_ref(),
-            move |_| {
+            move |binding| {
                 let (Some(window), Some(ui)) = (target.upgrade(), weak.upgrade()) else {
                     return false;
                 };

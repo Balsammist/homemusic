@@ -50,6 +50,9 @@ class Fixture:
             audio.writeframes(b'\0\0' * (16000 * 45))
         self.audio = buffer.getvalue()
         self.wave_number = 0
+        self.wave_languages = {}
+        self.wave_start_bodies = {}
+        self.wave_strict_pending = False
         self.download_item = {'id': 707, 'artist': 'Fixture Artist', 'title': 'Failed Download',
                               'status': 'failed', 'error': 'Fixture source unavailable', 'progress': 0}
         def chunk(kind,data):
@@ -79,10 +82,29 @@ class Fixture:
             return 200, {'ok': True}
         if method == 'POST' and path == '/api/wave/start':
             self.wave_number += 1
-            return 200, {'session_id': f'fixture-wave-{self.wave_number}', 'tracks':WAVE_TRACKS[:5], 'pending':True}
+            sid = f'fixture-wave-{self.wave_number}'
+            self.wave_start_bodies[sid] = body or {}
+            if policy := (body or {}).get('language_policy'):
+                self.wave_languages[sid] = policy
+                if policy['mode'] == 'auto':
+                    return 200, {'session_id': sid, 'tracks': WAVE_TRACKS[1:6], 'pending': False,
+                                 'language_policy': policy}
+                if self.wave_strict_pending:
+                    return 200, {'session_id': sid, 'tracks': [], 'pending': True,
+                                 'language_policy': policy}
+                track = {**WAVE_TRACKS[0], 'ref': 'dz:fixture-vocal', 'vocal_language_ref': WAVE_TRACKS[0]['ref']}
+                return 200, {'session_id': sid, 'tracks': [track], 'pending': False,
+                             'language_policy': policy, 'deficit': 'language_candidates_exhausted'}
+            return 200, {'session_id': sid, 'tracks':WAVE_TRACKS[:5], 'pending':True}
         if method == 'POST' and path.startswith('/api/wave/') and path.endswith('/next'):
+            sid = path.split('/')[3]
+            policy = self.wave_languages.get(sid)
+            if policy and policy['mode'] == 'strict':
+                return 200, {'session_id': sid, 'tracks': [], 'pending': False,
+                             'language_policy': policy, 'deficit': 'language_candidates_exhausted'}
             excluded = set((body or {}).get('queued', []))
-            return 200, {'session_id':path.split('/')[3], 'tracks':[t for t in WAVE_TRACKS if t['ref'] not in excluded][:5], 'pending':False}
+            return 200, {'session_id':sid, 'tracks':[t for t in WAVE_TRACKS if t['ref'] not in excluded][:5],
+                         'pending':False, 'language_policy': policy}
         if method != 'GET':
             return 405, {'detail': 'Unexpected fixture mutation'}
         if path in ('/api/listen', '/api/listen/source-info'):

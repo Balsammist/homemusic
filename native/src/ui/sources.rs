@@ -92,38 +92,26 @@ impl Ui {
             self.continue_from_track(track);
             return;
         }
-        self.invalidate_continuation();
-        *self.wave.borrow_mut() = None;
-        self.show_wave_page("wave");
-        self.subtitle.set_text("Подбираем музыку");
-        let mut body = json!({"client":"native/0.2","origin":"track_menu"});
-        if let Some(t) = track {
-            body["seed"] = json!({"ref":t.reference});
-            self.title.set_text(&format!("Волна · {}", t.title));
-        } else {
-            self.title.set_text("Моя волна");
-        }
-        self.request(
-            "wave".into(),
-            "/api/wave/start".into(),
-            vec![],
-            Some(body),
-        );
+        self.set_wave_anchor(track.cloned());
+        self.start_wave();
     }
 
 }
 impl Ui {
     pub(super) fn preview_wave_from(self: &Rc<Self>, track: &Track) {
+        self.set_wave_anchor(Some(track.clone()));
+        self.load_wave_options();
+        self.begin_wave_deadline();
+        *self.wave_hint.borrow_mut() = "Подбираем треки…".into();
+        self.wave_relax_language.set_visible(false);
         self.show_wave_page("wave_preview");
         self.title.set_text(&format!("Волна · {}", track.title));
         self.subtitle.set_text(&track.artist);
         self.request(
-            format!("wave_preview:{}", track.reference),
+            format!("wave_preview:{}:{}:{}", track.reference, self.wave_language.selected(), self.wave_mood.selected()),
             "/api/wave/start".into(),
             vec![],
-            Some(
-                json!({"client":"native/0.3","origin":"home_card","seed":{"ref":track.reference}}),
-            ),
+            Some(wave_payload("home_card", Some(track), self.wave_language.selected(), self.wave_mood.selected())),
         );
     }
     pub(super) fn set_shuffle(self: &Rc<Self>, enabled: bool) {
@@ -182,12 +170,19 @@ impl Ui {
         let generation = self.continuation_generation.get();
         let api = self.api.clone();
         let tx = self.tx.clone();
-        let body = json!({"seed":track.map(|t|json!({"ref":t.reference})),"client":"native/0.3","origin":"queue_end"});
+        let body = wave_payload("queue_end", track, settings::wave_language_index(), settings::wave_mood_index());
         if !self.net.run(move || {
+            let code = strict_wave_code(&body).map(str::to_owned);
             let _ = tx.send_blocking(Event::Continuation(
                 generation,
                 String::new(),
-                api.post("/api/wave/start", body),
+                api.post("/api/wave/start", body).and_then(|value| {
+                    if let Some(language) = code.as_deref() {
+                        api::confirm_strict_wave(value, Some(language))
+                    } else {
+                        Ok(value)
+                    }
+                }),
             ));
         }) {
             self.autoplay_pending.set(false);
@@ -206,6 +201,7 @@ impl Ui {
         let session = id.to_string();
         let generation = self.continuation_generation.get();
         let played: Vec<Value> = vec![]; // Playback events are reported through /api/plays, never forge plays for buffering.
+        let strict_wave = self.queue.borrow().iter().any(|t| t.vocal_language_ref.is_some());
         let queued: Vec<_> = self
             .queue
             .borrow()
@@ -221,7 +217,13 @@ impl Ui {
                 api.post(
                     &path,
                     json!({"played":played,"queued":queued,"append":true}),
-                ),
+                ).and_then(|value| {
+                    if strict_wave {
+                        api::confirm_strict_wave(value, None)
+                    } else {
+                        Ok(value)
+                    }
+                }),
             ));
         }) {
             self.autoplay_pending.set(false);
@@ -237,6 +239,12 @@ impl Ui {
                 self.refill_after
                     .set(Instant::now() + Duration::from_secs(15));
                 if e.contains("404") && !self.continuation_restarted.replace(true) {
+                    if settings::wave_language().is_some()
+                        || self.queue.borrow().iter().any(|t| t.vocal_language_ref.is_some())
+                    {
+                        self.notice("Сессия волны истекла. Запустите новую волну с выбранным языком", false);
+                        return;
+                    }
                     *self.wave.borrow_mut() = None;
                     self.notice("Сессия волны истекла; подбираем новое продолжение", false);
                     let seed = self.current.borrow().clone();
@@ -264,7 +272,12 @@ impl Ui {
                 if fresh.is_empty() {
                     self.refill_after
                         .set(Instant::now() + Duration::from_secs(15));
-                    self.notice("Волна пока не нашла продолжение", false);
+                    let message = if v["deficit"].as_str() == Some("language_candidates_exhausted") {
+                        "Не хватает треков с выбранным языком вокала"
+                    } else {
+                        "Волна пока не нашла продолжение"
+                    };
+                    self.notice(message, false);
                     return;
                 }
                 let next = self.queue.borrow().len();

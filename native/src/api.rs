@@ -14,6 +14,8 @@ pub struct Track {
     pub reference: String,
     #[serde(default)]
     pub playback_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocal_language_ref: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_full_audio: bool,
     #[serde(default)]
@@ -167,9 +169,9 @@ impl Api {
         r.body_mut().read_json().map_err(error)
     }
     pub fn post(&self, path: &str, body: Value) -> Result<Value, String> {
-        self.post_with_status(path, body).map_err(|(_, message)| message)
+        self.post_with_status(path, body, Duration::from_secs(100)).map_err(|(_, message)| message)
     }
-    pub fn post_with_status(&self, path: &str, body: Value) -> Result<Value, (Option<u16>, String)> {
+    pub fn post_with_status(&self, path: &str, body: Value, timeout: Duration) -> Result<Value, (Option<u16>, String)> {
         let failure = |e: ureq::Error| {
             let status = match e {
                 ureq::Error::StatusCode(code) => Some(code),
@@ -180,6 +182,9 @@ impl Api {
         let mut r = self
             .agent
             .post(format!("{}{path}", self.base))
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
             .header("Cookie", self.cookie())
             .send_json(body)
             .map_err(failure)?;
@@ -381,6 +386,26 @@ pub fn tracks(v: &Value) -> Vec<Track> {
             serde_json::from_value(row).ok()
         })
         .collect()
+}
+
+pub fn confirm_strict_wave(value: Value, language: Option<&str>) -> Result<Value, String> {
+    let policy = &value["language_policy"];
+    if policy["mode"].as_str() != Some("strict")
+        || language.is_some_and(|code| policy["languages"] != json!([code]))
+        || ["allow_instrumental", "allow_mixed", "allow_unknown"]
+            .iter()
+            .any(|key| policy[key].as_bool() == Some(true))
+        || value["tracks"].as_array().is_none_or(|tracks| {
+            tracks.iter().any(|track| {
+                track["vocal_language_ref"]
+                    .as_str()
+                    .is_none_or(|reference| reference.trim().is_empty())
+            })
+        })
+    {
+        return Err("Hub не подтвердил строгий язык волны".into());
+    }
+    Ok(value)
 }
 
 #[cfg(test)]

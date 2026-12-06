@@ -1398,8 +1398,64 @@ def run(output):
             instances.append(fourth)
             started = fourth.until(lambda s: s['page'] == 'library' and s['track'] and s['paused'] and s['duration'] > 1)
             assert started['queue_refs'] == restored['queue_refs'] and started['position'] < .5, started
-            fourth.close()
             checks.append('settings_startup_page_and_disable_position_restore_independently')
+            fourth.rpc('preferences')
+            fourth.rpc('fixture_select_settings', widget='settings-sections', index=1)
+            fourth.rpc('fixture_select_settings', widget='pref-wave_language', index=1)
+            captures.append(fourth.screenshot('settings-wave-language'))
+            fourth.rpc('quick', kind='wave')
+            strict = fourth.until(lambda s: s['canonical_ref'] == 'dz:fixture-vocal' and s['playing'])
+            assert strict['queue_refs'] == ['dz:fixture-vocal'], strict
+            assert fixture.wave_languages[strict['wave_id']] == {'mode': 'strict', 'languages': ['ru']}
+            assert any(r['path'] == '/api/listen' and r['query'].get('ref') == ['nd:wave-0']
+                       and r['status'] == 200 for r in requests)
+            fourth.until(lambda s: 'Не хватает треков с выбранным языком вокала' in s['status'])
+            checks.append('strict_wave_uses_vocal_playback_ref_and_keeps_canonical_queue_identity')
+            fourth.resize(1920, 1080)
+            fourth.rpc('navigate', page='likes')
+            fourth.until(lambda s: s['page'] == 'likes' and s['items'] == 6)
+            manually_queued = fourth.rpc('enqueue', index=2)
+            manual = manually_queued['queue_refs'][1]
+            fixture.wave_strict_pending = True
+            fourth.rpc('quick', kind='wave')
+            fourth.until(lambda s: 'Источники ещё' in s.get('wave_hint', ''))
+            assert fourth.rpc(probe_widget='wave-relax-language')['widget_rect'], 'Recovery must be visible while pending'
+            empty = fourth.until(lambda s: 'Мало треков' in s.get('wave_hint', ''))
+            assert empty['canonical_ref'] == strict['canonical_ref'] and empty['items'] == 0, empty
+            assert requests[-1]['path'].endswith('/next') or any(
+                r['path'] == f'/api/wave/fixture-wave-{fixture.wave_number}/next' for r in requests)
+            captures.append(fourth.screenshot('wave-language-deficit'))
+            anchor = fourth.rpc(probe_widget='wave-anchor')
+            display.pointer(anchor, anchor['widget_rect'], 0)
+            fourth.until(lambda s: s.get('wave_anchor') == 'dz:fixture-vocal')
+            mood = fourth.rpc('fixture_focus', widget='wave-mood', probe_widget='wave-mood')
+            keys = ('space', 'End', 'Return') if isinstance(display, NativeDisplay) else ('Space', 'End', 'Enter')
+            for key in keys:
+                display.pointer(mood, mood['widget_rect'], 0, key_only=key)
+            fourth.until(lambda s: s.get('wave_mood_index') == 2)
+            relax = fourth.rpc(probe_widget='wave-relax-language')
+            display.pointer(relax, relax['widget_rect'], 0)
+            recovered = fourth.until(lambda s: s['wave_id'] != strict['wave_id'] and s['items'] == 5)
+            body = fixture.wave_start_bodies[recovered['wave_id']]
+            assert body['language_policy'] == {'mode': 'auto', 'languages': ['ru']}, body
+            assert body['seed'] == {'nd_song_id': 'wave-0'} and body['seed_as_anchor'] and body['mood'] == 'energetic', body
+            assert recovered['canonical_ref'] == strict['canonical_ref'] and recovered['queue_refs'][1] == manual, recovered
+            assert 'likes' not in recovered['nav_active'], recovered
+            captures.append(fourth.screenshot('wave-combined-options'))
+            fixture.wave_strict_pending = False
+            checks.append('wave_pending_then_language_recovery_combines_anchor_and_mood_preserves_playing_and_manual_queue')
+            fixture.delays['/api/wave/start'] = 25
+            started_at = time.monotonic()
+            fourth.rpc('quick', kind='wave')
+            timed_out = fourth.until(
+                lambda s: not s['page_loader_visible']
+                and ('ответила вовремя' in s.get('wave_hint', '') or 'Подбор не загрузился' in s.get('wave_hint', '')),
+                timeout=22,
+            )
+            assert time.monotonic() - started_at < 22 and timed_out['queue_refs'] == recovered['queue_refs'], timed_out
+            fixture.delays.pop('/api/wave/start', None)
+            checks.append('unresponsive_wave_request_finishes_with_a_bounded_wait_and_keeps_playback')
+            fourth.close()
             assert first.app.poll() is None and first.rpc()['queue_refs'] == expected
             checks.append('closing_owned_instance_preserves_other')
             first.resize(1920, 1080)

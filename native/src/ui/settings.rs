@@ -1688,6 +1688,16 @@ impl Ui {
             "view-list-symbolic",
             Self::show_queue,
         );
+        self.choice(
+            &queue,
+            "Язык новой волны",
+            "В строгом режиме нужны треки с известным языком вокала.",
+            "wave_language",
+            WAVE_LANGUAGES,
+            wave_language_index(),
+            |index| json!(index),
+            |_| {},
+        );
         let sound = group(page, "Звук");
         let volume = gtk::Scale::new(
             gtk::Orientation::Horizontal,
@@ -2273,6 +2283,13 @@ impl Ui {
                         || focus == *ui.search.upcast_ref::<gtk::Widget>()
                         || focus.is_ancestor(&ui.search)
                         || focus.is_ancestor(&ui.taste.widget)
+                        || binding.1.is_empty()
+                            && matches!(binding.0, gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter
+                                | gdk::Key::Up | gdk::Key::Down | gdk::Key::Left | gdk::Key::Right
+                                | gdk::Key::Home | gdk::Key::End | gdk::Key::Escape)
+                            && (focus.is_ancestor(&ui.wave_options)
+                                || focus == *ui.wave_relax_language.upcast_ref::<gtk::Widget>()
+                                || focus.is_ancestor(&ui.wave_relax_language))
                 })
             },
             move |binding| {
@@ -2728,6 +2745,26 @@ fn pref_index(key: &str, fallback: u32, count: u64) -> u32 {
 fn in_player_preview(widget: &gtk::Widget) -> bool {
     std::iter::successors(Some(widget.clone()), gtk::Widget::parent)
         .any(|widget| widget.has_css_class("interactive-player-preview"))
+}
+
+pub(super) const WAVE_LANGUAGES: &[&str] = &[
+    "Любой", "Только русский", "Только английский", "Предпочитать русский", "Предпочитать английский",
+];
+
+pub(super) fn wave_language_index() -> u32 {
+    pref_index("wave_language", 0, WAVE_LANGUAGES.len() as u64)
+}
+
+pub(super) fn wave_mood_index() -> u32 {
+    pref_index("wave_mood", 0, 3)
+}
+
+pub(super) fn wave_language() -> Option<&'static str> {
+    match wave_language_index() {
+        1 => Some("ru"),
+        2 => Some("en"),
+        _ => None,
+    }
 }
 
 fn normalize(key: gdk::Key, mods: gdk::ModifierType) -> Binding {

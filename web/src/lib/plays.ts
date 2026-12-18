@@ -1,5 +1,5 @@
 import { api, ApiError } from '../api/client';
-import type { FavoriteTarget, LaunchOrigin, PlayEventIn, PlayKind } from '../api/types';
+import type { FavoriteTarget, LaunchOrigin, PlayEventIn, PlayKind, WaveOffer } from '../api/types';
 import { canSendPlayEvent, typedFavoritesSupported } from './capabilities';
 
 /** Listening events for mixes and «Моя волна» (MIXES.md 3.2): what the page's own player plays, skips and plays to
@@ -123,7 +123,7 @@ export function onPlayEvent(fn: (e: PlayEventIn) => void): () => void {
 export function playEvent(
   kind: PlayKind,
   target: PlayTarget,
-  extra: { position_s?: number | null; duration_s?: number | null; context?: string | null; event_id?: string; ts?: string; reverts_event_id?: string; playback_id?: string; device_id?: string; listened_ms?: number; track_metadata?: PlayEventIn['track_metadata']; account?: number | null; launch_id?: string | null; launch_origin?: LaunchOrigin | null } = {},
+  extra: { position_s?: number | null; duration_s?: number | null; context?: string | null; event_id?: string; ts?: string; reverts_event_id?: string; playback_id?: string; device_id?: string; listened_ms?: number; track_metadata?: PlayEventIn['track_metadata']; account?: number | null; launch_id?: string | null; launch_origin?: LaunchOrigin | null; offer?: WaveOffer | null; end_reason?: string } = {},
 ) {
   if (!target.ref && !target.nd_song_id && !target.nd_album_id && !target.nd_artist_id) return false;
   const round = (x?: number | null) => (x == null || !Number.isFinite(x) ? null : Math.round(x * 10) / 10);
@@ -147,6 +147,16 @@ export function playEvent(
     duration_s: round(extra.duration_s),
     context: extra.context ?? null,
     client: 'pwa',
+    request_id: extra.offer?.request_id,
+    offer_id: extra.offer?.offer_id,
+    item_id: extra.offer?.item_id,
+    session_id: extra.offer?.session_id,
+    preset_id: extra.offer?.preset_id,
+    preset_revision: extra.offer?.preset_revision,
+    recommendation_source: extra.offer?.recommendation_source,
+    ranker_version: extra.offer?.ranker_version,
+    model_version: extra.offer?.model_version,
+    end_reason: extra.end_reason,
     ...(extra.launch_id ? { launch_id: extra.launch_id, launch_origin: extra.launch_origin ?? null } : {}),
   };
   queue = [...queue, event];

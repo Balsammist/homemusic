@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, StringConstraints
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,27 +20,30 @@ from app.api.schemas import (
     TasteArtistsIn,
     TasteOnboardingOut,
 )
-from app.auth import current_user, user_navidrome
+from app.auth import current_user
 from app.catalog.models import CatalogArtist, CatalogTrack, split_ref
 from app.config import get_settings
 from app.db import get_session
 from app.jobs.queue import notify
 from app.library.owned import annotate_tracks
-from app.mixes import core, wave
+from app.mixes import core, personal_store
+from app.mixes import personal as personal_mixes
 from app.mixes.build import GENERATOR_TITLES, MODE_TITLES
-from app.models import Job, Mix, MixItem, MixSettings, Track, User
+from app.models import Job, Mix, MixItem, MixSettings, PersonalMixSeries, Track, User
 from app.services import svc
 
 router = APIRouter(tags=["mixes"])
 
 
-async def mix_out(s: AsyncSession, mix: Mix, user_id: int) -> MixOut:
-    items = list((await s.execute(select(MixItem).where(MixItem.mix_id == mix.id, MixItem.state == "active")
-                                  .order_by(MixItem.position))).scalars())
+async def mix_tracks(s: AsyncSession, mix_ids: list[int], user_id: int) -> dict[int, list[MixTrackOut]]:
+    out: dict[int, list[MixTrackOut]] = {mix_id: [] for mix_id in mix_ids}
+    if not mix_ids:
+        return out
+    items = list((await s.execute(select(MixItem).where(MixItem.mix_id.in_(mix_ids), MixItem.state == "active")
+                                  .order_by(MixItem.mix_id, MixItem.position))).scalars())
     tracks = [CatalogTrack.model_validate((i.features_json or {}).get("track")) for i in items]
     annotated = await annotate_tracks(s, [t for t in tracks if t.source != "nd"], user_id)
     by_ref = {t.ref: t for t in annotated}
-    out: list[MixTrackOut] = []
     for i, t in zip(items, tracks, strict=True):
         base = by_ref.get(t.ref)
         d = base.model_dump() if base is not None else {**t.model_dump(), "owned": bool(i.nd_song_id),
@@ -47,10 +51,15 @@ async def mix_out(s: AsyncSession, mix: Mix, user_id: int) -> MixOut:
         if i.nd_song_id:
             d.update(owned=True, nd_song_id=i.nd_song_id, library_track_id=i.track_id or d.get("library_track_id"))
         f = i.features_json or {}
-        out.append(MixTrackOut(**d, position=i.position, generator=i.generator,
-                               generator_title=GENERATOR_TITLES.get(i.generator, i.generator),
-                               generators=list((f.get("generators") or {}).keys()), familiar=i.familiar,
-                               score=i.score, sim=f.get("sim")))
+        out[i.mix_id].append(MixTrackOut(**d, position=i.position, generator=i.generator,
+                                         generator_title=GENERATOR_TITLES.get(i.generator, i.generator),
+                                         generators=list((f.get("generators") or {}).keys()), familiar=i.familiar,
+                                         score=i.score, sim=f.get("sim")))
+    return out
+
+
+async def mix_out(s: AsyncSession, mix: Mix, user_id: int) -> MixOut:
+    out = (await mix_tracks(s, [mix.id], user_id))[mix.id]
     return MixOut(id=mix.id, title=mix.title, description=mix.description, mode=mix.mode,  # type: ignore[arg-type]
                   mode_title=MODE_TITLES.get(mix.mode, mix.mode), created_at=mix.created_at,
                   nd_playlist_id=mix.nd_playlist_id, ready=sum(1 for t in out if t.nd_song_id), total=len(out),
@@ -75,7 +84,7 @@ async def today(user: User = Depends(current_user), s: AsyncSession = Depends(ge
     """The user's current mix (lives until the next one), or None with the settings and whether to onboard."""
     mix = await core.current_mix(s, user.id)
     st = await settings_out(s, user.id)
-    onboarding = mix is None and not st.artists and not await wave.has_personal_seeds(s, user)
+    onboarding = mix is None and not st.artists and not await core.has_history(s, user.id)
     return MixTodayOut(mix=await mix_out(s, mix, user.id) if mix else None, building=await _building(s, user.id),
                        settings=st, onboarding=onboarding)
 
@@ -116,41 +125,80 @@ async def rebuild(body: MixRebuildIn | None = None, user: User = Depends(current
 @router.get("/api/mixes/personal")
 async def personal(user: User = Depends(current_user),
                    s: AsyncSession = Depends(get_session, scope="function")):
-    """Read-only taste facets, with honest artist groups when geometry is unavailable."""
-    from app.mixes.taste import build_profile
-    from app.mixes.personal import group_tracks, hydrate_tracks
-    p = await build_profile(s, user, model="v2")
-    from app.mixes.taste_select import prepare
-    from app.mixes.build import local_now
-    local = local_now()
+    """Read the most recent complete snapshot, also while its replacement is building."""
     settings = await s.get(MixSettings, user.id)
     hour = settings.mix_hour if settings else get_settings().cfg.mixes.default_hour
-    day = (local - timedelta(days=1) if local.hour < hour else local).date().isoformat()
-    async with user_navidrome(user) as nd:
-        unnamed = [t for t in p.tracks.values() if t.score > 0 and not t.artist and (t.ref or t.nd_song_id)]
-        if unnamed:
-            recovered = await hydrate_tracks([{"members": unnamed}], nd)
-            for t in unnamed:
-                t.track = recovered[t.key]
-                t.artist, t.title, t.duration_s = t.track.artist, t.track.title, t.track.duration_s
-        await prepare(p)
-        groups = group_tracks(p, day_key=f"{user.id}:{day}")
-        hydrated = await hydrate_tracks(groups, nd)
-    out = []
-    for group in groups:
-        members = group.pop("members")
-        tracks = [hydrated[t.key] for t in members]
-        local_ids = {hydrated[t.key].ref: t.nd_song_id for t in members if t.nd_song_id}
-        annotated = await annotate_tracks(s, tracks, user.id)
-        if annotated:
-            for track in annotated:
-                local_id = local_ids.get(track.ref) or (track.id if track.source == "nd" else None)
-                if local_id:
-                    track.nd_song_id = local_id
-                    track.owned = True
-            out.append({**group, "tracks": [t.model_dump(mode="json") for t in annotated]})
-    basis = "taste_facets" if any(g["id"] != "supermix" and not g["id"].startswith("artist:") for g in out) else "artists"
-    return {"groups": out, "basis": basis, "day": day, "next_refresh_at": core.next_build_at(hour).timestamp()}
+    snapshot = await personal_store.latest(s, user.id)
+    groups = []
+    stale_edition = False
+    if snapshot:
+        rows = (await s.execute(select(Mix, PersonalMixSeries).join(
+            PersonalMixSeries, PersonalMixSeries.id == Mix.personal_series_id,
+        ).where(Mix.personal_snapshot_id == snapshot.id, Mix.status == "active").order_by(Mix.id))).all()
+        stale_edition = any((mix.stats_json or {}).get("personal_edition") != personal_store.EDITION_VERSION
+                            for mix, _ in rows)
+        if stale_edition:
+            rows = []
+        tracks = await mix_tracks(s, [mix.id for mix, _ in rows], user.id)
+        daily_number = 0
+        for mix, series in rows:
+            kind = personal_mixes.kind(series.anchors)
+            group = {"id": series.id, "title": series.custom_title or mix.title, "mix_id": mix.id,
+                     "kind": kind, "tracks": tracks[mix.id], "custom_title": series.custom_title}
+            if kind == "daily":
+                daily_number += 1
+                number = series.anchors.get("series_number", daily_number)
+                group.update(series_number=number, description=mix.title,
+                             title=series.custom_title or f"Микс дня №{number}")
+            if kind == "mood":
+                group["mood"] = series.anchors["mood"]
+            groups.append(group)
+        order = {"supermix": 0, "daily": 1, "new_releases": 2, "mood": 3}
+        groups.sort(key=lambda g: (order[g["kind"]], g.get("series_number", 0), g.get("mood", "")))
+    return {"groups": groups, "basis": snapshot.basis if snapshot else "artists",
+            "day": (snapshot.period if snapshot else personal_store.period_at(hour)).isoformat(),
+            "snapshot_id": snapshot.id if snapshot and not stale_edition else None,
+            "building": stale_edition or await personal_store.busy(s, user.id),
+            "next_refresh_at": personal_store.next_refresh_at(hour)}
+
+
+@router.post("/api/mixes/personal/refresh")
+async def refresh_personal(user: User = Depends(current_user),
+                           s: AsyncSession = Depends(get_session, scope="function")):
+    settings = await core.settings_of(s, user.id)
+    queued = await personal_store.request(s, user.id, personal_store.period_at(settings.mix_hour), manual=True)
+    await s.commit()
+    if queued:
+        notify()
+    return {"queued": queued}
+
+
+@router.post("/api/mixes/personal/{series_id}/refresh")
+async def refresh_personal_series(series_id: str, user: User = Depends(current_user),
+                                  s: AsyncSession = Depends(get_session, scope="function")):
+    snapshot = await personal_store.latest(s, user.id)
+    if snapshot is None or await personal_store.active_series_mix(s, snapshot.id, series_id) is None:
+        raise HTTPException(404, "Микс не найден")
+    queued = await personal_store.request(s, user.id, snapshot.period, manual=True,
+                                         series_id=series_id, snapshot_id=snapshot.id)
+    await s.commit()
+    if queued:
+        notify()
+    return {"queued": queued}
+
+
+class PersonalMixRename(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)] | None
+
+
+@router.patch("/api/mixes/personal/{series_id}")
+async def rename_personal(series_id: str, body: PersonalMixRename, user: User = Depends(current_user),
+                          s: AsyncSession = Depends(get_session, scope="function")):
+    series = await s.get(PersonalMixSeries, series_id)
+    if series is None or series.user_id != user.id:
+        raise HTTPException(404, "Микс не найден")
+    series.custom_title = body.title
+    return {"id": series.id, "title": body.title}
 
 
 @router.get("/api/mixes/{mix_id}", response_model=MixOut)
@@ -195,7 +243,7 @@ async def onboarding(q: str | None = Query(None, max_length=100), user: User = D
                 suggestions = list({a.ref: a for a in found}.values())  # an artist once, at its first place
         except Exception as e:
             raise HTTPException(502, f"Каталог не ответил: {e}") from e
-    needed = not st.artists_json and not await core.has_history(s, user)
+    needed = not st.artists_json and not await core.has_history(s, user.id)
     return TasteOnboardingOut(needed=needed, selected=list(st.artists_json or []), suggestions=suggestions)
 
 
@@ -223,6 +271,7 @@ async def pick_artists(body: TasteArtistsIn, user: User = Depends(current_user),
     st.artists_json = picked
     if first:
         await core.enqueue_build(s, user.id, priority=0)
+        await personal_store.request(s, user.id, personal_store.period_at(st.mix_hour))
     await s.commit()
     notify()
     return await settings_out(s, user.id)

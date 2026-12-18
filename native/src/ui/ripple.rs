@@ -269,7 +269,7 @@ fn press_target(
     None
 }
 
-fn corner_radius(target: &gtk::Widget) -> f64 {
+pub(super) fn corner_radius(target: &gtk::Widget) -> f64 {
     if target.has_css_class("menu-item") {
         0.0
     } else if target.has_css_class("large-play") {

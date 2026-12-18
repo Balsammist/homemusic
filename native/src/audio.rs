@@ -2,10 +2,87 @@
 use gstreamer::{self as gst, prelude::*};
 use gtk::gio::prelude::FileExt;
 use std::{
-    cell::Cell,
-    sync::{Arc, Mutex},
+    cell::{Cell, RefCell},
+    sync::{Arc, Mutex, OnceLock},
 };
+
 pub struct Player {
+    engine: RefCell<Pipeline>,
+}
+
+impl Player {
+    pub fn new() -> Result<Self, String> {
+        Ok(Self { engine: RefCell::new(Pipeline::new()?) })
+    }
+
+    pub fn ready(&self) -> bool {
+        let engine = self.engine.borrow();
+        engine.poll();
+        !engine.idle.get() && !engine.preroll.get() && !engine.buffering.get()
+    }
+
+    pub fn replace_prepared(&self, prepared: Self, paused: bool) {
+        let prepared = prepared.engine.into_inner();
+        let old = self.engine.replace(prepared);
+        let volume = old.pipeline.property::<f64>("volume");
+        let mute = old.pipeline.property::<bool>("mute");
+        drop(old);
+        let engine = self.engine.borrow();
+        engine.pipeline.set_property("volume", volume);
+        engine.pipeline.set_property("mute", mute);
+        engine.set("pause", if paused { "yes" } else { "no" });
+    }
+
+    pub fn set(&self, key: &str, value: &str) {
+        self.engine.borrow().set(key, value)
+    }
+
+    pub fn number(&self, key: &str) -> f64 {
+        self.engine.borrow().number(key)
+    }
+
+    pub fn spectrum(&self, enabled: bool) -> [f64; 7] {
+        self.engine.borrow().spectrum(enabled)
+    }
+
+    pub fn position(&self) -> Option<f64> {
+        self.engine.borrow().position()
+    }
+
+    pub fn flag(&self, key: &str) -> bool {
+        self.engine.borrow().flag(key)
+    }
+
+    pub fn take_end(&self) -> bool {
+        self.engine.borrow().take_end()
+    }
+
+    pub fn take_failure(&self) -> bool {
+        self.engine.borrow().take_failure()
+    }
+
+    pub fn loading(&self) -> bool {
+        self.engine.borrow().loading()
+    }
+
+    pub fn load(&self, url: &str, cookie: &str, paused: bool, buffer: u64) -> bool {
+        self.engine.borrow().load(url, cookie, paused, buffer)
+    }
+
+    pub fn load_local(&self, path: &std::path::Path, paused: bool, buffer: u64) -> bool {
+        self.engine.borrow().load_local(path, paused, buffer)
+    }
+
+    pub fn command(&self, args: &[&str]) -> bool {
+        self.engine.borrow().command(args)
+    }
+
+    pub fn toggle(&self) {
+        self.engine.borrow().toggle()
+    }
+}
+
+struct Pipeline {
     pipeline: gst::Element,
     bus: gst::Bus,
     cookie: Arc<Mutex<String>>,
@@ -19,9 +96,18 @@ pub struct Player {
     band_levels: Cell<[f64; 7]>,
     analysis_enabled: Cell<bool>,
 }
-impl Player {
-    pub fn new() -> Result<Self, String> {
-        gst::init().map_err(|e| e.to_string())?;
+impl Pipeline {
+    fn new() -> Result<Self, String> {
+        static AUDIO_REGISTRY: OnceLock<Result<(), String>> = OnceLock::new();
+        AUDIO_REGISTRY.get_or_init(|| {
+            gst::init().map_err(|error| error.to_string())?;
+            // Mixed audio/video streams can activate NVDEC during autoplugging even
+            // when playbin only exposes audio. Do not rank CUDA video factories.
+            for feature in gst::Registry::get().features_by_plugin("nvcodec") {
+                feature.set_rank(gst::Rank::NONE);
+            }
+            Ok(())
+        }).clone()?;
         let pipeline = gst::ElementFactory::make("playbin3")
             .build()
             .map_err(|e| e.to_string())?;
@@ -30,7 +116,7 @@ impl Player {
         pipeline.set_property("buffer-duration", 8_000_000_000i64);
         pipeline.set_property("buffer-size", 2_097_152i32);
         pipeline.set_property("volume", 0.04f64);
-        if crate::config::test() {
+        if crate::config::test() && std::env::var_os("HOMEMUSIC_TEST_AUDIO").is_none() {
             let sink = gst::ElementFactory::make("fakesink")
                 .property("sync", true)
                 .build()
@@ -134,7 +220,7 @@ impl Player {
             }
         }
     }
-    pub fn set(&self, key: &str, value: &str) {
+    fn set(&self, key: &str, value: &str) {
         match key {
             "volume" => self.pipeline.set_property(
                 "volume",
@@ -153,7 +239,7 @@ impl Player {
             _ => (),
         }
     }
-    pub fn number(&self, key: &str) -> f64 {
+    fn number(&self, key: &str) -> f64 {
         self.poll();
         match key {
             "time-pos" => self.position().unwrap_or(0.),
@@ -166,7 +252,7 @@ impl Player {
             _ => 0.,
         }
     }
-    pub fn spectrum(&self, enabled: bool) -> [f64; 7] {
+    fn spectrum(&self, enabled: bool) -> [f64; 7] {
         if self.analysis_enabled.replace(enabled) != enabled {
             self.band_levels.set([0.; 7]);
             if let Some(spectrum) = self.spectrum.as_ref() {
@@ -176,39 +262,40 @@ impl Player {
         self.band_levels.get()
     }
 
-    pub fn position(&self) -> Option<f64> {
+    fn position(&self) -> Option<f64> {
         self.pipeline
             .query_position::<gst::ClockTime>()
             .map(|value| value.nseconds() as f64 / 1e9)
     }
-    pub fn flag(&self, key: &str) -> bool {
+    fn flag(&self, key: &str) -> bool {
         self.poll();
         match key {
             "pause" => self.paused.get(),
+            "mute" => self.pipeline.property::<bool>("mute"),
             "idle-active" => self.idle.get(),
             _ => false,
         }
     }
-    pub fn take_end(&self) -> bool {
+    fn take_end(&self) -> bool {
         self.poll();
         self.ended.replace(false)
     }
-    pub fn take_failure(&self) -> bool {
+    fn take_failure(&self) -> bool {
         self.poll();
         self.failed.replace(false)
     }
-    pub fn loading(&self) -> bool {
+    fn loading(&self) -> bool {
         self.poll();
         !self.idle.get() && !self.paused.get() && (self.preroll.get() || self.buffering.get())
     }
-    pub fn load(&self, url: &str, cookie: &str, paused: bool, buffer: u64) -> bool {
+    fn load(&self, url: &str, cookie: &str, paused: bool, buffer: u64) -> bool {
         if !url.starts_with(&format!("{}/", crate::config::backend())) {
             return false;
         }
         self.load_uri(url, cookie, paused, buffer)
     }
 
-    pub fn load_local(&self, path: &std::path::Path, paused: bool, buffer: u64) -> bool {
+    fn load_local(&self, path: &std::path::Path, paused: bool, buffer: u64) -> bool {
         if !path.is_file() {
             return false;
         }
@@ -246,7 +333,7 @@ impl Player {
         self.idle.set(!loaded);
         loaded
     }
-    pub fn command(&self, args: &[&str]) -> bool {
+    fn command(&self, args: &[&str]) -> bool {
         match args.first().copied() {
             Some("stop") => {
                 let _ = self.pipeline.set_state(gst::State::Null);
@@ -276,11 +363,11 @@ impl Player {
             _ => false,
         }
     }
-    pub fn toggle(&self) {
+    fn toggle(&self) {
         self.set("pause", if self.paused.get() { "no" } else { "yes" });
     }
 }
-impl Drop for Player {
+impl Drop for Pipeline {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
     }

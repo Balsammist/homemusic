@@ -16,6 +16,10 @@ pub struct Track {
     pub playback_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vocal_language_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_playback_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_full_audio: bool,
     #[serde(default)]
@@ -66,6 +70,7 @@ pub struct Api {
     pub base: String,
     cookie: Arc<Mutex<String>>,
     image_scope: Arc<Mutex<String>>,
+    account: Arc<Mutex<Option<u64>>>,
 }
 impl Api {
     pub fn new() -> Self {
@@ -81,6 +86,7 @@ impl Api {
             base: crate::config::backend(),
             cookie: Arc::default(),
             image_scope: Arc::default(),
+            account: Arc::default(),
         }
     }
     pub fn login(&self) -> Result<(), String> {
@@ -112,13 +118,17 @@ impl Api {
         if !cookie.starts_with("hm_session=") {
             return Err("Сервер не выдал сеанс входа".into());
         }
-        let _: Value = r
+        let response: Value = r
             .body_mut()
             .read_json()
             .map_err(|_| "Некорректный ответ входа")?;
         *self.cookie.lock().unwrap() = cookie;
         *self.image_scope.lock().unwrap() = value("NAVIDROME_ADMIN_USER");
+        *self.account.lock().unwrap() = response["id"].as_u64();
         Ok(())
+    }
+    pub fn account_id(&self) -> Option<u64> {
+        *self.account.lock().unwrap()
     }
     pub fn profile_scope(&self) -> Option<String> {
         use std::hash::{Hash, Hasher};
@@ -188,24 +198,43 @@ impl Api {
             .header("Cookie", self.cookie())
             .send_json(body)
             .map_err(failure)?;
+        if r.status().as_u16() == 204 {
+            return Ok(Value::Null);
+        }
         r.body_mut().read_json().map_err(failure)
     }
     pub fn mutate(&self, method: &str, path: &str, body: Value) -> Result<Value, String> {
+        let mutation_error = |failure: ureq::Error| {
+            if matches!(failure, ureq::Error::StatusCode(409)) {
+                "409: запись уже изменилась. Обновите список.".to_owned()
+            } else {
+                error(failure)
+            }
+        };
         let mut r = match method {
             "DELETE" => self
                 .agent
                 .delete(format!("{}{path}", self.base))
                 .header("Cookie", self.cookie())
                 .call()
-                .map_err(error)?,
+                .map_err(mutation_error)?,
             "PATCH" => self
                 .agent
                 .patch(format!("{}{path}", self.base))
                 .header("Cookie", self.cookie())
                 .send_json(body)
-                .map_err(error)?,
+                .map_err(mutation_error)?,
+            "PUT" => self
+                .agent
+                .put(format!("{}{path}", self.base))
+                .header("Cookie", self.cookie())
+                .send_json(body)
+                .map_err(mutation_error)?,
             _ => return Err("Неизвестное действие".into()),
         };
+        if r.status().as_u16() == 204 {
+            return Ok(Value::Null);
+        }
         r.body_mut().read_json().map_err(error)
     }
     pub fn upload(&self, path: &std::path::Path) -> Result<Value, String> {
@@ -228,6 +257,14 @@ impl Api {
         r.body_mut().read_json().map_err(error)
     }
     pub fn image(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.image_impl(url, true)
+    }
+
+    pub fn image_for_metadata(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.image_impl(url, false)
+    }
+
+    fn image_impl(&self, url: &str, cache_response: bool) -> Result<Vec<u8>, String> {
         if url.is_empty() {
             return Err("empty".into());
         }
@@ -247,7 +284,7 @@ impl Api {
                 .filter(|s| !s.is_empty())
                 .or_else(|| value["cover_url"].as_str().filter(|s| !s.is_empty()))
                 .ok_or_else(|| "Обложка пока отсутствует в каталоге".to_string())?;
-            return self.image(cover);
+            return self.image_impl(cover, cache_response);
         }
         let url = if url.starts_with('/') {
             format!("{}{url}", self.base)
@@ -302,6 +339,9 @@ impl Api {
             .limit(2 * 1024 * 1024)
             .read_to_vec()
             .map_err(error)?;
+        if !cache_response {
+            return Ok(bytes);
+        }
         static CACHE_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _cache_guard = CACHE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
         let existed_directory = directory.exists();
@@ -389,12 +429,17 @@ pub fn tracks(v: &Value) -> Vec<Track> {
 }
 
 pub fn confirm_strict_wave(value: Value, language: Option<&str>) -> Result<Value, String> {
+    let languages = language.map_or_else(|| value["language_policy"]["languages"].clone(), |code| json!([code]));
+    confirm_wave_policy(value, &json!({"mode":"strict","languages":languages}))
+}
+
+pub fn confirm_wave_policy(value: Value, expected: &Value) -> Result<Value, String> {
     let policy = &value["language_policy"];
     if policy["mode"].as_str() != Some("strict")
-        || language.is_some_and(|code| policy["languages"] != json!([code]))
+        || policy["languages"] != expected["languages"]
         || ["allow_instrumental", "allow_mixed", "allow_unknown"]
             .iter()
-            .any(|key| policy[key].as_bool() == Some(true))
+            .any(|key| policy[key].as_bool().unwrap_or(false) != expected[key].as_bool().unwrap_or(false))
         || value["tracks"].as_array().is_none_or(|tracks| {
             tracks.iter().any(|track| {
                 track["vocal_language_ref"]

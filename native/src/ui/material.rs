@@ -498,6 +498,15 @@ pub(super) fn set_row_playback(button: &gtk::Button, state: RowPlayback) {
     status.set_visible(indicator.is_some());
 }
 
+pub(super) fn set_row_command(button: &gtk::Button, name: &str, action: &str) {
+    set_row_playback(button, RowPlayback::Idle);
+    if let Some(icon) = button.child().and_downcast::<gtk::Overlay>()
+        .and_then(|face| face.child()).and_downcast::<gtk::Label>() {
+        icon.set_text(glyph(name));
+    }
+    set_action_label(button, action);
+}
+
 fn row_play_level() -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
     area.set_widget_name("track-row-playing-level");

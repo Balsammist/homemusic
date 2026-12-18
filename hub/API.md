@@ -275,7 +275,7 @@ must publish the exact schema together with server support. This extension does 
 ## «Микс дня» and the taste (MIXES.md 6)
 | Method | Path | Body → Response |
 |---|---|---|
-| GET | `/api/mixes/today` | `MixTodayOut` `{mix: MixOut \| null, building, settings: MixSettingsOut, onboarding}`. `mix` — the user's current mix (lives until the next one); `null` — none yet. `building` — a build is queued or running. `onboarding` — no current mix, no picked artists and no usable seeds for «Моя волна»: show «Что вы слушаете?» |
+| GET | `/api/mixes/today` | `MixTodayOut` `{mix: MixOut \| null, building, settings: MixSettingsOut, onboarding}`. `mix` — the user's current mix (lives until the next one); `null` — none yet. `building` — a build is queued or running. `onboarding` — no history, no picked artists and no mix: show «Что вы слушаете?» |
 | GET | `/api/mixes/{id}` | `MixOut`; another user's (not admin) or unknown → `404` |
 | GET | `/api/mixes/settings` | `MixSettingsOut` `{mode, mix_hour, timezone, next_build_at, nd_playlist_id, artists}` |
 | PUT | `/api/mixes/settings` | `MixSettingsIn` `{mode?: normal\|favorites\|discover, mix_hour?: 0…23}` → `MixSettingsOut` (else `422`). A new mode makes the next mix, a new hour — from the next day |
@@ -330,7 +330,7 @@ The session retains this policy for every refill, including after a Hub restart.
 | Policy | Effect |
 |---|---|
 | `{"mode":"any"}` | All vocal languages. |
-| `{"mode":"auto"}` | Soft preference for the known language of a single-language track explicitly used to start the wave. |
+| `{"mode":"auto"}` | Soft preference for the seed or a confirmed majority among recent taste anchors. Two different intentional track selections in the new language can change it. |
 | `{"mode":"auto","languages":["ru"]}` | Prefer one explicitly selected language. Any track remains eligible. |
 | `{"mode":"strict","languages":["ru"]}` | Admit only tracks with a known vocal language in the requested list. Set `allow_mixed` to admit tracks whose known languages are all in the list. `allow_instrumental` and `allow_unknown` are independent opt-ins. |
 
@@ -349,6 +349,40 @@ the queue. The anchor can have a different language than the strict policy. `moo
 provide a signal. Candidates with missing or contradictory mood metadata receive a neutral score.
 The response echoes `mood`, and both settings persist for subsequent batches.
 
+### Wave presets and buffer revisions
+
+`wave_presets_v1` advertises account-scoped presets. `GET /api/wave/presets` lists the built-in and saved presets.
+`POST /api/wave/presets` accepts `{name, options}` and returns the saved preset with `id`, `revision` and `builtin`.
+`PUT /api/wave/presets/{id}?revision=N` replaces its name and options. `DELETE` uses the same revision query.
+A conflicting edit returns `409` with `wave_preset_changed`. Built-in presets are read-only.
+
+`POST /api/wave/start` accepts `{preset_id, preset_revision?}` or explicit wave options. Its session retains the
+effective settings and the selected preset revision when a saved preset is changed later. Optional `tuning`
+includes `novelty` and `new_artists` (target fractions), `audio_weight`, `session_weight`, `artist_gap`,
+`repeat_days`, `genres` and `strict_genre`. A strict genre only accepts normalized tags from local files or verified
+recordings. The response can return `genre_candidates_exhausted`, with the exact source in `wave_playback_ref`.
+
+The start and refill responses carry `buffer_revision`. A refill can provide the expected revision and
+a stable `request_id`. Retrying the most recent committed request replays that offer. A competing write
+against the old revision receives `409` with `wave_buffer_changed`. Existing clients may omit both fields.
+`POST /api/wave/{session_id}/retire` ends refills and cancels outstanding retrieval after a client switches sessions.
+
+`wave_offers_v1` adds per-track `offer` attribution, the ranker and model versions, and reasons based on
+the evidence used during selection. Clients may send the attribution with playback events and separate
+`exposure`, `select`, `replay` and `save` events. Serving a track does not itself record an exposure.
+The Hub stores bounded, account-scoped feature snapshots for local evaluation. `app.mixes.offer_store.export_dataset`
+and `python -m app.mixes.rank_eval` support chronological offline evaluation. Synthetic artifacts are rejected by
+the default artifact loader.
+
+### Personal mix snapshots
+
+`GET /api/mixes/personal` returns the last published daily snapshot, with stable series IDs, tracks, build status,
+and `next_refresh_at` as epoch seconds. A refresh in progress preserves the previous snapshot.
+`POST /api/mixes/personal/refresh` requests an account-scoped refresh. `PATCH /api/mixes/personal/{series_id}`
+accepts `{title: string | null}`, with null restoring the generated title. The legacy numeric mix endpoints
+and their Navidrome synchronization are preserved. An operator can enable public artist radio via
+`mixes.listenbrainz_radio`. The requests send verified public MusicBrainz IDs and do not send private history.
+
 `GET /api/wave/vocal-language?ref=...` returns the observation for a playback ref.
 `PUT` to the same URL accepts `{"status":"vocal","vocal_languages":["ru"]}` or a status of
 `instrumental` or `unknown` with an empty list. `DELETE` removes the account's correction.
@@ -357,6 +391,8 @@ Corrections affect newly selected tracks. A batch that appends keeps tracks alre
 
 The background worker checks local files linked to public catalog IDs using ISRC, artist, title and duration.
 It looks up the public recording's original lyrics through LRCLIB and caches the language observation.
+Conflicting instrumental and vocal labels on matching credits and duration leave the observation unknown.
+Lyrics cache version 2 keeps version 1 observations as soft preferences while public evidence is rechecked.
 It stores the result, source and confidence with an expiry. A close release match or agreement between
 matching search entries can qualify for strict mode. A weaker match can influence soft language ranking.
 MusicBrainz work language for a verified recording is also a soft signal. The worker keeps song texts

@@ -3,7 +3,8 @@
 import pytest
 
 from app.mixes import vocal, wave
-from tests.test_wave import env, fake_sources, tr  # noqa: F401 - shared isolated HTTP fixture
+from app.models import PlayEvent, utcnow
+from tests.test_wave import cand, env, fake_sources, tr  # noqa: F401 - shared isolated HTTP fixture
 
 
 @pytest.mark.parametrize(
@@ -22,6 +23,37 @@ def test_strict_language(status, languages, confidence, accepted):
     label = vocal.VocalObservation(status=status, vocal_languages=languages, language_source="fixture",
                                    language_confidence=confidence)
     assert policy.accepts(label) is accepted
+
+
+async def test_auto_language_changes_after_two_distinct_explicit_choices(monkeypatch):
+    russian = vocal.manual_observation(vocal.VocalLabel(status="vocal", vocal_languages=["ru"]))
+
+    async def observations(user_id, refs):
+        assert user_id == 7
+        return {ref: russian for ref in refs}
+
+    monkeypatch.setattr(vocal, "observations", observations)
+    state = wave.State(language_policy=vocal.LanguagePolicy(mode="auto"), language_anchor="en")
+    state.out = {c.track.ref: c for c in (cand(1), cand(2))}
+    rt = wave.Runtime(7, "normal", state)
+
+    def event(event_id, kind, ref, session_id="session"):
+        return PlayEvent(user_id=7, event_id=event_id, kind=kind, ref=ref, session_id=session_id, ts=utcnow())
+
+    await wave._learn_language("session", rt, [
+        event("automatic", "finish", "dz:2"),
+        event("another-wave", "select", "dz:2", "another-session"),
+        event("first-choice", "select", "dz:1"),
+        event("repeat-choice", "replay", "dz:1"),
+    ])
+    assert state.language_choices == [("dz:1", "ru")]
+    assert state.language_anchor == "en"
+
+    rt.state = wave.State.load(state.dump())
+    await wave._learn_language("session", rt, [
+        event("first-choice", "select", "dz:1"), event("second-choice", "select", "dz:2"),
+    ])
+    assert rt.state.language_anchor == "ru"
 
 
 async def label(c, ref, status, *languages):

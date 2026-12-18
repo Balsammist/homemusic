@@ -519,7 +519,9 @@ impl GapIndicator {
         let mut paint = self.paint.get();
         let since = |at| (frame - at) as f64 / 1_000_000.;
         if inside {
-            let shown = self.shown_at.get().unwrap_or(frame);
+            let shown = self.shown_at.get().unwrap_or_else(|| {
+                if motion { frame } else { frame - 500_000 }
+            });
             self.shown_at.set(Some(shown));
             self.closing_at.set(None);
             let elapsed = since(shown);
@@ -597,7 +599,6 @@ pub(super) struct NowLyrics {
     enabled: Cell<bool>,
     settings_preview_visible: Cell<bool>,
     generation: Arc<AtomicU64>,
-    prefetch: RefCell<Option<(String, Arc<details::LyricPrefetch>)>>,
     lines: RefCell<Vec<details::LyricLine>>,
     document: RefCell<Option<Rc<super::lyric_sources::Match>>>,
     visible_line: Cell<Option<usize>>,
@@ -692,7 +693,6 @@ impl NowLyrics {
             enabled: Cell::new(false),
             settings_preview_visible: Cell::new(false),
             generation: Arc::new(AtomicU64::new(0)),
-            prefetch: RefCell::default(),
             lines: RefCell::default(),
             document: RefCell::default(),
             visible_line: Cell::new(None),
@@ -724,13 +724,6 @@ impl NowLyrics {
         }
     }
 
-    pub(super) fn prefetch(&self, track: &Track) -> Option<Arc<details::LyricPrefetch>> {
-        self.prefetch
-            .borrow()
-            .as_ref()
-            .filter(|(reference, _)| *reference == track.reference)
-            .map(|(_, prefetch)| prefetch.clone())
-    }
 
     pub(super) fn set_settings_preview_visible(&self, ui: &Ui, visible: bool) {
         if self.settings_preview_visible.replace(visible) != visible && !self.enabled.get() {
@@ -748,7 +741,6 @@ impl NowLyrics {
 
     pub(super) fn load(&self, ui: &Ui, track: Option<&Track>) {
         self.refresh_offset(track);
-        self.prefetch.borrow_mut().take();
         self.lines.borrow_mut().clear();
         self.document.borrow_mut().take();
         self.visible_line.set(None);
@@ -765,30 +757,41 @@ impl NowLyrics {
         {
             let tx = ui.tx.clone();
             let latest = self.generation.clone();
-            let prefetch = Arc::new(details::LyricPrefetch::new());
-            self.prefetch
-                .replace(Some((track.reference.clone(), prefetch.clone())));
+            let api = ui.api.clone();
             let job = move || {
                 if latest.load(Ordering::Relaxed) != generation {
                     return;
                 }
-                let mut published = false;
-                let publish = |found: &super::lyric_sources::Match| {
+                let store = metadata_disk::Store::new(&api);
+                let key = metadata_disk::track_key(&track, "lyrics");
+                let cached = details::custom_lyrics(&track).or_else(|| details::saved_lyrics(&track)).or_else(|| store.as_ref().and_then(|store| store.read(&key)));
+                let publish = move |found: &super::lyric_sources::Match, track: &Track, tx: &async_channel::Sender<Event>| {
                     let mut found = found.clone();
-                    found.lyrics = details::sanitize_lyrics(found.lyrics, &track);
+                    found.lyrics = details::sanitize_lyrics(found.lyrics, track);
                     let _ = tx.send_blocking(Event::NowLyrics(generation, Some(found)));
-                    true
                 };
-                let result = prefetch.get_or_init(|| {
-                    details::fetch_lyrics_with_updates(&details::external_agent(), &track, |found| {
-                        published |= publish(found);
-                    })
-                });
-                if !published && !result.as_ref().is_ok_and(publish) {
-                    let _ = tx.send_blocking(Event::NowLyrics(generation, None));
+                if let Some(found) = &cached {
+                    publish(found, &track, &tx);
+                    return;
                 }
+                details::reader_workers().run(move || {
+                    if latest.load(Ordering::Relaxed) != generation { return; }
+                    let mut published = false;
+                    let result = details::fetch_lyrics_with_updates(&details::external_agent(), &track, |found| {
+                        publish(found, &track, &tx);
+                        published = true;
+                    });
+                    if let Ok(found) = result {
+                        if !published { publish(&found, &track, &tx); }
+                        if found.source.is_some() && let Some(store) = store {
+                            store.write(&key, &found);
+                        }
+                    } else if !published {
+                        let _ = tx.send_blocking(Event::NowLyrics(generation, None));
+                    }
+                });
             };
-            ui.net.run(job);
+            metadata_disk::disk().run(job);
         }
     }
 

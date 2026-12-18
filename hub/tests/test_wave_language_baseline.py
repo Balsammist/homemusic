@@ -246,7 +246,8 @@ async def test_v2_similar_sound_does_not_keep_vocal_language_between_batches(env
             event.remove(sql_engine, "before_cursor_execute", sql_start)
             event.remove(sql_engine, "after_cursor_execute", sql_end)
 
-    assert cold["rpc_calls"]["/v2/vectors"] == warm["rpc_calls"]["/v2/vectors"] == SAMPLES
+    assert cold["rpc_calls"]["/v2/vectors"] == SAMPLES
+    assert warm["rpc_calls"].get("/v2/vectors", 0) <= SAMPLES
     assert "retrieval" not in warm["milliseconds"]
     print(json.dumps({"taste_model": "v2", "synthetic_history": {"days": 7, "finishes": 21, "vocal_language": "en",
                      "art_rock_artists": 1}, "candidate_count": POOL_SIZE,
@@ -259,6 +260,6 @@ async def test_v2_similar_sound_does_not_keep_vocal_language_between_batches(env
                                                             "after_warm": after_warm},
                      "notes": ["One pytest process with in-process authenticated ASGI, temporary SQLite, synthetic RPC.",
                                "Cold is a new wave session, with the Hub process and DB still up.",
-                               "Warm keeps its session and candidate buffer but still calls the embedder transport.",
+                               "Warm keeps its session and candidate buffer; matching geometry may be reused.",
                                "Stage samples are per operation, can overlap, and must not be added together.",
                                "Language transitions count only adjacent en/ru tracks."]}, indent=2, sort_keys=True))

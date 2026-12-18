@@ -20,7 +20,8 @@ _LANGUAGE_ALIASES = {"eng": "en", "rus": "ru", "deu": "de", "ger": "de",
                      "jpn": "ja", "zho": "zh", "chi": "zh"}
 MIN_CONFIDENCE = 0.80
 AUTO_BONUS = 0.35
-LYRICS_PREFIX = "vocal:lyrics:1:"
+LYRICS_PREFIX = "vocal:lyrics:2:"
+LEGACY_LYRICS_PREFIX = "vocal:lyrics:1:"
 
 
 def language_code(value: str) -> str:
@@ -88,7 +89,7 @@ class LanguagePolicy(BaseModel):
     @model_validator(mode="after")
     def validate_mode(self) -> LanguagePolicy:
         self.languages = language_codes(self.languages)
-        if self.mode == "strict" and not self.languages:
+        if self.mode == "strict" and not self.languages and not self.allow_instrumental:
             raise ValueError("strict mode requires at least one language")
         if self.mode == "any" and self.languages:
             raise ValueError("any mode does not take language preferences")
@@ -148,13 +149,20 @@ async def observations(user_id: int, refs: set[str]) -> dict[str, VocalObservati
                     found[f"nd:{song_id}"] = label
         missing = sorted(refs - found.keys())
         for offset in range(0, len(missing), 500):
-            result = await s.scalars(select(CatalogCache).where(CatalogCache.key.in_(
-                [lyrics_key(ref) for ref in missing[offset:offset + 500]],
-            )))
-            for row in result:
+            batch = missing[offset:offset + 500]
+            verified_rows = {row.key.removeprefix(LYRICS_PREFIX): row for row in await s.scalars(
+                select(CatalogCache).where(CatalogCache.key.in_([lyrics_key(ref) for ref in batch])))}
+            for ref, row in verified_rows.items():
                 label = _cached_lyrics(row)
                 if label.status != "unknown":
-                    found[row.key.removeprefix(LYRICS_PREFIX)] = label
+                    found[ref] = label
+            legacy_keys = [LEGACY_LYRICS_PREFIX + ref for ref in batch if ref not in verified_rows]
+            if legacy_keys:
+                for row in await s.scalars(select(CatalogCache).where(CatalogCache.key.in_(legacy_keys))):
+                    label = _cached_lyrics(row)
+                    if label.status != "unknown":
+                        found[row.key.removeprefix(LEGACY_LYRICS_PREFIX)] = label.model_copy(
+                            update={"language_confidence": min(label.language_confidence, 0.67)})
         verified = await identities(s, refs - found.keys())
         mbids = sorted(set(verified.values()))
         works = {}

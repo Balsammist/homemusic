@@ -239,7 +239,7 @@ MOBILE = "mobile"  # the quality of a stream for a metered network (`light`)
 
 
 async def open_media(ref: str, range_header: str | None, *, ahead: bool = False, quality: str | None = None,
-                     full_only: bool = False) -> Media:
+                     full_only: bool = False, comparison: bool = False) -> Media:
     """The audio for the client's Range: the library file, a local copy, the server copy of the picked file (a
     preview: the upstream). `ahead`: the app loads a track of its queue ahead; its server copy waits for those of
     played tracks. `quality` "mobile": the light variant when the file is heavy (`app.light`). A pick none of whose
@@ -258,7 +258,8 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
                     raise
                 c = await choose(ref, background=ahead, stale=c, full_only=full_only)
                 continue
-            _heard(c)
+            if not comparison:
+                _heard(c)
             assert c.local is not None
             media = Media(c, path=c.local, media_type=local_media_type(c.local))
             return await _lighten(c, media, c.local, _file_ident(c), ahead) if lite else media
@@ -266,12 +267,14 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
             break
         known = await light.cached(_file_ident(c)) if lite else None
         if known is not None and known[0] is not None:  # the light copy is on disk: no need for the file at all
-            _heard(c)
+            if not comparison:
+                _heard(c)
             return _variant(c, known)
         cp = _server_copy(c, background=ahead)
         await cp.until(lambda cp=cp: cp.size is not None or cp.settled())
         if cp.failed is None or cp.have:
-            _heard(c)
+            if not comparison:
+                _heard(c)
             variant = known[1] if known else light.PENDING
             if lite and known is None:
                 media, variant = await _lighten_copy(c, cp, ahead)
@@ -284,7 +287,8 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
             raise cp.failed
         c = await choose(ref, background=ahead, stale=c, full_only=full_only)
     resp, src = await open_stream(c, range_header)
-    _heard(c)
+    if not comparison:
+        _heard(c)
     media = _upstream_media(c, resp, src)
     if lite:
         media.variant = light.ORIGINAL if c.kind == "preview" else light.PENDING
@@ -803,7 +807,8 @@ async def _library_file(query: dict) -> tuple[Path | None, str | None]:
     """The owned file of this track and its Navidrome song id."""
     async with session_scope() as s:
         t = await find_existing(s, artist=query["artist"], title=query["title"], duration_s=query.get("duration_s"),
-                                isrc=query.get("isrc"), deezer_track_id=query.get("deezer_track_id"))
+                                isrc=query.get("isrc"), deezer_track_id=query.get("deezer_track_id"),
+                                playback_root=get_settings().library_dir)
         rel, nd_song_id = (t.path, t.nd_song_id) if t else (None, None)
     path = get_settings().library_dir / rel if rel else None
     return (path, nd_song_id) if path and path.is_file() else (None, None)

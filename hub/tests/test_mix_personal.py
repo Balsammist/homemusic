@@ -1,7 +1,8 @@
 """Personal groups preserve real taste directions and deterministic interleaving."""
 from types import SimpleNamespace
 
-from app.mixes.personal import group_tracks
+from app.mixes.genres import expand
+from app.mixes.personal import Direction, group_tracks, recurring_series
 from app.mixes.taste import TasteTrack
 
 
@@ -21,6 +22,11 @@ def test_artist_fallback_normalizes_case_and_supermix_interleaves():
     assert [t.artist.lower() for t in groups[0]["members"]] == ["alpha", "beta", "alpha", "beta"]
     assert len({t.key for t in groups[0]["members"]}) == 4
     assert "singleton" not in {g["id"] for g in groups}
+
+
+def test_translated_genre_tags_do_not_split_alternative_music():
+    assert expand({"Alternative Music", "alternativmusik", "vaihtoehtoinen", "альтернативная музыка"}) == {"alternative"}
+    assert expand({"альтернативная музыка", "alt rock", "рок"}) == {"alternative", "alternative rock", "rock"}
 
 
 def test_no_decorative_groups_for_sparse_or_negative_taste():
@@ -100,3 +106,54 @@ def test_daily_selection_is_stable_personal_and_changes_membership():
     assert {t.key for t in a} != {t.key for t in tomorrow}
     assert [t.key for t in a] != [t.key for t in other_user]
     assert len(a) == 40 and all(t.score > 0 for t in a)
+
+
+def test_recurring_series_matches_changed_clusters_independent_of_position():
+    previous = {
+        "first": {"tracks": ["a", "b"], "artists": ["alpha"]},
+        "second": {"tracks": ["c", "d"], "artists": ["beta"]},
+    }
+    current = [Direction("Beta today", {"tracks": ["d", "f"], "artists": ["beta"]}, []),
+               Direction("Alpha today", {"tracks": ["b", "e"], "artists": ["alpha"]}, []),
+               Direction("Another Alpha", {"tracks": ["new"], "artists": ["alpha"]}, []),
+               Direction("Gamma", {"tracks": ["g"], "artists": ["gamma"]}, [])]
+    assert recurring_series(current, previous) == {0: "second", 1: "first"}
+
+
+def test_editions_own_credits_albums_and_recordings_and_space_repeats():
+    from app.catalog.models import CatalogTrack
+    from app.mixes.build import Cand
+    from app.mixes.personal_select import Draft, allocate, keys
+
+    def song(source, id_, artist, title, *, album=None, credits=None, isrc=None):
+        return Cand(CatalogTrack(ref=f"{source}:{id_}", source=source, id=id_, artist=artist,
+                                 title=title, artists=credits or [], album_title=album, isrc=isrc),
+                    {"favorites": 0}, score=10)
+
+    lead = song("dz", "1", "Lead", "First", album="Collected Works", isrc="USAAA2400001")
+    second = song("dz", "2", "Second", "Second")
+    third = song("dz", "3", "Third", "Third")
+    repeat = song("dz", "4", "Lead", "Another", album="Collected Works")
+    lead_pool = [repeat, lead, second, third]
+    rejected = [
+        song("hm", "1", "Different artist", "Provider title", isrc="US-AAA-24-00001"),
+        song("hm", "2", "Local spelling", "Different name"),
+        song("hm", "3", "Different artist", "Another recording", album="COLLECTED WORKS (Remastered)"),
+        song("hm", "4", "Different artist", "New recording", credits=["Different artist", "LEAD"]),
+        song("hm", "6", "Another provider", "Third label", isrc="USAAA2400002"),
+    ]
+    clean = song("hm", "5", "Other", "Clean")
+    rejected[1].track.isrc = "USAAA2400002"
+    verified = {lead.track.ref: "verified-recording", rejected[1].track.ref: "verified-recording"}
+    primary = Draft("Old title", {}, lead_pool, 6, "normal", ["lead", "second", "third"])
+    neighbor = Draft("Mood", {}, [*rejected, clean], 6, "normal")
+    allocate([primary, neighbor], [], verified, 2, {})
+    assert primary.songs[0].artist == "lead"
+    assert primary.title == "Lead / Second / Third"
+    assert {c.artist for c in primary.songs[:3]} == {"lead", "second", "third"}
+    assert neighbor.songs == [clean]
+    assert not set().union(*(keys(c, verified) for c in primary.songs)) & keys(clean, verified)
+
+    refresh = Draft("Mood", {}, [*rejected, clean], 6, "normal")
+    allocate([refresh], primary.songs, verified, 2, {})
+    assert refresh.songs == neighbor.songs

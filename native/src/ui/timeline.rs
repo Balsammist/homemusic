@@ -125,6 +125,7 @@ impl Ui {
             self.show_timeline();
             return false;
         }
+        self.preview_transport_revision.set(self.preview_transport_revision.get().wrapping_add(1));
         self.restore_position.set(None);
         self.timeline
             .pending
@@ -141,7 +142,7 @@ impl Ui {
         self.timeline.pending.set(None);
         self.timeline.preview.set(None);
         self.timeline.seek_in_flight.set(false);
-        self.timeline.transition();
+        self.timeline.tween.set(None);
         self.show_timeline();
     }
 
@@ -164,7 +165,7 @@ impl Ui {
         }
     }
 
-    fn render_timeline(&self) -> bool {
+    fn render_timeline(self: &Rc<Self>) -> bool {
         let timeline = &self.timeline;
         let idle = self.player.flag("idle-active");
         let playing = !idle && !self.player.flag("pause");
@@ -192,10 +193,15 @@ impl Ui {
         if self.now_lyrics.widget().is_visible() {
             self.now_lyrics.update(position);
         }
-        self.now_lyrics.set_spectrum(
-            self.player.spectrum(self.now_lyrics.visualizing()),
-            duration,
-        );
+        let home_wave = self.home_wave.get();
+        let wave_playing = playing && !loading && self.personal_wave_active();
+        let wave_motion = self.motion_mode.get() != 0
+            && gtk::Settings::default().is_some_and(|settings| settings.is_gtk_enable_animations());
+        let wave_visualizing = wave_playing && wave_motion
+            && home_wave.is_some_and(|wave| wave.widget.is_mapped());
+        let spectrum = self.player.spectrum(wave_visualizing || self.now_lyrics.visualizing());
+        self.now_lyrics.set_spectrum(spectrum, duration);
+        let home_animating = home_wave.is_some_and(|wave| wave.update(self, wave_playing, wave_motion, spectrum));
         let target = (position / duration.max(0.001)).clamp(0., 1.);
         let next = if let Some((start, since)) = timeline.tween.get() {
             let mode = self.motion_mode.get();
@@ -230,7 +236,7 @@ impl Ui {
         }
         self.seek
             .set_sensitive(!idle && self.restore_position.get().is_none() && duration > 0.);
-        timeline.tween.get().is_some() || playing || wave_animating
+        timeline.tween.get().is_some() || playing || wave_animating || home_animating
     }
 
     pub(super) fn show_timeline(self: &Rc<Self>) {

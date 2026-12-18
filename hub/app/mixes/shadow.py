@@ -4,7 +4,8 @@ This is not a replay of generators or audio geometry and never calls external se
 """
 import asyncio
 from copy import deepcopy
-from datetime import datetime
+from dataclasses import replace
+from datetime import UTC, datetime
 from math import log2
 
 from app.matching.normalize import fingerprint
@@ -12,6 +13,19 @@ from app.mixes import build, embedder
 from app.mixes.taste_math import V2Profile, calculate_baseline, calculate_profile, saturation
 from app.mixes.taste_select import source_weights
 from app.mixes.taste_snapshot import TasteSnapshot, utc
+
+
+def freeze_rank_candidate(original: build.Cand, profile: V2Profile, cfg, *, item_id: str,
+                          recording_id: str, captured_at: datetime, available: bool, allowed: bool,
+                          **signals):
+    """Capture the V2 score and known inputs when the caller can still see the scored pool."""
+    from app.mixes.rank_eval import Candidate
+
+    candidate = replace(original)
+    kept = build.keep_reason(candidate, profile, cfg) is None
+    return Candidate(item_id=item_id, recording_id=recording_id, artist=candidate.artist,
+                     features_at=utc(captured_at).replace(tzinfo=UTC), eligible=available and allowed and kept,
+                     v2_score=build.score(candidate, cfg.weights, profile), **signals)
 
 
 def compare(snapshot: TasteSnapshot, candidates: list[build.Cand], *, now: datetime, timezone: str, cfg) -> dict:

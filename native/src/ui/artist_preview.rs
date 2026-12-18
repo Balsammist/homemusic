@@ -116,6 +116,10 @@ impl ArtistCard {
         let weak = Rc::downgrade(ui);
         let (sender, receiver) = async_channel::bounded(2);
         if !ui.enrichment.run(move || {
+            if let Some(preview) = details::saved_artist_preview(&api, &data) {
+                let image = preview.image.as_deref().and_then(|url| decode_artwork(&api, url, 384).ok());
+                if sender.send_blocking((image, Some(preview))).is_err() { return; }
+            }
             let portrait = catalog_portrait(&api, &data, reference.as_deref());
             let needs_image = portrait.is_none();
             if let Some(portrait) = portrait
@@ -213,9 +217,8 @@ fn catalog_portrait(api: &Api, track: &Track, reference: Option<&str>) -> Option
             } else {
                 format!("/api/catalog/artist/{reference}")
             };
-            let value = api
-                .get_with_timeout(&path, Duration::from_secs(4))
-                .ok()?;
+            let value = metadata_disk::Store::new(api).and_then(|store| store.read(&metadata_disk::page_key(&path)))
+                .or_else(|| api.get_with_timeout(&path, Duration::from_secs(4)).ok())?;
             load(&value["artist"])
         })
         .or_else(|| {

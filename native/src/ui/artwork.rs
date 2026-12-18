@@ -1,7 +1,7 @@
 //! Fixed-size Material cookie artwork. Source Pictures are retained offscreen;
 //! decoding happens when their paintables change, never inside the draw callback.
 use gtk::{cairo, gdk, gdk_pixbuf::Pixbuf, prelude::*};
-use std::{cell::RefCell, io::Cursor, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 /// Nine lobes identify a wave; four identify a mix. Pass one or four Pictures
 /// populated by Ui::load_cover. Their natural image sizes never affect measurement.
@@ -10,7 +10,7 @@ pub(super) fn cover(pictures: &[gtk::Picture], lobes: u32, size: i32) -> gtk::Wi
     let size = size.max(1);
     let lobes = if lobes == 9 { 9 } else { 4 };
     let sources: Vec<gtk::Picture> = pictures.iter().take(4).cloned().collect();
-    let images = Rc::new(RefCell::new(sources.iter().map(decode).collect::<Vec<_>>()));
+    let images = Rc::new(RefCell::new(sources.iter().map(texture_pixels).collect::<Vec<_>>()));
     let canvas = gtk::DrawingArea::new();
     canvas.add_css_class("cookie-cover");
     canvas.add_css_class("theme-painted");
@@ -26,7 +26,7 @@ pub(super) fn cover(pictures: &[gtk::Picture], lobes: u32, size: i32) -> gtk::Wi
         let cache = images.clone();
         let weak_canvas = canvas.downgrade();
         picture.connect_paintable_notify(move |picture| {
-            cache.borrow_mut()[index] = decode(picture);
+            cache.borrow_mut()[index] = texture_pixels(picture);
             if let Some(canvas) = weak_canvas.upgrade() {
                 canvas.queue_draw();
             }
@@ -135,10 +135,15 @@ pub(super) fn cover(pictures: &[gtk::Picture], lobes: u32, size: i32) -> gtk::Wi
     root.upcast()
 }
 
-fn decode(picture: &gtk::Picture) -> Option<Pixbuf> {
+fn texture_pixels(picture: &gtk::Picture) -> Option<Pixbuf> {
     let texture = picture.paintable()?.downcast::<gdk::Texture>().ok()?;
-    let bytes = texture.save_to_png_bytes();
-    Pixbuf::from_read(Cursor::new(bytes.as_ref().to_vec())).ok()
+    let mut downloader = gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = downloader.download_bytes();
+    Some(Pixbuf::from_bytes(
+        &bytes, gtk::gdk_pixbuf::Colorspace::Rgb, true, 8,
+        texture.width(), texture.height(), stride as i32,
+    ))
 }
 
 fn source_color(cr: &cairo::Context, color: gdk::RGBA) {

@@ -24,11 +24,30 @@ from app.net import RateLimiter, make_client
 log = logging.getLogger(__name__)
 BASE_URL = "https://lrclib.net/api"
 UA = "HomeMusic/0.1 (vocal language lookup)"
+LYRICS_FEATURE_VERSION = 3
 DetectorFactory.seed = 0
 
 
 def _text_key(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _overlapping_languages(lines: list[str], primary: str) -> set[str]:
+    # A short verse can straddle two disjoint windows. Require agreement
+    # after moving the window boundary and never infer a single language here.
+    secondary = set()
+    previous = None
+    for offset in range(min(len(lines) - 3, 64)):
+        window = "\n".join(lines[offset:offset + 4])
+        current = None
+        if sum(ch.isalpha() for ch in window) >= 80:
+            predictions = detect_langs(window)
+            if predictions and predictions[0].prob >= 0.98 and predictions[0].lang != primary:
+                current = predictions[0].lang
+        if current and current == previous:
+            secondary.add(current)
+        previous = current
+    return secondary
 
 
 def detect_vocals(text: str) -> VocalObservation:
@@ -45,19 +64,30 @@ def detect_vocals(text: str) -> VocalObservation:
     if len(unique) < 3 or sum(ch.isalpha() for line in unique for ch in line) < 120:
         return UNKNOWN
     # Use the full original and separate lyric windows to catch alternating verses.
-    windows = ["\n".join(unique)]
+    windows = []
     for offset in range(0, len(unique), 4):
         window = "\n".join(unique[offset:offset + 4])
         if sum(ch.isalpha() for ch in window) >= 65:
             windows.append(window)
     found = set()
     try:
+        whole = detect_langs("\n".join(unique))
+        ambiguous = False
         for window in windows:
             predictions = detect_langs(window)
             if predictions and predictions[0].prob >= 0.93:
                 found.add(predictions[0].lang)
-            elif window != windows[0]:
+            else:
+                ambiguous = True
+        if ambiguous:
+            if not whole or whole[0].prob < 0.98 or found != {whole[0].lang}:
                 return UNKNOWN
+            secondary = _overlapping_languages(unique, whole[0].lang)
+            if len(secondary) != 1:
+                return UNKNOWN
+            found.update(secondary)
+        elif whole and whole[0].prob >= 0.93:
+            found.add(whole[0].lang)
         if not found or len(found) > 4:
             return UNKNOWN
         return VocalObservation(status="vocal", vocal_languages=language_codes(list(found)),
@@ -81,22 +111,34 @@ def _same_album(track: CatalogTrack, row: dict) -> bool:
     return bool(track.album_title and isinstance(album, str) and _text_key(album) == _text_key(track.album_title))
 
 
-def _read_lyrics(row: dict) -> VocalObservation:
+def _read_lyrics(row: dict, by_lyrics: dict[str, VocalObservation]) -> VocalObservation:
     if row.get("instrumental") is True:
         return VocalObservation(status="instrumental", language_source="lrclib_instrumental", language_confidence=0.82)
     lyrics = row.get("plainLyrics") or row.get("syncedLyrics")
-    return detect_vocals(lyrics) if isinstance(lyrics, str) else UNKNOWN
+    if not isinstance(lyrics, str):
+        return UNKNOWN
+    if lyrics not in by_lyrics:
+        by_lyrics[lyrics] = detect_vocals(lyrics)
+    return by_lyrics[lyrics]
 
 
 def _search_observation(track: CatalogTrack, rows: list) -> VocalObservation:
     matches = [row for row in rows[:30] if isinstance(row, dict) and _matched(track, row)]
     on_release = [row for row in matches if _same_album(track, row)]
     chosen = (on_release or matches)[:5]
-    labels = [_read_lyrics(row) for row in chosen]
+    by_lyrics: dict[str, VocalObservation] = {}
+    labels = [_read_lyrics(row, by_lyrics) for row in chosen]
     known = [label for label in labels if label.status != "unknown"]
     if not known or len({(label.status, tuple(label.vocal_languages)) for label in known}) != 1:
         return UNKNOWN
     first = known[0]
+    if first.status == "vocal" and any(row.get("instrumental") is True for row in matches):
+        return UNKNOWN
+    if first.status == "instrumental" and any(
+        _read_lyrics(row, by_lyrics).status == "vocal" for row in
+        [r for r in matches if r.get("instrumental") is not True][:5]
+    ):
+        return UNKNOWN
     if on_release:
         return first
     if first.status != "vocal":
@@ -112,23 +154,12 @@ async def lookup(client: httpx.AsyncClient, limiter: RateLimiter, track: Catalog
     if not track.duration_s:
         return UNKNOWN
     credits = {"artist_name": track.artist, "track_name": track.title}
-    if track.album_title:
-        await limiter.wait()
-        response = await client.get(f"{BASE_URL}/get-cached", params={
-            **credits, "album_name": track.album_title, "duration": track.duration_s,
-        })
-        if response.status_code != 404:
-            response.raise_for_status()
-            row = response.json()
-            if isinstance(row, dict) and _matched(track, row) and _same_album(track, row):
-                observed = await asyncio.to_thread(_read_lyrics, row)
-                if observed.status != "unknown":
-                    return observed
     await limiter.wait()
     response = await client.get(f"{BASE_URL}/search", params=credits)
     response.raise_for_status()
     rows = response.json()
-    return await asyncio.to_thread(_search_observation, track, rows) if isinstance(rows, list) else UNKNOWN
+    observation = await asyncio.to_thread(_search_observation, track, rows) if isinstance(rows, list) else UNKNOWN
+    return observation.model_copy(update={"feature_version": LYRICS_FEATURE_VERSION})
 
 
 def same_public_recording(local: Track, public: CatalogTrack) -> bool:

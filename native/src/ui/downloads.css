@@ -1,0 +1,41 @@
+.download-shell { background: @hm_surface_container_low; }
+.download-heading { padding: 18px 24px 6px; }
+.download-heading-title { font-size: 33px; font-weight: 720; letter-spacing: -0.8px; }
+.download-heading button.download-close { padding: 5px 10px; min-height: 24px; }
+.download-scope-header { padding: 9px 24px 15px; }
+.download-target-title { font-size: 24px; font-weight: 700; }
+.download-art { border-radius: 11px; background: @hm_secondary_container; color: @hm_on_secondary_container; }
+.download-body { padding: 15px 24px 18px; border-top: 1px solid @hm_outline_variant; }
+.download-section-title { font-size: 19px; font-weight: 680; }
+.download-caption { font-size: 13px; }
+.download-summary { font-size: 15px; font-weight: 650; }
+.download-footer { padding: 13px 24px; border-top: 1px solid @hm_outline_variant; }
+.download-queue-heading { padding: 15px 24px; border-top: 1px solid @hm_outline_variant; }
+.download-queue-list { padding: 0 24px 18px; }
+.download-queue-list > label { padding: 12px 0; }
+.download-job { padding: 10px 0; border-bottom: 1px solid alpha(@hm_outline_variant, 0.62); }
+.download-track-check { min-height: 27px; padding: 2px 3px; border-bottom: 1px solid alpha(@hm_outline_variant, 0.44); }
+.download-track-check expander > title { padding: 4px 3px; }
+.download-track-check expander > title:hover { background: alpha(@hm_on_surface, 0.07); border-radius: 7px; }
+.download-inline-sources { padding: 5px 4px 8px; }
+.download-candidate { padding: 9px 12px; border-radius: 13px; border: 1px solid transparent; background: @hm_surface_container; }
+.download-candidate:hover { background: @hm_surface_container_high; }
+.download-candidate.selected { border-color: @hm_primary; }
+.download-candidate .download-section-title, .download-preview .download-section-title { font-size: 15px; }
+.download-preview { margin: 0 24px 12px; padding: 11px 12px; border-radius: 14px; background: @hm_secondary_container; color: @hm_on_secondary_container; }
+.download-preview .download-caption { color: @hm_on_secondary_container; }
+.download-preview progressbar trough { min-height: 4px; background: alpha(@hm_on_secondary_container, 0.30); border: none; }
+.download-preview progressbar progress { min-height: 4px; background: @hm_primary; border: none; }
+.download-plan { padding: 10px 12px; border-radius: 13px; background: @hm_surface_container; }
+button.download-chip, button.download-action { min-height: 22px; padding: 6px 12px; border-radius: 11px; font-weight: 630; }
+button.download-chip, button.download-action.tonal { background: @hm_surface_container_high; color: @hm_on_surface; }
+button.download-chip:hover, button.download-action.tonal:hover { background: @hm_surface_container_highest; color: @hm_on_surface; }
+button.download-chip:checked, button.download-chip.selected { background: @hm_primary; color: @hm_on_primary; }
+button.download-chip:checked:hover { background: mix(@hm_primary, @hm_on_primary, 0.10); }
+button.download-action:disabled { opacity: 0.5; }
+button.download-action.download-listening { background: @hm_secondary_container; color: @hm_on_secondary_container; }
+.download-shell checkbutton check:checked, .download-shell checkbutton radio:checked {
+    background-color: @hm_primary;
+    color: @hm_on_primary;
+    border-color: @hm_primary;
+}

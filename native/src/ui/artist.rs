@@ -159,22 +159,25 @@ impl Ui {
             details::show_artist(&u.window, u.api.clone(), artist_name.clone())
         });
         actions.insert(&info, -1);
-        if !reference.is_empty() {
+        let releases = ["albums", "singles"].into_iter()
+            .flat_map(|key| v[key].as_array().into_iter().flatten())
+            .filter_map(|album| {
+                let path = if let Some(reference) = album["ref"].as_str() {
+                    format!("/api/catalog/album/{reference}")
+                } else {
+                    format!("/api/nd/albums/{}", album["id"].as_str()?)
+                };
+                Some((text(album, "title"), path))
+            }).collect::<Vec<_>>();
+        if !releases.is_empty() {
             let download = button("Скачать релизы", Some("folder-download-symbolic"), "flat");
-            let u = self.clone();
-            let reference = reference.clone();
+            download.set_widget_name("artist-download-releases");
+            let u = Rc::downgrade(self);
+            let name = name.clone();
             download.connect_clicked(move |_| {
-                let api = u.api.clone();
-                let tx = u.tx.clone();
-                let reference = reference.clone();
-                u.net.run(move || {
-                    let r = api.post(
-                        "/api/downloads",
-                        json!({"artist_ref":reference,"record_types":["album","single","ep"]}),
-                    );
-                    let _ =
-                        tx.send_blocking(Event::Notice(r, "Релизы добавлены в загрузки".into()));
-                });
+                if let Some(u) = u.upgrade() {
+                    u.select_releases(&name, releases.clone());
+                }
             });
             actions.insert(&download, -1);
         }

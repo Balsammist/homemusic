@@ -34,6 +34,27 @@ pub(super) struct Entry {
     pub(super) published: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Failure {
+    MissingKey,
+    Unavailable,
+    Rejected,
+    IdentityMismatch,
+    NoBiography,
+}
+
+impl Failure {
+    pub(super) fn status(self) -> &'static str {
+        match self {
+            Self::MissingKey => "Last.fm: API-ключ не настроен.",
+            Self::Unavailable => "Last.fm временно недоступен.",
+            Self::Rejected => "Last.fm отклонил запрос.",
+            Self::IdentityMismatch => "Last.fm не подтвердил исполнителя.",
+            Self::NoBiography => "Last.fm не вернул подходящую биографию.",
+        }
+    }
+}
+
 pub(super) fn key() -> Option<String> {
     ["HOMEMUSIC_LASTFM_API_KEY", "LASTFM_API_KEY"]
         .into_iter()
@@ -55,6 +76,17 @@ pub(super) fn lookup(
     artist: &str,
     language: &str,
 ) -> Option<Entry> {
+    lookup_checked(agent, key, kind, name, artist, language).ok()
+}
+
+pub(super) fn lookup_checked(
+    agent: &ureq::Agent,
+    key: &str,
+    kind: &str,
+    name: &str,
+    artist: &str,
+    language: &str,
+) -> Result<Entry, Failure> {
     let entity = if kind == "song" { "track" } else { kind };
     let mut request = agent
         .get("https://ws.audioscrobbler.com/2.0/")
@@ -75,9 +107,23 @@ pub(super) fn lookup(
         .max_redirects(0)
         .build()
         .call()
-        .ok()?;
-    let value = response.into_body().read_json::<Value>().ok()?;
-    parse(&value[entity], entity, name, artist)
+        .map_err(|error| match error {
+            ureq::Error::StatusCode(code) if (400..=499).contains(&code) && code != 429 => Failure::Rejected,
+            _ => Failure::Unavailable,
+        })?;
+    let value = response.into_body().read_json::<Value>().map_err(|_| Failure::Unavailable)?;
+    parse_response(&value, entity, name, artist)
+}
+
+fn parse_response(value: &Value, entity: &str, name: &str, artist: &str) -> Result<Entry, Failure> {
+    if let Some(code) = count(&value["error"]) {
+        return Err(match code {
+            6 => Failure::IdentityMismatch,
+            8 | 11 | 16 | 29 => Failure::Unavailable,
+            _ => Failure::Rejected,
+        });
+    }
+    parse(&value[entity], entity, name, artist).ok_or(Failure::IdentityMismatch)
 }
 
 fn parse(value: &Value, entity: &str, name: &str, artist: &str) -> Option<Entry> {
@@ -199,6 +245,28 @@ fn plain_summary(summary: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn artist_api_failures_distinguish_rejection_unavailability_and_identity() {
+        use super::{Failure, parse_response};
+        use serde_json::json;
+
+        assert!(matches!(parse_response(&json!({"error": 10}), "artist", "Kate Bush", "Kate Bush"),
+            Err(Failure::Rejected)));
+        assert!(matches!(parse_response(&json!({"error": 29}), "artist", "Kate Bush", "Kate Bush"),
+            Err(Failure::Unavailable)));
+        let other_artist = json!({"artist": {
+            "name": "Peter Gabriel", "url": "https://www.last.fm/music/Peter+Gabriel",
+            "bio": {"summary": "Verified biography of a different artist."}
+        }});
+        assert!(matches!(parse_response(&other_artist, "artist", "Kate Bush", "Kate Bush"),
+            Err(Failure::IdentityMismatch)));
+        let artist_without_bio = json!({"artist": {
+            "name": "Kate Bush", "url": "https://www.last.fm/music/Kate+Bush"
+        }});
+        assert!(parse_response(&artist_without_bio, "artist", "Kate Bush", "Kate Bush")
+            .is_ok_and(|entry| entry.summary.is_none()));
+    }
+
     #[test]
     fn exact_track_retains_reported_counts_and_cleans_the_summary() {
         let mut track = serde_json::json!({

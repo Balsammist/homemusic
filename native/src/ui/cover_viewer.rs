@@ -7,7 +7,7 @@ pub(super) fn test_state() -> Value {
     TEST_VIEW.with(|view| {
         view.borrow().upgrade().map_or(Value::Null, |view| {
             json!({
-                "angle": view.rotation.get(), "zoom": view.zoom.get(),
+                "angle": view.rotation.get(), "zoom": view.zoom.get(), "offset": view.offset.get(),
                 "image": view.image.borrow().as_ref().map(|image| (image.width(), image.height())),
             })
         })
@@ -22,6 +22,47 @@ struct View {
     rotation: Cell<f64>,
     target: Cell<f64>,
     rotating: Cell<bool>,
+}
+
+impl View {
+    fn image_size(&self) -> Option<(f64, f64)> {
+        self.image.borrow().as_ref().map(|image| (image.width().into(), image.height().into()))
+    }
+
+    fn projection(&self, image: (f64, f64), viewport: (f64, f64)) -> (f64, (f64, f64)) {
+        let (sin, cos) = self.rotation.get().sin_cos();
+        let (iw, ih) = image;
+        let (w, h) = viewport;
+        let (rotated_width, rotated_height) =
+            (iw * cos.abs() + ih * sin.abs(), iw * sin.abs() + ih * cos.abs());
+        let fit = ((w - 24.).max(1.) / rotated_width).min((h - 24.).max(1.) / rotated_height);
+        let scale = fit * self.zoom.get();
+        let bounds = (
+            ((rotated_width * scale - w) / 2.).max(0.),
+            ((rotated_height * scale - h) / 2.).max(0.),
+        );
+        (scale, bounds)
+    }
+
+    fn set_offset(&self, painter: &gtk::DrawingArea, offset: (f64, f64)) {
+        let bounds = self.image_size().map_or((0., 0.), |image| {
+            self.projection(image, (painter.width().into(), painter.height().into())).1
+        });
+        self.offset.set((
+            offset.0.clamp(-bounds.0, bounds.0),
+            offset.1.clamp(-bounds.1, bounds.1),
+        ));
+        let cursor = (bounds.0 > 0. || bounds.1 > 0.).then_some("grab");
+        painter.set_cursor_from_name(cursor);
+        painter.queue_draw();
+    }
+
+    fn reset(&self, painter: &gtk::DrawingArea) {
+        self.target.set(0.);
+        self.rotation.set(0.);
+        self.zoom.set(1.);
+        self.set_offset(painter, (0., 0.));
+    }
 }
 
 pub(super) fn install(ui: &Rc<Ui>) {
@@ -97,20 +138,7 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
     if crate::config::test() {
         TEST_VIEW.with(|saved| *saved.borrow_mut() = Rc::downgrade(&view));
     }
-    *view.image.borrow_mut() = thumbnail.map(|texture| {
-        let mut downloader = gdk::TextureDownloader::new(&texture);
-        downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
-        let (bytes, stride) = downloader.download_bytes();
-        Pixbuf::from_bytes(
-            &bytes,
-            gtk::gdk_pixbuf::Colorspace::Rgb,
-            true,
-            8,
-            texture.width(),
-            texture.height(),
-            stride as i32,
-        )
-    });
+    *view.image.borrow_mut() = thumbnail.as_ref().map(texture_pixels);
     let body = vbox(8);
     body.add_css_class("cover-viewer");
     let header = hbox(8);
@@ -132,20 +160,18 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
         let Some(image) = pixbuf.as_ref() else {
             return;
         };
-        let angle = state.rotation.get();
-        let (sin, cos) = angle.sin_cos();
         let (iw, ih) = (f64::from(image.width()), f64::from(image.height()));
         let (w, h) = (f64::from(w), f64::from(h));
-        let fit = ((w - 24.).max(1.) / (iw * cos.abs() + ih * sin.abs()))
-            .min((h - 24.).max(1.) / (iw * sin.abs() + ih * cos.abs()));
-        let zoom = fit * state.zoom.get();
+        let (zoom, _) = state.projection((iw, ih), (w, h));
         let (x, y) = state.offset.get();
         cr.translate(w / 2. + x, h / 2. + y);
-        cr.rotate(angle);
+        cr.rotate(state.rotation.get());
         cr.scale(zoom, zoom);
         cr.set_source_pixbuf(image, -iw / 2., -ih / 2.);
         let _ = cr.paint();
     });
+    let state = view.clone();
+    art.connect_resize(move |painter, _, _| state.set_offset(painter, state.offset.get()));
     body.append(&art);
     let tools = hbox(6);
     tools.add_css_class("cover-viewer-toolbar");
@@ -179,25 +205,28 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
         button.connect_clicked(move |_| match action {
             0 => rotate(&painter, &view, -std::f64::consts::FRAC_PI_2),
             1 => rotate(&painter, &view, std::f64::consts::FRAC_PI_2),
-            2 => zoom(&painter, &view, 1. / 1.25),
-            3 => zoom(&painter, &view, 1.25),
-            4 => {
-                view.target.set(0.);
-                view.rotation.set(0.);
-                view.zoom.set(1.);
-                view.offset.set((0., 0.));
-                painter.queue_draw();
-            }
+            2 => zoom(&painter, &view, 1. / 1.25, None),
+            3 => zoom(&painter, &view, 1.25, None),
+            4 => view.reset(&painter),
             _ => (),
         });
         tools.append(&button);
     }
+    let anchor = Rc::new(Cell::new(None));
+    let pointer = gtk::EventControllerMotion::new();
+    let position = anchor.clone();
+    pointer.connect_enter(move |_, x, y| position.set(Some((x, y))));
+    let position = anchor.clone();
+    pointer.connect_motion(move |_, x, y| position.set(Some((x, y))));
+    let position = anchor.clone();
+    pointer.connect_leave(move |_| position.set(None));
+    art.add_controller(pointer);
     let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     let painter = art.downgrade();
     let state = view.clone();
     scroll.connect_scroll(move |_, _, dy| {
         if let Some(painter) = painter.upgrade() {
-            zoom(&painter, &state, 1.16_f64.powf(-dy));
+            zoom(&painter, &state, 1.16_f64.powf(-dy), anchor.get());
         }
         glib::Propagation::Stop
     });
@@ -215,15 +244,15 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
             && state.zoom.get() > 1.
         {
             let (x, y) = origin.get();
-            let scale = state.zoom.get() / 2.;
-            let clamp = |value: f64, width| {
-                value.clamp(-f64::from(width) * scale, f64::from(width) * scale)
-            };
-            state.offset.set((
-                clamp(x + dx, painter.width()),
-                clamp(y + dy, painter.height()),
-            ));
-            painter.queue_draw();
+            state.set_offset(&painter, (x + dx, y + dy));
+            painter.set_cursor_from_name(Some("grabbing"));
+        }
+    });
+    let state = view.clone();
+    let painter = art.downgrade();
+    drag.connect_drag_end(move |_, _, _| {
+        if let Some(painter) = painter.upgrade() {
+            state.set_offset(&painter, state.offset.get());
         }
     });
     art.add_controller(drag);
@@ -234,8 +263,9 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
         match key {
             gdk::Key::Left => rotate(&painter, &state, -std::f64::consts::FRAC_PI_2),
             gdk::Key::Right => rotate(&painter, &state, std::f64::consts::FRAC_PI_2),
-            gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => zoom(&painter, &state, 1.25),
-            gdk::Key::minus | gdk::Key::KP_Subtract => zoom(&painter, &state, 1. / 1.25),
+            gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => zoom(&painter, &state, 1.25, None),
+            gdk::Key::minus | gdk::Key::KP_Subtract => zoom(&painter, &state, 1. / 1.25, None),
+            gdk::Key::_0 | gdk::Key::KP_0 => state.reset(&painter),
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
@@ -248,7 +278,7 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
         let api = ui.api.clone();
         let (tx, rx) = async_channel::bounded(1);
         if ui.images.run(move || {
-            let _ = tx.send_blocking(api.image(&source));
+            let _ = tx.send_blocking(decode_artwork(&api, &source, 1024));
         }) {
             if view.image.borrow().is_none() {
                 status.set_text("Загружаем обложку…");
@@ -260,19 +290,9 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
                 let (Some(painter), Some(status)) = (painter.upgrade(), status.upgrade()) else {
                     return;
                 };
-                if let Some(bytes) = result {
-                    let stream =
-                        gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
-                    if let Ok(image) = Pixbuf::from_stream_at_scale(
-                        &stream,
-                        1024,
-                        1024,
-                        true,
-                        gio::Cancellable::NONE,
-                    ) {
-                        *view.image.borrow_mut() = Some(image);
-                        painter.queue_draw();
-                    }
+                if let Some(texture) = result {
+                    *view.image.borrow_mut() = Some(texture_pixels(&texture));
+                    view.set_offset(&painter, view.offset.get());
                 }
                 status.set_text(if view.image.borrow().is_some() {
                     ""
@@ -286,6 +306,21 @@ pub(super) fn show(ui: &Rc<Ui>, title: &str, source: &str, thumbnail: Option<gdk
     }
 }
 
+fn texture_pixels(texture: &gdk::Texture) -> Pixbuf {
+        let mut downloader = gdk::TextureDownloader::new(texture);
+        downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+        let (bytes, stride) = downloader.download_bytes();
+        Pixbuf::from_bytes(
+            &bytes,
+            gtk::gdk_pixbuf::Colorspace::Rgb,
+            true,
+            8,
+            texture.width(),
+            texture.height(),
+            stride as i32,
+        )
+}
+
 fn original_size(source: &str) -> String {
     if source.starts_with("/api/nd/cover/") {
         return format!("{}?size=1024", source.split('?').next().unwrap_or(source));
@@ -293,19 +328,30 @@ fn original_size(source: &str) -> String {
     source.replace("250x250", "1000x1000")
 }
 
-fn zoom(painter: &gtk::DrawingArea, view: &View, factor: f64) {
-    view.zoom.set((view.zoom.get() * factor).clamp(1., 4.));
-    if view.zoom.get() == 1. {
-        view.offset.set((0., 0.));
+fn zoom(painter: &gtk::DrawingArea, view: &View, factor: f64, anchor: Option<(f64, f64)>) {
+    if view.image_size().is_none() {
+        return;
     }
-    painter.queue_draw();
+    let old = view.zoom.get();
+    let new = (old * factor).clamp(1., 4.);
+    if new == old {
+        return;
+    }
+    view.zoom.set(new);
+    let offset = view.offset.get();
+    let center = (f64::from(painter.width()) / 2., f64::from(painter.height()) / 2.);
+    let point = anchor.unwrap_or(center);
+    let x = point.0 - center.0;
+    let y = point.1 - center.1;
+    let ratio = new / old;
+    view.set_offset(painter, (x - (x - offset.0) * ratio, y - (y - offset.1) * ratio));
 }
 
 fn rotate(painter: &gtk::DrawingArea, view: &Rc<View>, delta: f64) {
     view.target.set(view.target.get() + delta);
     if !motion::enabled(1) {
         view.rotation.set(view.target.get());
-        painter.queue_draw();
+        view.set_offset(painter, view.offset.get());
         return;
     }
     if view.rotating.replace(true) {
@@ -321,12 +367,12 @@ fn rotate(painter: &gtk::DrawingArea, view: &Rc<View>, delta: f64) {
         if remaining.abs() < 0.004 || !motion::enabled(1) {
             view.rotation.set(view.target.get());
             view.rotating.set(false);
-            painter.queue_draw();
+            view.set_offset(painter, view.offset.get());
             return glib::ControlFlow::Break;
         }
         view.rotation
             .set(view.rotation.get() + remaining * (1. - (-elapsed as f64 / 52_000.).exp()));
-        painter.queue_draw();
+        view.set_offset(painter, view.offset.get());
         glib::ControlFlow::Continue
     });
 }

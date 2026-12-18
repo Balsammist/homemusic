@@ -14,6 +14,7 @@ import {
   next,
   playQueueAt,
   prev,
+  recommendationEvent,
   removeFromQueue,
   seek,
   toggle,
@@ -216,11 +217,25 @@ function contextLabel(context: string): string {
 
 function Queue({ queue, index, onWave }: { queue: readonly ListenTrack[]; index: number; onWave: boolean }) {
   const current = useRef<HTMLLIElement>(null);
+  const rows = useRef<HTMLUListElement>(null);
   const upcoming = queue.length - index - 1;
   // the current track's row in view once, not on every change of the queue
   useEffect(() => {
     current.current?.scrollIntoView({ block: 'nearest' });
   }, []);
+  useEffect(() => {
+    if (!rows.current || !('IntersectionObserver' in window)) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (document.visibilityState !== 'visible') return;
+      for (const entry of entries) {
+        const row = entry.target as HTMLElement;
+        const track = queue[Number(row.dataset.queueIndex)];
+        if (entry.isIntersecting && track) recommendationEvent('exposure', track);
+      }
+    }, { threshold: 0.6 });
+    for (const row of rows.current.querySelectorAll('[data-queue-index]')) observer.observe(row);
+    return () => observer.disconnect();
+  }, [queue]);
 
   return (
     <section aria-label="Очередь" className="mt-6 flex-1 rounded-t-2xl bg-surface pb-[calc(16px+env(safe-area-inset-bottom))]">
@@ -228,11 +243,12 @@ function Queue({ queue, index, onWave }: { queue: readonly ListenTrack[]; index:
         <h2 className="text-lg font-bold">Далее</h2>
         <span className="text-xs text-muted">{onWave ? 'Подбирается на ходу' : upcoming > 0 ? `${upcoming} в очереди` : 'Очередь закончится на этом треке'}</span>
       </div>
-      <ul>
+      <ul ref={rows}>
         {queue.map((t, i) => (
           <li
             key={`${t.ref}:${i}`}
             ref={i === index ? current : undefined}
+            data-queue-index={t.offer ? i : undefined}
             className={cx('flex min-h-14 items-center gap-3 pl-4 pr-1', i < index && 'opacity-50', i === index && 'bg-fg/5')}
           >
             <button type="button" onClick={() => playQueueAt(i)} className="flex min-w-0 flex-1 items-center gap-3 py-1.5 text-left" aria-label={`Слушать «${t.title}»`}>
@@ -240,8 +256,8 @@ function Queue({ queue, index, onWave }: { queue: readonly ListenTrack[]; index:
               <span className="min-w-0 flex-1">
                 <span className={cx('block truncate text-[15px]', i === index && 'font-semibold text-accent')}>{t.title}</span>
                 <span className="flex items-center gap-1 text-[13px] text-muted">
-                  {t.rec && (
-                    <span title="Рекомендация" className="shrink-0 text-accent">
+                  {(t.rec || t.offer?.explanation?.length) && (
+                    <span title={t.offer?.explanation?.join(' · ') || t.rec?.label || 'Рекомендация'} className="shrink-0 text-accent">
                       <Icon name="sparkle" size={12} />
                     </span>
                   )}

@@ -356,6 +356,8 @@ class DownloadTrackIn(BaseModel):
     version: str | None = None
     catalog_ref: str | None = None  # "dz:123" track ref (gives album/tags)
     candidate: Candidate | None = None  # user picked this exact file (provider search)
+    source_ref: str | None = Field(default=None, max_length=512)
+    preferred_provider: str | None = Field(default=None, max_length=32)
 
 
 class DownloadIn(BaseModel):
@@ -419,9 +421,42 @@ class DownloadBatchOut(BaseModel):
     expanding: bool = False  # catalog refs are turned into items by a background job; `queued` doesn't count them
 
 
+class TorrentSourceOut(BaseModel):
+    source: str
+    release: str
+    format: str
+    size_bytes: int
+    reported_seeds: int
+    cue_image: bool
+    cue_verified: bool | None = None
+    audio_size_bytes: int | None = None
+    torrent_path: str | None = None
+    sample_rate_hz: int | None = None
+    declared_sample_rate_hz: int | None = None
+    declared_bits: int | None = None
+    bits: int | None = None
+
+
+class TorrentProgressOut(BaseModel):
+    phase: str
+    message: str | None = None
+    candidate: TorrentSourceOut | None = None
+    received_bytes: int | None = None
+    total_bytes: int | None = None
+    peers: int | None = None
+    seeds: int | None = None
+    announced_peers: int | None = None
+    first_byte_ms: int | None = None
+    download_rate: int | None = None
+    upload_rate: int | None = None
+    attempts: list[str] = Field(default_factory=list)
+    route_result: str | None = None
+
+
 class DownloadItemOut(BaseModel):
     id: int
     batch_id: int
+    batch_title: str | None = None
     status: str
     progress: float
     artist: str
@@ -430,6 +465,8 @@ class DownloadItemOut(BaseModel):
     provider: str | None = None
     error: str | None = None
     warnings: list[Any] = []
+    torrent: TorrentProgressOut | None = None
+    torrent_codec: str | None = None
     track_id: int | None = None
     nd_song_id: str | None = None  # Navidrome song once imported and scanned
     playlist_id: str | None = None  # target Navidrome playlist of the batch (Android: sync only that one offline)
@@ -760,7 +797,8 @@ class HealthOut(BaseModel):
     web_build: str | None = None
     capabilities: list[str] = ["typed_favorites_v1", "favorite_compensation_chains_v1", "catalog_favorite_download_v1",
                                "listening_checkpoints_v1", "launch_events_v1", "wave_origin_v1", "smart_shuffle_v1",
-                               "wave_language_v1", "wave_composition_v1", "recommendation_events_v1"]
+                               "wave_language_v1", "wave_composition_v1", "wave_presets_v1",
+                               "recommendation_events_v1", "wave_offers_v1"]
 
 
 # --- listening data (MIXES.md 3.2) -------------------------------------------------------------------------------
@@ -993,35 +1031,96 @@ class WaveSeedIn(BaseModel):
         return self
 
 
-WaveMood = Literal["calm", "energetic"]
+WaveMood = Literal["calm", "energetic", "happy", "sad"]
 
 
-class WaveStartIn(BaseModel):
+class WaveTuning(BaseModel):
+    novelty: float | None = Field(default=None, ge=0, le=1)
+    new_artists: float | None = Field(default=None, ge=0, le=1)
+    audio_weight: float = Field(default=1, ge=0, le=2)
+    session_weight: float = Field(default=1, ge=0, le=2)
+    artist_gap: int = Field(default=8, strict=True, ge=2, le=16)
+    repeat_days: int = Field(default=3, strict=True, ge=0, le=30)
+    genres: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]] = Field(
+        default_factory=list, max_length=8)
+    strict_genre: bool = False
+
+    @model_validator(mode="after")
+    def _genre_filter(self) -> WaveTuning:
+        if self.strict_genre and not self.genres:
+            raise ValueError("strict_genre requires genre names")
+        return self
+
+
+class WaveOptions(BaseModel):
     seed: WaveSeedIn | None = None  # none: the user's own wave, from the taste profile
     mode: MixMode | None = None  # the familiar share, as a mix's; none — the user's mix mode
-    # analytics only (INSIGHTS.md 6.3): where it was started (`home_card`, `track_menu`... `restart`), the client
-    # ("pwa", "pwa-app", "app/<version>"), the session the app makes again after a 404
-    origin: str | None = Field(default=None, max_length=32, pattern=ORIGIN_PATTERN)
-    client: str | None = Field(default=None, min_length=1, max_length=32)
-    restart_of: str | None = Field(default=None, max_length=32)
     language_policy: LanguagePolicy | None = None
     mood: WaveMood | None = None
     seed_as_anchor: bool = False
+    tuning: WaveTuning | None = None
 
     @model_validator(mode="after")
-    def _validate_anchor(self) -> WaveStartIn:
+    def _validate_anchor(self) -> WaveOptions:
         seed = self.seed
         if self.seed_as_anchor and (seed is None or seed.by_artist or not (seed.ref or seed.nd_song_id)):
             raise ValueError("seed_as_anchor requires a track seed")
         return self
 
 
+WavePresetId = Annotated[str, StringConstraints(pattern=r"^[a-z0-9_]{1,32}$")]
+WavePresetRevision = Annotated[int, Field(strict=True, ge=1, le=2147483647)]
+
+
+class WavePresetIn(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    options: WaveOptions
+
+
+class WavePresetOut(WavePresetIn):
+    id: WavePresetId
+    revision: WavePresetRevision
+    builtin: bool = False
+
+
+class WaveStartIn(WaveOptions):
+    origin: str | None = Field(default=None, max_length=32, pattern=ORIGIN_PATTERN)
+    client: str | None = Field(default=None, min_length=1, max_length=32)
+    restart_of: str | None = Field(default=None, max_length=32)
+    preset_id: WavePresetId | None = None
+    preset_revision: WavePresetRevision | None = None
+
+    @model_validator(mode="after")
+    def _validate_preset(self) -> WaveStartIn:
+        if self.preset_revision is not None and self.preset_id is None:
+            raise ValueError("preset_revision requires preset_id")
+        if self.preset_id is not None and self.model_fields_set & set(WaveOptions.model_fields):
+            raise ValueError("use preset_id or explicit wave options")
+        return self
+
+
 class WaveNextIn(BaseModel):
     append: bool = False  # Native buffers keep queued positions; web replacement remains the default.
+    buffer_revision: int | None = Field(default=None, strict=True, ge=1)
+    request_id: AttributionToken | None = None
     # the events since the previous call (`PlayEventIn` each, validated one by one); stored with context wave:<id>
     played: list[Any] = Field(default_factory=list, max_length=500)
     # refs (as `tracks[].ref`) of the wave's tracks the client still has ahead, not started: the answer replaces them
     queued: list[str] = Field(default_factory=list, max_length=50)
+
+
+class WaveOffer(BaseModel):
+    request_id: AttributionToken
+    offer_id: AttributionToken
+    item_id: AttributionToken
+    session_id: AttributionToken
+    preset_id: WavePresetId | None = None
+    preset_revision: WavePresetRevision | None = None
+    recommendation_source: str = Field(max_length=32, pattern=ORIGIN_PATTERN)
+    ranker_version: AttributionToken
+    model_version: AttributionToken
+    buffer_revision: int = Field(ge=1)
+    explanation: list[str] = Field(default_factory=list)
 
 
 class WaveTrackOut(TrackOut):
@@ -1035,10 +1134,15 @@ class WaveTrackOut(TrackOut):
     sim: float | None = None
     vocal_language: VocalObservation | None = None
     vocal_language_ref: str | None = None
+    wave_playback_ref: str | None = None
+    offer: WaveOffer | None = None
 
 
 class WaveOut(BaseModel):
     session_id: str
+    buffer_revision: int = 1
+    preset_id: WavePresetId | None = None
+    preset_revision: WavePresetRevision | None = None
     title: str  # «Моя волна», «Волна по треку «…»», «Волна: <артист>»
     mode: MixMode
     seed: dict[str, Any] | None = None  # {ref, artist, title} or {artist_ref, artist, nd_artist_id?}
@@ -1047,7 +1151,7 @@ class WaveOut(BaseModel):
     recorded: PlayEventsOut | None = None  # what became of `played` (next only)
     language_policy: LanguagePolicy | None = None
     mood: WaveMood | None = None
-    deficit: Literal["language_candidates_exhausted"] | None = None
+    deficit: Literal["language_candidates_exhausted", "genre_candidates_exhausted"] | None = None
 
 
 # --- smart shuffle (MIXES.md 8) ------------------------------------------------------------------------------------

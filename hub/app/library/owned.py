@@ -6,9 +6,10 @@ Match order (PLAN 8.4 / 2.3): ISRC → Deezer track id → fingerprint (normaliz
 from __future__ import annotations
 
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import AlbumOut, TrackOut
@@ -46,25 +47,38 @@ async def find_existing(
     duration_s: int | None = None,
     isrc: str | None = None,
     deezer_track_id: str | None = None,
+    playback_root: Path | None = None,
 ) -> Track | None:
-    """The library track of this song; of several versions (a file picked next to an older one) the newest."""
-    newest = Track.id.desc()
-    if isrc:
-        t = (await s.execute(
-            select(Track).where(Track.isrc == isrc.upper()).order_by(newest).limit(1))).scalar_one_or_none()
-        if t:
-            return t
-    if deezer_track_id:
-        t = (
-            await s.execute(
-                select(Track).where(Track.deezer_track_id == str(deezer_track_id)).order_by(newest).limit(1))
-        ).scalar_one_or_none()
-        if t:
-            return t
+    """Find a recorded identity. Playback prioritizes available FLAC, then MP3 within each identity tier."""
+    newest = (Track.id.desc(),)
+    if playback_root is not None:
+        newest = (case(
+            (func.lower(Track.path).like("%.flac"), 0),
+            (func.lower(Track.path).like("%.mp3"), 1),
+            else_=2,
+        ), *newest)
+
+    def available(track: Track) -> bool:
+        return playback_root is None or (playback_root / track.path).is_file()
+
+    for identity in (
+        Track.isrc == isrc.upper() if isrc else None,
+        Track.deezer_track_id == str(deezer_track_id) if deezer_track_id else None,
+    ):
+        if identity is not None:
+            rows = await s.scalars(select(Track).where(identity).order_by(*newest))
+            if matched := next((track for track in rows if available(track)), None):
+                return matched
     fp = fingerprint(artist, title)
-    for t in (await s.execute(select(Track).where(Track.fingerprint == fp).order_by(newest))).scalars():
-        if _duration_ok(t.duration_s, duration_s):
-            return t
+    rows = await s.scalars(select(Track).where(Track.fingerprint == fp).order_by(*newest))
+    for track in rows:
+        if _duration_ok(track.duration_s, duration_s) and available(track):
+            if playback_root is not None and (
+                (isrc and track.isrc and track.isrc != isrc.upper())
+                or (deezer_track_id and track.deezer_track_id and track.deezer_track_id != str(deezer_track_id))
+            ):
+                continue
+            return track
     return None
 
 

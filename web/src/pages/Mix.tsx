@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ApiError, api } from '../api/client';
-import type { CatalogArtist, MixMode, MixOut, MixSettingsOut, MixTodayOut, MixTrackOut } from '../api/types';
+import type { CatalogArtist, MixMode, MixOut, MixSettingsOut, MixTodayOut, MixTrackOut, PersonalMixesOut } from '../api/types';
 import { TrackRow, listenTrack } from '../components/catalog';
 import { Icon } from '../components/Icon';
 import { Button, Cover, ErrorState, IconButton, PageHeader, ProgressBar, Segmented, SkeletonRows, Spinner, cx } from '../components/ui';
@@ -57,9 +57,18 @@ export function MixCover({ tracks, className, large }: { tracks: readonly MixTra
 
 /** Top of the catalog: today's mix, the build under way, or «Что вы слушаете?». */
 export function MixCard() {
+  const { me } = useSession();
   const res = useAsync((s) => api.mixToday(s), []);
+  const personal = useAsync((s) => api.personalMixes(s), [me.id]);
+  const [submitted, setSubmitted] = useState(false);
   const today = res.data;
+  useInterval(() => { personal.reload(true); setSubmitted(false); }, submitted || personal.data?.building ? BUILD_POLL_MS : null);
   useInterval(() => res.reload(true), today && (today.building || (today.mix && today.mix.ready < today.mix.total)) ? POLL_MS : null);
+  if (personal.data && Array.isArray(personal.data.groups)
+      && (personal.data.groups.length > 0 || personal.data.building || submitted)) {
+    return <PersonalMixShelf snapshot={personal.data} refreshing={submitted}
+      onChanged={() => personal.reload(true)} onRefresh={() => setSubmitted(true)} />;
+  }
   if (!today) return null;
   const { mix, building, onboarding, settings } = today;
 
@@ -113,6 +122,68 @@ export function MixCard() {
       </div>
     </div>
   );
+}
+
+function PersonalMixShelf({ snapshot, refreshing, onChanged, onRefresh }: {
+  snapshot: PersonalMixesOut;
+  refreshing: boolean;
+  onChanged: () => void;
+  onRefresh: () => void;
+}) {
+  const [selection, select] = useState<string | null>(null);
+  const [title, setTitle] = useState<string | null>(null);
+  const group = snapshot.groups.find((group) => group.id === selection);
+  const tracks = group?.tracks ?? [];
+  const busy = refreshing || snapshot.building;
+  async function refresh() {
+    const result = await attempt(api.refreshPersonalMixes);
+    if (result?.queued) onRefresh();
+    else if (result) toast('Миксы уже собираются или недавно обновились', 'info');
+  }
+  async function rename(value: string | null) {
+    if (!group || !await attempt(() => api.renamePersonalMix(group.id, value))) return;
+    setTitle(null);
+    onChanged();
+  }
+  function play() {
+    if (!group || !tracks.length) return;
+    const context = group.mix_id ? mixContext(group.mix_id) : 'personal_supermix';
+    if (canPlayAll()) playTracks(tracks, undefined, context, 'mix_page');
+    else if (canPlay()) playList(tracks.filter((track) => track.owned), (track) => track.nd_song_id);
+    else listen(listenTrack(tracks[0]), tracks.map(listenTrack), context, 'mix_page');
+  }
+  return <section className="mx-4 mt-4">
+    <div className="mb-2 flex items-center justify-between gap-2">
+      <h2 className="text-lg font-bold">Мои миксы дня</h2>
+      <Button icon="refresh" disabled={busy} onClick={() => void refresh()}>Обновить</Button>
+    </div>
+    {busy && <p role="status" className="mb-2 text-sm text-muted">Собираем новые миксы…</p>}
+    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+      {snapshot.groups.map((series) => <button key={series.id} type="button" aria-pressed={series.id === selection}
+        className="flex items-center gap-3 rounded-xl bg-raised p-2 text-left hover:bg-hover"
+        onClick={() => { select(series.id === selection ? null : series.id); setTitle(null); }}>
+        <MixCover tracks={series.tracks} className="h-16 w-16" />
+        <span className="min-w-0"><span className="block truncate font-semibold">{series.title}</span>
+          <span className="text-sm text-muted">{songsWord(series.tracks.length)}</span></span>
+      </button>)}
+    </div>
+    {group && <div className="mt-3 rounded-xl bg-raised py-2">
+      <div className="flex flex-wrap items-center gap-2 px-2">
+        <Button variant="primary" icon="play" disabled={!tracks.length} onClick={play}>Слушать</Button>
+        {group.id !== 'supermix' && <Button onClick={() => setTitle(group.title)}>Переименовать</Button>}
+        {title !== null && <form className="flex flex-wrap gap-2" onSubmit={(event) => {
+          event.preventDefault();
+          if (title.trim()) void rename(title);
+        }}>
+          <input className="input w-48" aria-label="Название микса" value={title} maxLength={256}
+            onChange={(event) => setTitle(event.target.value)} />
+          <Button type="submit" disabled={!title.trim()}>Сохранить</Button>
+          <Button type="button" onClick={() => void rename(null)}>Сбросить имя</Button>
+        </form>}
+      </div>
+      {tracks.map((track) => <TrackRow key={track.ref} track={track} link={false} queue={tracks} />)}
+    </div>}
+  </section>;
 }
 
 export function MixPage({ id }: { id: number }) {

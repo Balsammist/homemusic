@@ -40,13 +40,37 @@ pub(super) fn apply(window: &gtk::Window, mode: u32) {
     } else {
         "motion-standard"
     };
-    for class in ["motion-off", "motion-standard", "motion-expressive"] {
+    let classes = ["motion-off", "motion-standard", "motion-expressive"];
+    let changed = !window.has_css_class(active) && classes.iter().any(|class| window.has_css_class(class));
+    for class in classes {
         if class == active {
             window.add_css_class(class);
         } else {
             window.remove_css_class(class);
         }
     }
+    if changed {
+        cancel_layers(window.upcast_ref());
+        super::viewer::settle_motion(window);
+    }
+}
+
+fn cancel_layers(widget: &gtk::Widget) {
+    if let Some(stage) = widget.downcast_ref::<Stage>() {
+        stage.interrupt();
+    }
+    if let Some(artwork) = widget.downcast_ref::<ArtworkLayer>() {
+        artwork.cancel();
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        cancel_layers(&widget);
+    }
+}
+
+pub(super) fn ease_out(progress: f32) -> f32 {
+    1. - (1. - progress).powi(3)
 }
 
 mod spatial {
@@ -57,6 +81,9 @@ mod spatial {
         pub offset: Cell<f32>,
         pub scale: Cell<Option<f32>>,
         pub generation: Cell<u64>,
+        pub(super) container: RefCell<Option<(Origin, f32, f32)>>,
+        pub(super) painted_container: Cell<Option<graphene::Rect>>,
+        pub(super) first_container_paint: Cell<Option<(i64, graphene::Rect)>>,
     }
 
     #[glib::object_subclass]
@@ -70,9 +97,43 @@ mod spatial {
     impl BoxImpl for Surface {}
     impl WidgetImpl for Surface {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            if let Some((origin, amount, radius)) = self.container.borrow().as_ref()
+                && let Some(position) = obj.parent().and_then(|parent| {
+                    obj.compute_point(&parent, &graphene::Point::zero())
+                })
+            {
+                let bounds = graphene::Rect::new(0., 0., obj.width() as f32, obj.height() as f32);
+                let mut start = origin.bounds;
+                start.offset(-position.x(), -position.y());
+                let shape = between(&start, &bounds, *amount);
+                let mut stage_shape = shape;
+                stage_shape.offset(position.x(), position.y());
+                self.painted_container.set(Some(stage_shape));
+                if self.first_container_paint.get().is_none() {
+                    self.first_container_paint.set(Some((glib::monotonic_time(), stage_shape)));
+                }
+                let corner = origin.radius + (radius - origin.radius) * amount;
+                snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(shape, corner));
+                #[allow(deprecated)] // Named CSS palette on GTK 4.16.
+                let color = obj.style_context().lookup_color("hm_surface")
+                    .unwrap_or_else(gdk_surface_fallback);
+                snapshot.append_color(&color, &shape);
+                let reveal = container_reveal(*amount);
+                if reveal > 0. {
+                    snapshot.save();
+                    snapshot.translate(&graphene::Point::new(shape.x(), shape.y()));
+                    snapshot.push_opacity(f64::from(reveal));
+                    self.parent_snapshot(snapshot);
+                    snapshot.pop();
+                    snapshot.restore();
+                }
+                paint_origin(snapshot, origin, &shape, *amount);
+                snapshot.pop();
+                return;
+            }
             snapshot.save();
             let scale = self.scale.get().unwrap_or(1.);
-            let obj = self.obj();
             let x = obj.width() as f32 * (1. - scale) / 2.;
             let y = obj.height() as f32 * (1. - scale) / 2. + self.offset.get();
             snapshot.translate(&graphene::Point::new(x, y));
@@ -94,6 +155,23 @@ impl Surface {
         self.imp().scale.set(Some(scale));
         self.imp().offset.set(offset);
         self.queue_draw();
+    }
+
+    pub(super) fn set_container(&self, container: Option<(Origin, f32, f32)>) {
+        self.set_overflow(if container.is_some() { gtk::Overflow::Visible } else { gtk::Overflow::Hidden });
+        self.imp().container.replace(container);
+        if self.imp().container.borrow().is_none() {
+            self.imp().painted_container.set(None);
+        }
+        self.queue_draw();
+    }
+
+    pub(super) fn painted_container(&self) -> Option<graphene::Rect> {
+        self.imp().painted_container.get()
+    }
+
+    pub(super) fn first_container_paint(&self) -> Option<(i64, graphene::Rect)> {
+        self.imp().first_container_paint.get()
     }
 }
 
@@ -175,6 +253,26 @@ pub(super) fn page(widget: &impl IsA<gtk::Widget>, mode: u32) {
     });
 }
 
+pub(super) fn fill_progress(bar: &gtk::ProgressBar, target: f64, mode: u32) {
+    let origin = bar.fraction();
+    if target <= origin || !bar.is_mapped() || !enabled(mode) {
+        bar.set_fraction(target);
+        return;
+    }
+    let start = glib::monotonic_time();
+    bar.add_tick_callback(move |bar, clock| {
+        let elapsed = (clock.frame_time() - start).max(0) as f64 / 1_000_000.;
+        if elapsed >= 0.24 || !enabled(mode) {
+            bar.set_fraction(target);
+            return glib::ControlFlow::Break;
+        }
+        let spring = 27. * elapsed;
+        let remaining = (1. + spring) * (-spring).exp();
+        bar.set_fraction(target - (target - origin) * remaining);
+        glib::ControlFlow::Continue
+    });
+}
+
 pub(super) fn state(widget: &gtk::Widget) -> (f64, f32) {
     let offset = widget
         .parent()
@@ -189,6 +287,51 @@ pub(super) struct Origin {
     bounds: graphene::Rect,
     content: Option<gtk::gsk::RenderNode>,
     radius: f32,
+}
+
+impl Origin {
+    pub(super) fn capture(widget: &gtk::Widget, bounds: graphene::Rect, radius: f32) -> Self {
+        let snapshot = gtk::Snapshot::new();
+        gtk::WidgetPaintable::new(Some(widget)).snapshot(
+            &snapshot, f64::from(bounds.width()), f64::from(bounds.height()),
+        );
+        Self { scales_page: false, bounds, content: snapshot.to_node(), radius }
+    }
+
+    pub(super) fn point(x: f32, y: f32) -> Self {
+        Self {
+            bounds: graphene::Rect::new(x - 9., y - 9., 18., 18.),
+            content: None,
+            scales_page: false,
+            radius: 9.,
+        }
+    }
+
+    pub(super) fn bounds(&self) -> graphene::Rect {
+        self.bounds
+    }
+}
+
+fn gdk_surface_fallback() -> gtk::gdk::RGBA {
+    gtk::gdk::RGBA::new(0.07, 0.07, 0.07, 1.)
+}
+
+fn container_reveal(amount: f32) -> f32 {
+    ((amount - 0.13) / 0.53).clamp(0., 1.)
+}
+
+fn paint_origin(snapshot: &gtk::Snapshot, origin: &Origin, bounds: &graphene::Rect, amount: f32) {
+    let opacity = (1. - amount / 0.54).clamp(0., 1.);
+    if let Some(content) = origin.content.as_ref().filter(|_| opacity > 0.) {
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(bounds.x(), bounds.y()));
+        let grow = 1. + amount * 0.25;
+        snapshot.scale(grow, grow);
+        snapshot.push_opacity(f64::from(opacity));
+        snapshot.append_node(content);
+        snapshot.pop();
+        snapshot.restore();
+    }
 }
 
 #[derive(Clone)]
@@ -265,7 +408,7 @@ mod stage {
                 return;
             };
             let t = passage.progress;
-            let spatial = 1. - (1. - t).powi(3);
+            let spatial = ease_out(t);
             let stage = self.obj();
             let area = stage.visible_area();
             if self.first_paint_us.get().is_none() {
@@ -341,7 +484,7 @@ mod stage {
                 let enter = (t - 0.22) / 0.78;
                 snapshot.save();
                 snapshot.translate(&graphene::Point::new(new_x, new_y));
-                snapshot.push_opacity(f64::from(1. - (1. - enter).powi(3)));
+                snapshot.push_opacity(f64::from(ease_out(enter)));
                 snapshot.append_node(&node);
                 snapshot.pop();
                 snapshot.restore();
@@ -408,7 +551,7 @@ impl Stage {
         passage: &Passage, origin: &Origin, reverse: bool, area: &graphene::Rect,
     ) {
         let progress = passage.progress.clamp(0., 1.);
-        let spatial = 1. - (1. - progress).powi(3);
+        let spatial = ease_out(progress);
         let amount = if reverse { 1. - spatial } else { spatial };
         let bounds = between(&origin.bounds, area, amount);
         let visible = bounds.intersection(area);
@@ -426,7 +569,7 @@ impl Stage {
         snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(bounds, corner));
         let background = self.surface_color();
         snapshot.append_color(&background, &bounds);
-        let reveal = ((amount - 0.13) / 0.53).clamp(0., 1.);
+        let reveal = container_reveal(amount);
         if reveal > 0. {
             snapshot.append_node(detail);
             if reveal < 1. {
@@ -435,19 +578,7 @@ impl Stage {
                 snapshot.append_color(&veil, &bounds);
             }
         }
-        if let Some(content) = origin.content.as_ref() {
-            let opacity = (1. - amount / 0.54).clamp(0., 1.);
-            if opacity > 0. {
-                snapshot.save();
-                snapshot.translate(&graphene::Point::new(bounds.x(), bounds.y()));
-                let grow = 1. + amount * 0.25;
-                snapshot.scale(grow, grow);
-                snapshot.push_opacity(f64::from(opacity));
-                snapshot.append_node(content);
-                snapshot.pop();
-                snapshot.restore();
-            }
-        }
+        paint_origin(snapshot, origin, &bounds, amount);
         snapshot.pop();
     }
 
@@ -460,7 +591,7 @@ impl Stage {
         };
         self.style_context()
             .lookup_color(role)
-            .unwrap_or_else(|| gtk::gdk::RGBA::new(0.07, 0.07, 0.07, 1.))
+            .unwrap_or_else(gdk_surface_fallback)
     }
 
     pub(super) fn origin(&self, widget: &impl IsA<gtk::Widget>) -> Option<Origin> {
@@ -535,6 +666,21 @@ impl Stage {
         }
     }
 
+    fn interrupt(&self) {
+        let imp = self.imp();
+        imp.active.take();
+        imp.origin.set(None);
+        imp.bounds.set(None);
+        imp.first_paint_us.set(None);
+        imp.home_bounds.set(None);
+        imp.frame_gaps.borrow_mut().clear();
+        if let Some(layer) = imp.home_layer.upgrade() {
+            layer.queue_draw();
+        }
+        self.finish_transition();
+        self.queue_draw();
+    }
+
     pub(super) fn transition(&self, pattern: Transition, mode: u32) {
         let imp = self.imp();
         if matches!(pattern, Transition::Content) && imp.active.borrow().is_some() {
@@ -546,11 +692,7 @@ impl Stage {
             layer.queue_draw();
         }
         if !enabled(mode) || !self.is_mapped() {
-            imp.active.take();
-            imp.origin.set(None);
-            imp.bounds.set(None);
-            imp.first_paint_us.set(None);
-            self.queue_draw();
+            self.interrupt();
             return;
         }
         let pattern = match pattern {
@@ -797,7 +939,7 @@ mod art {
             let Some(flight) = flight.as_ref() else {
                 return;
             };
-            let t = 1. - (1. - flight.progress).powi(3);
+            let t = ease_out(flight.progress);
             let mix = |a: f32, b: f32| a + (b - a) * t;
             let area = graphene::Rect::new(
                 mix(flight.source.x(), flight.destination.x()),

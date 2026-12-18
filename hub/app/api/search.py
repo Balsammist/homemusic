@@ -7,6 +7,7 @@ import logging
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import delete, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -156,16 +157,21 @@ async def search_tracks(q: str = Query(min_length=1), offset: int = Query(0, ge=
 @router.get("/providers", response_model=ProviderSearchOut)
 async def search_providers(q: str = Query(min_length=1), provider: str | None = None,
                            group: Literal["sources", "reuploads"] | None = None,
-                           user: User = Depends(current_user), audio_details: bool = False):
+                           user: User = Depends(current_user), audio_details: bool = False,
+                           picker: bool = False, without_hitmoz: bool = False,
+                           duration_s: int | None = Query(default=None, gt=0)):
     """Raw downloadable files. "Artist - Title" is split for ranking; otherwise results keep provider order.
     `group`: only the regular sources, or only re-uploads by small channels (slower: SoundCloud takes seconds).
     Each file can then be listened to and downloaded by its ref "file:<provider>:<provider_id>" (`app.listen`)."""
     artist, _, title = q.partition(" - ")
-    tq = TrackQuery(artist=artist.strip() if title else q.strip(), title=title.strip() if title else "")
+    tq = TrackQuery(artist=artist.strip() if title else q.strip(), title=title.strip() if title else "",
+                    duration_s=duration_s if picker else None)
     reuploads = {p.name for p in svc.reupload_providers()}
     names = [provider] if provider else [
         n for n in svc.providers if group is None or (n in reuploads) == (group == "reuploads")
     ]
+    if picker and without_hitmoz:
+        names = [name for name in names if name != "hitmoz"]
     out = ProviderSearchOut()
 
     async def one(name: str):
@@ -173,13 +179,14 @@ async def search_providers(q: str = Query(min_length=1), provider: str | None = 
         if p is None:
             return []
         try:
-            raw = await p.search(TrackQuery(artist=tq.artist, title=tq.title or ""), limit=15)
+            operation = p.search(tq, limit=8 if picker else 15)
+            raw = await asyncio.wait_for(operation, timeout=4) if picker else await operation
         except Exception as e:
             out.errors.append(f"{name}: {e}")
             return []
         if title:
-            ranked = rank_candidates(tq, raw, get_settings().cfg.matching)
-            return ranked or raw
+            ranked = rank_candidates(tq, raw, get_settings().cfg.matching, allow_missing_duration=picker)
+            return ranked if picker else ranked or raw
         return raw
 
     for lst in await asyncio.gather(*(one(n) for n in names)):
@@ -196,7 +203,7 @@ async def search_providers(q: str = Query(min_length=1), provider: str | None = 
                 return candidate
             async with limit:
                 try:
-                    enriched = await asyncio.wait_for(adapter.enrich(candidate), timeout=5)
+                    enriched = await asyncio.wait_for(adapter.enrich(candidate), timeout=1.2 if picker else 5)
                 except Exception:
                     return candidate
             if file_ref(enriched.provider, enriched.provider_id) != file_ref(candidate.provider, candidate.provider_id):
@@ -206,9 +213,50 @@ async def search_providers(q: str = Query(min_length=1), provider: str | None = 
         lead = {i for name in relevant for i in [
             index for index, row in enumerate(out.candidates) if row.provider == name
         ][:3]}
-        indices = sorted(lead)[:12]
+        indices = sorted(lead)[:2 if picker else 12]
         inspected = await asyncio.gather(*(details(out.candidates[i]) for i in indices))
         for index, candidate in zip(indices, inspected):
             out.candidates[index] = candidate
     await listen.remember_files(out.candidates)
     return out
+
+
+class SourceDetailsIn(BaseModel):
+    refs: list[str] = Field(max_length=32)
+
+
+@router.post("/provider-details", response_model=ProviderSearchOut)
+async def provider_details(body: SourceDetailsIn, _user: User = Depends(current_user)):
+    """Inspect exact files that provider search already returned, without repeating the search."""
+    limit = asyncio.Semaphore(6)
+
+    async def inspect(ref: str) -> Candidate | None:
+        async with limit:
+            candidate = await listen.file_candidate(ref)
+            if candidate is None:
+                return None
+            adapter = svc.providers.get(candidate.provider)
+            if not adapter or candidate.enriched or (candidate.bitrate_kbps and candidate.extra.get("size_mb")):
+                return candidate
+            # Hitmoz can serve the list quickly while individual track pages
+            # occasionally time out. Retry just those pages in this deferred pass.
+            attempts = 2 if candidate.provider == "hitmoz" else 1
+            for _ in range(attempts):
+                try:
+                    enriched = await asyncio.wait_for(adapter.enrich(candidate), timeout=2)
+                except TimeoutError:
+                    continue
+                except Exception:
+                    break
+                return enriched if file_ref(enriched.provider, enriched.provider_id) == ref else candidate
+            return candidate
+
+    found = await asyncio.gather(*(inspect(ref) for ref in dict.fromkeys(body.refs)))
+    candidates = [candidate for candidate in found if candidate is not None]
+    await listen.remember_files(candidates)
+    return ProviderSearchOut(candidates=candidates)
+
+
+@router.get("/download-providers")
+async def download_providers(_user: User = Depends(current_user)):
+    return [provider.name for provider in svc.provider_order(TrackQuery(artist="", title=""), for_download=True)]

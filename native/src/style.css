@@ -22,6 +22,7 @@ button.nav:checked { font-weight: 600; }
 .sidebar { padding: 16px 0; background: @hm_surface_container_low; border-radius: 24px; }
 .navigation-stage { background: @hm_surface_container_lowest; border-radius: 24px; }
 .content { padding: 16px 0 0; }
+.content.home-content { padding-top: 8px; }
 .now-panel { padding: 20px 0; background: @hm_surface_container_low; border-radius: 24px; }
 .section-title { font-size: 22px; line-height: 1.3; font-weight: 600; }
 .page-title { font-size: 36px; font-weight: 700; letter-spacing: -0.8px; }
@@ -105,8 +106,8 @@ button.queue-track { padding: 8px; border-radius: 12px; }
 button.panel-toggle.selected { background: @hm_secondary_container; color: @hm_primary; }
 .panel-tabs button { transition: background-color 180ms ease-out, color 180ms ease-out; }
 
-/* Full HD interaction polish: hover changes text, never the hit area. */
-button:hover, button.primary:hover, button.recommendation:hover, button.menu-item:hover, listview row:hover { background-color: transparent; color: @hm_primary; }
+button.flat:hover, button.menu-item:hover { background-color: alpha(@hm_on_surface, .08); }
+listview row:hover { background-color: alpha(@hm_on_surface, .08); }
 .player { padding-top: 6px; padding-bottom: 6px; }
 .mix-label { font-size: 15px; }
 .queue-row.insert-before { box-shadow: inset 0 2px @hm_primary; }
@@ -116,9 +117,11 @@ button:hover, button.primary:hover, button.recommendation:hover, button.menu-ite
 .player button.flat, .player button.toggle { background-image: none; border-radius: 999px; min-width: 28px; }
 .player button:checked { color: @hm_primary; background-color: @hm_secondary_container; }
 
-/* Preserve existing filled surfaces during hover; only foreground responds. */
-button.primary:hover { background-color: @hm_primary; color: @hm_on_primary; }
-button.tonal:hover, button.quick-card:hover, button.nav:checked:hover { background-color: @hm_secondary_container; color: @hm_on_secondary_container; }
+button.primary:hover { background-color: mix(@hm_primary, @hm_on_primary, .08); color: @hm_on_primary; }
+button.tonal:hover, button.quick-card:hover, button.nav:checked:hover {
+    background-color: mix(@hm_secondary_container, @hm_on_secondary_container, .08);
+    color: @hm_on_secondary_container;
+}
 button.recommendation:hover { background-color: @hm_surface_container; }
 
 .now-card { background-color: @hm_surface_container; border-radius: 16px; padding: 12px; }
@@ -145,11 +148,13 @@ button.album-tile:hover, button.queue-track:hover, .artist-track:hover {
 .sidebar scrollbar, .content scrollbar, .now-panel scrollbar { margin: 0; padding: 0; }
 .media-card .card-play { opacity: 0; transition: opacity 140ms ease-out; border-radius: 999px; }
 .media-card:hover .card-play, .media-card:focus-within .card-play,
-.persistent-card-play .media-card .card-play { opacity: 1; }
+.persistent-card-play .media-card .card-play, .media-card .card-play.collection-playing { opacity: 1; }
 .media-link { outline: none; }
 .keyboard-navigation .media-link:focus { outline: 2px solid @hm_primary; outline-offset: 1px; }
 .queue-list row, .compact .queue-list row { padding: 0; }
 .queue-list row:hover { background-color: transparent; }
+.history-list row { padding: 0 0 4px; }
+.history-list row:hover { background-color: transparent; }
 .queue-row { min-height: 64px; padding: 0 8px; border-radius: 12px; }
 .queue-row:hover { background-color: alpha(@hm_on_surface, 0.08); }
 .queue-section { padding: 16px 8px 4px; }
@@ -511,6 +516,10 @@ scrollbar slider:active, scrollbar .dragging slider { background: @hm_primary; }
 .reader-title { font-size: 30px; font-weight: 720; }
 .reader-byline button { padding: 5px 8px; min-height: 28px; }
 .reader-byline label { font-size: 14px; }
+.reader-byline .media-link:hover,
+.reader-byline .media-link:active,
+.reader-byline .media-link:focus-visible { color: @hm_primary; }
+.reader-byline .media-link:focus-visible { outline: 2px solid @hm_primary; outline-offset: -2px; }
 .now-byline-text { font-size: 14px; font-weight: 500; color: @hm_on_surface; }
 .now-byline-album { color: @hm_on_surface_variant; }
 button.flat.now-like { min-width: 24px; padding: 4px; }
@@ -532,6 +541,15 @@ scrollbar.horizontal .dragging slider, scrollbar.horizontal slider:active { min-
 }
 .source-choice:hover { background: @hm_surface_container_high; }
 .source-choice.source-selected { background: @hm_secondary_container; color: @hm_on_secondary_container; }
+button.source-flac-status:disabled {
+  opacity: 1;
+  background: @hm_secondary_container;
+  color: @hm_on_secondary_container;
+}
+.source-flac-status:disabled .muted { color: @hm_on_secondary_container; }
+.source-flac-status progressbar trough { min-height: 4px; background: @hm_outline; }
+.source-flac-status progressbar progress { min-height: 4px; background: @hm_primary; }
+
 .audio-source-state { color: @hm_primary; font-weight: 600; }
 .now-artist-card { border-radius: 16px; background: @hm_surface_container; }
 button.now-artist-about { padding: 0; color: white; border-radius: 8px; }
@@ -572,3 +590,119 @@ button.track-play .track-play-loading { color: @hm_primary; }
 .reader-lyrics-edit:checked { background: @hm_secondary_container; color: @hm_on_secondary_container; }
 .reader-lyrics-toolbar link { color: @hm_primary; }
 .reader-lyrics-editor { margin: 4px 24px; padding: 12px; border-radius: 16px; background: @hm_surface_container; }
+
+.download-dialog { padding: 18px 22px; }
+.download-dialog expander { padding: 6px 8px; }
+
+.download-batch-row .track-title { font-weight: 700; }
+
+@define-color hm_home_wave_shadow mix(@hm_primary, @hm_surface_container_high, .44);
+.home-wave-card {
+    border-radius: 28px;
+    background-image: linear-gradient(112deg, mix(@hm_surface, @hm_primary, .18) 14%,
+        mix(@hm_surface, @hm_primary, .23) 70%,
+        mix(@hm_surface, @hm_primary, .34));
+}
+.home-wave-content { margin: 0 16px 0 28px; }
+.home-wave-title { color: @hm_on_surface; font-size: 41px; font-weight: 800; letter-spacing: -0.065em; }
+.home-wave-caption { font-size: 15px; }
+.home-wave-actions { margin-top: 8px; }
+button.home-wave-play { min-height: 48px; min-width: 48px; padding: 0; }
+.home-wave-play .md-icon { font-size: 25px; }
+button.wave-settings-trigger {
+    color: @hm_on_secondary_container;
+    background: @hm_secondary_container;
+    border-radius: 99px;
+    padding: 0 12px;
+    min-height: 48px;
+}
+.wave-settings-trigger .md-icon { font-size: 19px; }
+button.wave-settings-trigger:hover { background: mix(@hm_secondary_container, @hm_on_secondary_container, .10); }
+.home-shape { color: @hm_primary; }
+.home-card-open, .home-card-open:hover, .home-card-open:active {
+    background: transparent;
+    color: @hm_on_surface;
+    padding: 0;
+    border-radius: 19px;
+}
+.home-card-open:focus-visible, .wave-chip:focus-visible, .wave-presets-edit:focus-visible {
+    outline: 2px solid @hm_primary;
+    outline-offset: -2px;
+}
+.home-card-play { border-radius: 99px; min-height: 48px; min-width: 48px; padding: 0; }
+.home-card-play:active { border-radius: 13px; }
+.home-recent-card, .home-empty-slot { background: @hm_surface_container_high; border-radius: 21px; }
+.home-empty-slot { opacity: .48; }
+.home-recent-card:hover { background: mix(@hm_surface_container_high, @hm_on_surface, .08); }
+.home-recent-card:active { background: mix(@hm_surface_container_high, @hm_on_surface, .12); }
+.home-recent-card .home-card-open { padding: 0 10px 0 7px; }
+.home-recent-card:hover .home-card-open, .home-recent-card:focus-within .home-card-open { padding-right: 48px; }
+.home-recent-card .media-cover { border-radius: 10px; }
+.home-item-title { color: @hm_on_surface; font-size: 14.4px; font-weight: 700; }
+.home-item-caption { font-size: 13px; }
+.home-shelf { margin-top: 25px; }
+.home-shelf-title { color: @hm_on_surface; font-size: 26px; font-weight: 740; letter-spacing: -0.035em; }
+.home-square-copy { margin: 0 3px 4px; }
+.home-square-mix:hover .home-item-title { color: @hm_primary; }
+.home-mood-card { border-radius: 25px; }
+.home-mood-copy { margin: 0 12px 12px 13px; }
+.home-mood-copy .home-item-title { color: white; }
+.home-mood-copy .home-item-caption { color: #f2f1e9; }
+.home-mood-card:hover .home-mood-copy .home-item-title { color: @hm_primary; }
+.home-mood-card .home-item-title { font-size: 21px; }
+.home-artist-mix-card .home-card-open {
+    background: @hm_surface_container;
+    border-radius: 22px;
+    padding: 12px;
+}
+.home-artist-mix-card:hover .home-item-title { color: @hm_primary; }
+.home-artist-cover { border-radius: 99px; }
+.compact .home-wave-title { font-size: 32px; }
+.compact .home-wave-content { margin-left: 16px; }
+.wave-settings-group {
+    border-radius: 18px;
+    padding: 12px;
+    background: @hm_surface_container;
+}
+.wave-preset-editor { border-top: 1px solid @hm_outline_variant; padding-top: 8px; }
+.wave-presets-edit { border-radius: 99px; min-height: 48px; min-width: 48px; padding: 0; color: @hm_on_surface_variant; }
+.wave-presets-edit .md-icon { color: @hm_on_surface_variant; }
+.wave-presets-edit:hover { background: @hm_surface_container_highest; }
+.wave-presets-edit:checked { background: @hm_secondary_container; color: @hm_on_secondary_container; }
+.wave-advanced > title { padding: 10px 12px; border-radius: 18px; background: @hm_surface_container_high; }
+.wave-dialog-header { padding: 12px 16px 4px; }
+.wave-dialog-close { min-width: 48px; min-height: 48px; padding: 0; }
+.wave-dialog-footer { padding: 11px 18px; }
+.wave-tuning flowboxchild { padding: 0; }
+.wave-control-label { color: @hm_on_surface_variant; font-weight: 600; }
+.wave-custom { color: @hm_primary; padding: 4px 8px; }
+button.wave-chip {
+    border: 0;
+    border-radius: 12px;
+    min-height: 48px;
+    min-width: 48px;
+    padding: 0;
+    background: transparent;
+}
+button.wave-chip label {
+    min-height: 32px;
+    border-radius: 8px;
+    padding: 0 12px;
+    color: @hm_on_surface;
+    background: @hm_surface_container_high;
+}
+button.wave-chip:hover label { background: mix(@hm_surface_container_high, @hm_primary, .17); }
+button.wave-chip:active label { background: mix(@hm_surface_container_high, @hm_primary, .23); }
+button.wave-chip:checked label { background: @hm_primary; color: @hm_on_primary; font-weight: 650; }
+
+.wave-tuning scale highlight { background-color: @hm_primary; }
+.wave-tuning scale slider { background-color: @hm_primary; }
+.wave-tuning scale value { color: @hm_on_surface_variant; }
+.download-dialog progressbar text { color: @hm_on_surface_variant; }
+.download-dialog progressbar trough { background-color: @hm_outline_variant; }
+.download-dialog progressbar progress { background-color: @hm_primary; }
+.download-dialog checkbutton check:checked {
+    background-color: @hm_primary;
+    color: @hm_on_primary;
+    border-color: @hm_primary;
+}

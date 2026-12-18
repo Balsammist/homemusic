@@ -893,9 +893,24 @@ export interface HealthOut {
 
 // --- listening data (MIXES.md 3.2) -----------------------------------------------------------------
 
-export type PlayKind = 'start' | 'progress' | 'interrupted' | 'error' | 'skip' | 'finish' | 'like' | 'unlike' | 'dislike' | 'undislike';
+export type RecommendationEvent = 'exposure' | 'select' | 'replay' | 'save';
+export type PlayKind = 'start' | 'progress' | 'interrupted' | 'error' | 'skip' | 'finish' | 'like' | 'unlike' | 'dislike' | 'undislike' | RecommendationEvent;
 
-export interface PlayEventIn {
+export interface WaveOffer {
+  request_id: string;
+  offer_id: string;
+  item_id: string;
+  session_id: string;
+  preset_id?: string | null;
+  preset_revision?: number | null;
+  recommendation_source: string;
+  ranker_version: string;
+  model_version: string;
+  buffer_revision: number;
+  explanation?: string[];
+}
+
+export interface PlayEventIn extends Partial<Omit<WaveOffer, 'buffer_revision' | 'explanation'>> {
   target_type?: FavoriteType;
   nd_album_id?: string | null;
   nd_artist_id?: string | null;
@@ -920,6 +935,7 @@ export interface PlayEventIn {
   launch_id?: string | null;
   /** where the list was launched: `mix_page`, `mix_page_track`, `album`, `search`, `wave`… */
   launch_origin?: LaunchOrigin | null;
+  end_reason?: string;
 }
 
 /** Where in the interface a list or a wave was launched (INSIGHTS.md 6.3, 6.5): `^[a-z][a-z0-9_]*$`, ≤ 32. */
@@ -1003,6 +1019,22 @@ export interface MixTodayOut {
   onboarding: boolean;
 }
 
+export interface PersonalMixGroup {
+  id: string;
+  title: string;
+  mix_id?: number;
+  kind?: 'daily' | 'supermix' | 'new_releases';
+  tracks: MixTrackOut[];
+}
+
+export interface PersonalMixesOut {
+  groups: PersonalMixGroup[];
+  day: ISODate;
+  building: boolean;
+  snapshot_id: number | null;
+  next_refresh_at: number;
+}
+
 export interface MixSettingsIn {
   mode?: MixMode;
   mix_hour?: number;
@@ -1025,10 +1057,37 @@ export interface WaveSeedIn {
   by_artist?: boolean;
 }
 
-export interface WaveStartIn {
+export interface WaveOptions {
   seed?: WaveSeedIn | null;
   mode?: MixMode | null;
-  language_policy?: WaveLanguagePolicy;
+  language_policy?: WaveLanguagePolicy | null;
+  mood?: 'calm' | 'energetic' | null;
+  seed_as_anchor?: boolean;
+  tuning?: WaveTuning | null;
+}
+
+export interface WaveTuning {
+  novelty?: number | null;
+  new_artists?: number | null;
+  audio_weight?: number;
+  session_weight?: number;
+  artist_gap?: number;
+  repeat_days?: number;
+  genres?: string[];
+  strict_genre?: boolean;
+}
+
+export interface WavePreset {
+  id: string;
+  revision: number;
+  name: string;
+  options: WaveOptions;
+  builtin: boolean;
+}
+
+export interface WaveStartIn extends WaveOptions {
+  preset_id?: string;
+  preset_revision?: number;
   /** analytics only: where it was started (`home_card`, `catalog_card`, `track_menu`, `artist_menu`, `player`,
    * `artist_page`, `radio`, `search_file`; the app's `restart`), the client (`pwa`, `pwa-app`) */
   origin?: WaveOrigin | null;
@@ -1059,6 +1118,8 @@ export type WaveOrigin = 'home_card' | 'catalog_card' | 'track_menu' | 'artist_m
   | 'search_file' | 'restart';
 
 export interface WaveNextIn {
+  buffer_revision?: number;
+  request_id?: string;
   /** the events since the previous call (the same ones go to /api/plays/events: one event_id is stored once) */
   played: PlayEventIn[];
   /** refs of the wave's tracks still ahead in the player, not started: the answer replaces them */
@@ -1072,6 +1133,8 @@ export interface WaveTrackOut extends TrackOut {
   sim?: number | null;
   vocal_language?: VocalObservation | null;
   vocal_language_ref?: string | null;
+  wave_playback_ref?: string | null;
+  offer?: WaveOffer | null;
 }
 
 // «Умное перемешивание» (MIXES.md 8, hub/API.md «Умное перемешивание»)
@@ -1122,6 +1185,9 @@ export interface SmartAddOut {
 
 export interface WaveOut {
   session_id: string;
+  buffer_revision?: number;
+  preset_id?: string | null;
+  preset_revision?: number | null;
   title: string;
   mode: MixMode;
   seed?: { ref?: string; artist_ref?: string; nd_artist_id?: string; artist?: string; title?: string } | null;
@@ -1131,5 +1197,5 @@ export interface WaveOut {
   pending: boolean;
   recorded?: PlayEventsOut | null;
   language_policy?: WaveLanguagePolicy | null;
-  deficit?: 'language_candidates_exhausted' | null;
+  deficit?: 'language_candidates_exhausted' | 'genre_candidates_exhausted' | null;
 }

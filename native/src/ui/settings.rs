@@ -1694,9 +1694,17 @@ impl Ui {
             "В строгом режиме нужны треки с известным языком вокала.",
             "wave_language",
             WAVE_LANGUAGES,
-            wave_language_index(),
+            self.wave_tuning.selected().language_index(),
             |index| json!(index),
-            |_| {},
+            |ui| {
+                let mut choice = ui.wave_tuning.selected();
+                choice.preset = None;
+                let index = wave_language_index();
+                if index == 6 { return; }
+                let saved = wave_payload("home_card", None, index, 0);
+                choice.options["language_policy"] = saved["language_policy"].clone();
+                ui.change_wave_settings(choice);
+            },
         );
         let sound = group(page, "Звук");
         let volume = gtk::Scale::new(
@@ -1857,6 +1865,203 @@ impl Ui {
         );
     }
 
+    fn torrent_settings(self: &Rc<Self>, page: &gtk::Box) {
+        let options = group(page, "RuTracker");
+        let status = label("Получаем настройки аккаунта…", "muted");
+        status.set_wrap(true);
+        options.append(&status);
+        let switches = Rc::new(RefCell::new(Vec::<(&str, gtk::Switch)>::new()));
+        let loading = Rc::new(Cell::new(false));
+        for (key, title, explanation) in [
+            ("enabled", "Загрузки с RuTracker", "BitTorrent использует прямое подключение с IP РФ."),
+            ("flac", "Скачивать FLAC", "Показывает загрузку FLAC в источниках аудио."),
+            ("mp3", "Скачивать MP3", "Добавляет RuTracker MP3 в выбор источника загрузки."),
+            ("fallback", "Пробовать запасные раздачи", "Продолжает поиск, если первая раздача недоступна или запись не совпадает."),
+            ("reuse", "Проверять знакомые раздачи первыми", "Использует раздачи, из которых уже скачаны треки исполнителя."),
+            ("seeding", "Раздавать скачанное", "Сохраняет оригинальные части новых раздач в пределах заданных лимитов."),
+        ] {
+            let switch = gtk::Switch::new();
+            switch.set_widget_name(&format!("torrent-settings-{key}"));
+            switch.set_sensitive(false);
+            options.append(&row(title, explanation, &switch));
+            switches.borrow_mut().push((key, switch));
+        }
+        let rate = gtk::SpinButton::with_range(16., 20480., 16.);
+        rate.set_value(256.);
+        rate.set_widget_name("torrent-seed-speed");
+        let storage = gtk::SpinButton::with_range(1., 128., 1.);
+        storage.set_value(4.);
+        storage.set_widget_name("torrent-seed-storage");
+        options.append(&row("Скорость отдачи, КиБ/с", "Лимит для всех ваших раздач.", &rate));
+        options.append(&row("Хранилище отдачи, ГиБ", "Изменение лимита применяется к новым блокам.", &storage));
+        let save_limits = button("Сохранить лимиты", None, "tonal");
+        save_limits.set_widget_name("torrent-seed-save");
+        save_limits.set_sensitive(false);
+        options.append(&save_limits);
+        let restore = button("Проверить старые загрузки", None, "tonal");
+        restore.set_widget_name("torrent-seed-restore");
+        restore.set_sensitive(false);
+        let restore_status = label("", "muted");
+        restore_status.set_widget_name("torrent-seed-restore-result");
+        restore_status.set_wrap(true);
+        restore_status.set_selectable(true);
+        let report = gtk::Expander::new(Some("Результат проверки оригиналов"));
+        report.set_child(Some(&restore_status));
+        report.set_visible(false);
+        options.append(&restore);
+        options.append(&report);
+        let ui = Rc::downgrade(self);
+        let report_display = report.downgrade();
+        let restore_display = restore_status.downgrade();
+        restore.connect_clicked(move |button| {
+            let (Some(u), Some(report), Some(status)) = (ui.upgrade(), report_display.upgrade(), restore_display.upgrade()) else { return };
+            let api = u.api.clone();
+            let (send, receive) = async_channel::bounded(1);
+            if !details::reader_workers().run(move || {
+                let result = api.post_with_status("/api/downloads/rutracker/seeding/restore", json!({}), Duration::from_secs(120));
+                let _ = send.send_blocking(result);
+            }) { return; }
+            button.set_sensitive(false);
+            report.set_visible(true);
+            report.set_expanded(true);
+            status.set_text("Сверяем оригинальные байты сохранённых раздач…");
+            let button = button.downgrade();
+            glib::spawn_future_local(async move {
+                match receive.recv().await {
+                    Ok(Ok(value)) => {
+                        let rows = value["results"].as_array().into_iter().flatten().map(|item| {
+                            let outcome = if item["retained"] == true { "Готов к раздаче" }
+                                else { item["error"].as_str().unwrap_or("Оригинал недоступен") };
+                            format!("{} · {outcome}", text(item, "title"))
+                        }).collect::<Vec<_>>();
+                        status.set_text(&if rows.is_empty() { "Нет старых раздач для проверки.".into() } else { rows.join("\n") });
+                    }
+                    Ok(Err((_, message))) => status.set_text(&message),
+                    Err(_) => status.set_text("Hub не вернул результат сверки."),
+                }
+                if let Some(button) = button.upgrade() { button.set_sensitive(true); }
+            });
+        });
+        let apply = Rc::new({
+            let loading = loading.clone();
+            let status = status.downgrade();
+            let limits = (rate.downgrade(), storage.downgrade(), save_limits.downgrade());
+            let restore = restore.downgrade();
+            let controls = switches.borrow().iter().map(|(key, widget)| (*key, widget.downgrade())).collect::<Vec<_>>();
+            move |value: &Value| {
+                loading.set(true);
+                let available = value["configured"] == true;
+                for (key, widget) in &controls {
+                    if let Some(widget) = widget.upgrade() {
+                        widget.set_active(value[*key] == true);
+                        widget.set_sensitive(available && (*key == "enabled" || value["enabled"] == true));
+                    }
+                }
+                if let Some(restore) = restore.upgrade() {
+                    restore.set_sensitive(available && value["enabled"] == true && value["seeding"] == true);
+                }
+                if let (Some(rate), Some(storage), Some(save)) = (limits.0.upgrade(), limits.1.upgrade(), limits.2.upgrade()) {
+                    rate.set_value(value["seed_upload_kib"].as_f64().unwrap_or(256.));
+                    storage.set_value(value["seed_storage_gib"].as_f64().unwrap_or(4.));
+                    let enabled = available && value["enabled"] == true;
+                    rate.set_sensitive(enabled);
+                    storage.set_sensitive(enabled);
+                    save.set_sensitive(enabled);
+                }
+                loading.set(false);
+                if let Some(status) = status.upgrade() {
+                    status.set_text(if available { "" } else { "RuTracker недоступен на сервере." });
+                    status.set_visible(!available);
+                }
+            }
+        });
+        let saved = Rc::new(RefCell::new(Value::Null));
+        for (key, widget) in switches.borrow().iter() {
+            let key = *key;
+            let u = Rc::downgrade(self);
+            let loading = loading.clone();
+            let apply = apply.clone();
+            let saved = saved.clone();
+            let options = options.downgrade();
+            widget.connect_active_notify(move |widget| {
+                if loading.get() { return };
+                let (Some(u), Some(options)) = (u.upgrade(), options.upgrade()) else { return };
+                let api = u.api.clone();
+                let enabled = widget.is_active();
+                let (send, receive) = async_channel::bounded(1);
+                if !u.net.run(move || {
+                    let result = api.post_with_status("/api/downloads/rutracker/settings",
+                                                     json!({ (key): enabled }), Duration::from_secs(8));
+                    let _ = send.send_blocking(result);
+                }) {
+                    apply(&saved.borrow());
+                    u.notice("Не удалось сохранить настройки RuTracker.", true);
+                    return;
+                }
+                options.set_sensitive(false);
+                let apply = apply.clone();
+                let saved = saved.clone();
+                glib::spawn_future_local(async move {
+                    match receive.recv().await {
+                        Ok(Ok(value)) => { saved.replace(value); }
+                        Ok(Err((_, error))) => u.notice(&error, true),
+                        Err(_) => u.notice("Hub не сохранил настройки RuTracker.", true),
+                    }
+                    apply(&saved.borrow());
+                    options.set_sensitive(true);
+                });
+            });
+        }
+        let ui = Rc::downgrade(self);
+        let apply_limits = apply.clone();
+        let limit_state = saved.clone();
+        let rate = rate.downgrade();
+        let storage = storage.downgrade();
+        save_limits.connect_clicked(move |button| {
+            let (Some(u), Some(rate), Some(storage)) = (ui.upgrade(), rate.upgrade(), storage.upgrade()) else { return };
+            let payload = json!({"seed_upload_kib": rate.value_as_int(), "seed_storage_gib": storage.value_as_int()});
+            let api = u.api.clone();
+            let (send, receive) = async_channel::bounded(1);
+            if !u.net.run(move || {
+                let result = api.post_with_status("/api/downloads/rutracker/settings", payload, Duration::from_secs(8));
+                let _ = send.send_blocking(result);
+            }) { return; }
+            button.set_sensitive(false);
+            let button = button.downgrade();
+            let apply = apply_limits.clone();
+            let state = limit_state.clone();
+            glib::spawn_future_local(async move {
+                match receive.recv().await {
+                    Ok(Ok(value)) => {
+                        apply(&value);
+                        state.replace(value);
+                        u.notice("Лимиты отдачи сохранены.", false);
+                    }
+                    Ok(Err((_, message))) => u.notice(&message, true),
+                    Err(_) => u.notice("Hub не сохранил лимиты отдачи.", true),
+                }
+                if let Some(button) = button.upgrade() { button.set_sensitive(true); }
+            });
+        });
+        let api = self.api.clone();
+        let (send, receive) = async_channel::bounded(1);
+        if self.net.run(move || {
+            let _ = send.send_blocking(api.get_with_timeout("/api/downloads/rutracker/settings", Duration::from_secs(8)));
+        }) {
+            glib::spawn_future_local(async move {
+                match receive.recv().await {
+                    Ok(Ok(value)) => {
+                        apply(&value);
+                        saved.replace(value);
+                    }
+                    _ => status.set_text("Не удалось загрузить настройки RuTracker."),
+                }
+            });
+        } else {
+            apply(&Value::Null);
+        }
+    }
+
     fn download_settings(self: &Rc<Self>, page: &gtk::Box) {
         let files = group(page, "Файлы рядом с треком");
         for (title, explanation, key) in [
@@ -1886,6 +2091,7 @@ impl Ui {
             |u| u.navigate("download_jobs", true),
         );
         self.reset_section(page, "Сбросить параметры загрузок", DOWNLOADS, |_| {});
+        self.torrent_settings(page);
     }
 
     fn navigation_settings(self: &Rc<Self>, page: &gtk::Box) {
@@ -1897,28 +2103,6 @@ impl Ui {
             "home_show_mixes",
             true,
             |_, _| {},
-        );
-        self.toggle(
-            &home,
-            "Волны по вашим трекам",
-            "Показывает рекомендации на основе треков.",
-            "home_show_waves",
-            true,
-            |_, _| {},
-        );
-        self.choice(
-            &home,
-            "Столбцы миксов",
-            "Максимум карточек в строке на Главной.",
-            "home_grid_columns",
-            &["2", "3", "4", "5", "6"],
-            read_pref("home_grid_columns")
-                .as_u64()
-                .unwrap_or(6)
-                .clamp(2, 6) as u32
-                - 2,
-            |index| json!(index + 2),
-            |_| {},
         );
         let startup = group(page, "При запуске");
         let saved = read_pref("startup_page");
@@ -1980,8 +2164,6 @@ impl Ui {
             &[
                 "startup_page",
                 "home_show_mixes",
-                "home_show_waves",
-                "home_grid_columns",
                 "right_panel_startup",
                 "default_search_scope",
                 "default_search_kind",
@@ -2747,8 +2929,10 @@ fn in_player_preview(widget: &gtk::Widget) -> bool {
         .any(|widget| widget.has_css_class("interactive-player-preview"))
 }
 
+
 pub(super) const WAVE_LANGUAGES: &[&str] = &[
     "Любой", "Только русский", "Только английский", "Предпочитать русский", "Предпочитать английский",
+    "Без вокала", "Свой фильтр",
 ];
 
 pub(super) fn wave_language_index() -> u32 {

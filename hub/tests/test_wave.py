@@ -250,7 +250,8 @@ async def env(hub_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         with respx.mock(assert_all_called=False) as mock:
             mock.route(host="navidrome.test").mock(side_effect=nd.handler)
             async with app_client(app) as client:
-                yield {"client": client, "nd": nd, "admin": await user_id("admin"), "prefetched": prefetched, "warmed": warmed}
+                yield {"app": app, "client": client, "nd": nd, "admin": await user_id("admin"),
+                       "prefetched": prefetched, "warmed": warmed}
 
 
 def fake_sources(monkeypatch: pytest.MonkeyPatch, tracks: list[CatalogTrack],
@@ -803,13 +804,22 @@ def test_append_sequencing_respects_artists_already_buffered():
     assert tracks[0].track.ref == "dz:2"
 
 
-async def test_personal_endpoint_prepares_geometry_and_preserves_local_identity(env, monkeypatch):
+async def test_personal_worker_publishes_stable_snapshots_with_local_identity(env, monkeypatch):
+    from datetime import date
     from types import SimpleNamespace
+
+    from sqlalchemy import update
+    from app.catalog.models import CatalogTrack
+    from app.db import session_scope
+    from app.mixes import genres, personal_store
     from app.mixes.taste import TasteTrack
+    from app.mixes.taste_math import V2Profile
+    from app.models import Job, Mix
+
     prepared = []
     tracks = {f"nd:{i}": TasteTrack(key=f"nd:{i}", nd_song_id=str(i), artist=f"Artist {i//2}",
-                                  title=f"Track {i}", score=1) for i in range(4)}
-    p = SimpleNamespace(tracks=tracks, geometry=None)
+                                  title=f"Track {i}", score=1, liked=True) for i in range(4)}
+    p = V2Profile(user_id=env["admin"], now=NOW, tracks=tracks, by_id={key: key for key in tracks})
 
     async def build_profile(*args, **kwargs):
         return p
@@ -817,25 +827,102 @@ async def test_personal_endpoint_prepares_geometry_and_preserves_local_identity(
     async def prepare(profile):
         prepared.append(profile)
         profile.geometry = SimpleNamespace(facets=[
-            SimpleNamespace(id=f"direction-{n}", weight=1, members=[f"nd:{n*2}", f"nd:{n*2+1}"])
+            SimpleNamespace(id=f"direction-{len(prepared)}-{n}", weight=1,
+                            members=[f"nd:{n*2}", f"nd:{n*2+1}"], center=[])
             for n in range(2)])
         profile.artist_names = {}
 
     for i in range(4):
         env["nd"].songs[str(i)] = {"id": str(i), "title": f"Track {i}", "artist": f"Artist {i//2}",
-                                  "duration": 180 + i, "albumId": "local-album", "coverArt": f"cover-{i}"}
-    monkeypatch.setattr("app.mixes.taste.build_profile", build_profile)
+                                  "duration": 180 + i, "albumId": f"local-album-{i // 2}", "coverArt": f"cover-{i}"}
+    monkeypatch.setattr(personal_store, "build_profile", build_profile)
     monkeypatch.setattr("app.mixes.taste_select.prepare", prepare)
-    response = await env["client"].get("/api/mixes/personal")
+    async def more():
+        return [CatalogTrack(ref=f"hm:{index}", source="hm", id=str(index), title=f"Catalog song {index}",
+                             artist=f"Catalog artist {index}", album_title=f"Catalog album {index}", duration_s=200)
+                for index in range(6)]
+
+    async def evidence(refs):
+        return {ref: {"ambient"} for ref in refs & {"hm:0", "hm:1"}}
+
+    monkeypatch.setattr(build, "generators", lambda p, seeds: {"stash": more})
+    monkeypatch.setattr(genres, "evidence", evidence)
+    client = env["client"]
+    assert (await client.get("/api/mixes/personal")).json()["groups"] == []
+    assert prepared == []
+    assert (await client.post("/api/mixes/personal/refresh")).json() == {"queued": True}
+    assert (await client.post("/api/mixes/personal/refresh")).json() == {"queued": False}
+    async with session_scope() as s:
+        job = await s.scalar(select(Job).where(Job.kind == personal_store.KIND))
+    await personal_store.handle_build(job)
+    response = await client.get("/api/mixes/personal")
     assert response.status_code == 200, response.text
     body = response.json()
     assert prepared == [p] and body["basis"] == "taste_facets"
     assert body["next_refresh_at"] > 0 and len(body["day"]) == 10
-    assert len(body["groups"]) == 3 and body["groups"][0]["id"] == "supermix"
+    assert [g["kind"] for g in body["groups"]] == ["supermix", "daily", "daily", "mood"]
+    assert body["groups"][-1]["mood"] == "calm"
+    taken = set()
     for group in body["groups"]:
+        artists = {t["artist"] for t in group["tracks"]}
+        assert not taken.intersection(artists)
+        taken.update(artists)
+        if group["kind"] != "daily":
+            continue
+        assert group["description"] == group["tracks"][0]["artist"]
         assert all(t["owned"] and t["nd_song_id"] == t["id"] for t in group["tracks"])
         assert all(t["duration_s"] >= 180 and t["cover_small_url"].startswith("/api/nd/cover/")
-                   and t["album_ref"] == "nd:local-album" for t in group["tracks"])
+                   and t["album_ref"].startswith("nd:local-album-") for t in group["tracks"])
+    assert (await client.get("/api/mixes/personal")).json() == body
+    assert prepared == [p]
+    assert (await client.get("/api/mixes/today")).json()["mix"] is None
+    group_id = body["groups"][1]["id"]
+    rename = await client.patch(f"/api/mixes/personal/{group_id}", json={"title": "Моя подборка"})
+    assert rename.status_code == 200
+    async with session_scope() as s:
+        original = await s.get(Job, job.id)
+        original.status = "done"
+    assert (await client.post("/api/mixes/personal/not-a-mix/refresh")).status_code == 404
+    assert (await client.post(f"/api/mixes/personal/{group_id}/refresh")).json() == {"queued": True}
+    assert (await client.post(f"/api/mixes/personal/{group_id}/refresh")).json() == {"queued": False}
+    before = (await client.get("/api/mixes/personal")).json()
+    async with session_scope() as s:
+        targeted = await s.scalar(select(Job).where(Job.kind == personal_store.KIND, Job.id > job.id))
+    await personal_store.handle_build(targeted)
+    refreshed = (await client.get("/api/mixes/personal")).json()
+    assert refreshed["snapshot_id"] == body["snapshot_id"]
+    assert refreshed["groups"][1]["mix_id"] != before["groups"][1]["mix_id"]
+    assert refreshed["groups"][1]["title"] == "Моя подборка"
+    assert {t["artist"] for t in refreshed["groups"][1]["tracks"]} == {"Artist 0"}
+    assert [g for g in refreshed["groups"] if g["id"] != group_id] == [
+        g for g in before["groups"] if g["id"] != group_id]
+    await personal_store.handle_build(targeted)
+    assert (await client.get("/api/mixes/personal")).json() == refreshed
+    later = Job(id=targeted.id + 1, payload_json={**job.payload_json, "period": "2099-01-01"})
+    await personal_store.handle_build(later)
+    rebuilt = (await client.get("/api/mixes/personal")).json()
+    assert rebuilt["snapshot_id"] > body["snapshot_id"]
+    assert len(prepared) == 3
+    assert {g["id"] for g in rebuilt["groups"]} == {g["id"] for g in body["groups"]}
+    assert next(g["title"] for g in rebuilt["groups"] if g["id"] == group_id) == "Моя подборка"
+    async with session_scope() as s:
+        assert await personal_store.publish(s, user_id=env["admin"], period=NOW.date(), job_id=later.id + 1,
+                                            basis="artists", directions=[]) is None
+    assert (await client.get("/api/mixes/personal")).json() == rebuilt
+
+    # Previously published rows cannot prove edition-wide disjointness.
+    async with session_scope() as s:
+        await s.execute(update(Mix).where(Mix.personal_snapshot_id == rebuilt["snapshot_id"]).values(stats_json={}))
+        old_job = dict(later.payload_json)
+        old_job.pop("edition")
+        s.add(Job(id=later.id, kind=personal_store.KIND, status="done", payload_json=old_job))
+    legacy = (await client.get("/api/mixes/personal")).json()
+    assert legacy["groups"] == [] and legacy["snapshot_id"] is None and legacy["building"]
+    assert (await client.post(f"/api/mixes/personal/{group_id}/refresh")).status_code == 404
+    async with session_scope() as s:
+        previous_refresh = await s.get(Job, targeted.id)
+        previous_refresh.status = "done"
+        assert await personal_store.request(s, env["admin"], date.fromisoformat(old_job["period"]))
 
 
 def test_measured_continuity_prefers_nearby_sound_without_forcing_it():

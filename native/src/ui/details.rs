@@ -6,9 +6,10 @@ use gtk::{glib, prelude::*};
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     rc::Rc,
-    sync::OnceLock,
-    time::Duration,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 pub(super) fn reader_workers() -> &'static super::Network {
@@ -34,16 +35,39 @@ fn update_test_state(generation: u64, update: impl FnOnce(&mut Value)) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LyricDocument {
+    Plain,
+    Synced,
+}
+
+impl LyricDocument {
+    fn from_lyrics(lyrics: &Lyrics) -> Option<Self> {
+        match lyrics {
+            Lyrics::Plain(_) => Some(Self::Plain),
+            Lyrics::Synced(_) => Some(Self::Synced),
+            Lyrics::Notice(_) => None,
+        }
+    }
+
+    fn should_show(previous: Option<(u64, Self)>, request: u64, next: Option<Self>) -> bool {
+        !matches!(previous, Some((id, kind)) if id == request
+            && !(kind == Self::Plain && next == Some(Self::Synced)))
+    }
+}
+
 enum Event {
     Lyrics(u64, Result<super::lyric_sources::Match, String>, Vec<String>),
     Translation(u64, Result<Vec<String>, String>),
     Info(Result<Info, String>),
+    CachedInfo(Info),
     Metadata(TrackFacts),
     LastFm(lastfm::Entry),
+    LastFmStatus(lastfm::Failure),
     YoutubeViews(String, u64),
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct Info {
     text: String,
     source: Option<(String, String)>,
@@ -82,14 +106,12 @@ pub(super) struct LyricWord {
     pub(super) byte_end: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Lyrics {
     Synced(Vec<LyricLine>),
     Plain(String),
     Notice(String),
 }
-
-pub(super) type LyricPrefetch = OnceLock<Result<super::lyric_sources::Match, String>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LyricsRequest {
@@ -103,12 +125,35 @@ struct LyricRow {
     label: gtk::Label,
     ink: super::lyric_display::LyricInk,
     subtitle: Option<gtk::Label>,
-    translation: gtk::Label,
+    translation: RefCell<Option<gtk::Label>>,
     container: super::lyric_display::LyricVisual,
     glyph_ends: Vec<usize>,
     backing: Option<BackingVocal>,
-    active: Cell<bool>,
+    phase: Cell<&'static str>,
     paint: Cell<Option<LyricPaint>>,
+}
+
+impl LyricRow {
+    fn set_translation(&self, words: &str, appearance: super::settings::LyricsAppearance) {
+        let mut translation = self.translation.borrow_mut();
+        if words.trim().is_empty() {
+            if let Some(label) = translation.as_ref() {
+                label.set_visible(false);
+            }
+            return;
+        }
+        let label = translation.get_or_insert_with(|| {
+            let label = text("");
+            label.add_css_class("lyrics-subtitle");
+            self.container.append(&label);
+            label
+        });
+        let active = self.phase.get() == "karaoke-active";
+        appearance.format_line(label, active, self.line.alternate);
+        label.set_opacity(if active { 1. } else { 0.52 });
+        label.set_text(words);
+        label.set_visible(true);
+    }
 }
 
 struct BackingVocal {
@@ -266,12 +311,38 @@ pub(super) fn paint_highlight(
 }
 
 pub(super) struct TrackReader {
-    pub audio: gtk::Widget,
+    pub audio: Rc<dyn Fn() -> Option<gtk::Widget>>,
     pub current: Rc<dyn Fn() -> Option<Track>>,
     pub playing: Rc<dyn Fn() -> bool>,
     pub switch: Rc<dyn Fn(Track, String, bool, bool)>,
     pub initial_tab: String,
     pub reload_lyrics: Rc<dyn Fn()>,
+}
+
+#[derive(Clone, Copy)]
+struct LyricsEntrance {
+    duration_us: i64,
+    last_frame: Option<i64>,
+    elapsed_us: i64,
+}
+
+impl LyricsEntrance {
+    fn paint(state: &Cell<Option<Self>>, viewport: &gtk::ScrolledWindow, frame: i64) {
+        let Some(mut entrance) = state.get() else { return };
+        if let Some(last) = entrance.last_frame.replace(frame) {
+            // Keep the remaining fade visible after a delayed GTK frame.
+            entrance.elapsed_us += (frame - last).clamp(0, 25_000);
+        }
+        let progress = (entrance.elapsed_us as f32 / entrance.duration_us as f32).min(1.);
+        if progress >= 1. || !super::motion::enabled(1) {
+            viewport.set_opacity(1.);
+            state.set(None);
+        } else {
+            // Fade only the clipped viewport. The document may be many screens tall.
+            viewport.set_opacity(f64::from(super::motion::ease_out(progress)));
+            state.set(Some(entrance));
+        }
+    }
 }
 
 pub(super) struct LyricsSurface {
@@ -282,7 +353,9 @@ pub(super) struct LyricsSurface {
     sync: gtk::ToggleButton,
     rows: Rc<RefCell<Vec<LyricRow>>>,
     gaps: Rc<RefCell<Vec<super::lyric_display::GapIndicator>>>,
-    active: Rc<Cell<Option<usize>>>,
+    initial_anchor: Rc<Cell<bool>>,
+    building_rows: Rc<Cell<bool>>,
+    entrance: Rc<Cell<Option<LyricsEntrance>>>,
     appearance: Rc<Cell<super::settings::LyricsAppearance>>,
 }
 
@@ -373,7 +446,9 @@ impl LyricsSurface {
         column.set_vexpand(true);
         Self {
             root: column, body: lyrics_box, scroll: lyrics_scroll, line_box: lines_box, sync,
-            rows: Rc::default(), gaps: Rc::default(), active: Rc::default(),
+            rows: Rc::default(), gaps: Rc::default(), initial_anchor: Rc::default(),
+            building_rows: Rc::default(),
+            entrance: Rc::default(),
             appearance: Rc::new(Cell::new(appearance)),
         }
     }
@@ -394,22 +469,49 @@ impl LyricsSurface {
         self.gaps.borrow_mut().clear();
         self.line_box.set_margin_top(0);
         self.line_box.set_margin_bottom(0);
-        self.active.set(None);
+        self.building_rows.set(false);
+        self.prepare_opening(false, 0);
+        self.scroll.set_opacity(1.);
         self.sync.set_visible(false);
+    }
+
+    fn prepare_opening(&self, follow: bool, mode: u32) {
+        let pending = follow && self.sync.is_active();
+        let entrance = super::motion::enabled(mode).then_some(LyricsEntrance {
+            duration_us: if mode == 2 { 200_000 } else { 150_000 },
+            last_frame: None,
+            elapsed_us: 0,
+        });
+        self.initial_anchor.set(pending);
+        self.entrance.set(entrance);
+        self.line_box.set_opacity(if pending || entrance.is_some() { 0. } else { 1. });
     }
 
     pub(super) fn populate(
         &self, lines: Vec<LyricLine>, versions: &[String], seek: Rc<dyn Fn(f64)>,
         offset: Rc<Cell<f64>>, test_generation: u64,
     ) {
+        let mut gaps = super::lyric_display::lyric_gaps(&lines).into_iter().peekable();
+        self.populate_rows(lines.into_iter().enumerate(), &mut gaps, versions, &seek, &offset, test_generation);
+    }
+
+    fn set_opening_insets(&self) {
+        let page = self.scroll.vadjustment().page_size();
+        let anchor = page * super::lyric_display::LYRICS_ANCHOR;
+        self.line_box.set_margin_top(anchor.ceil() as i32);
+        self.line_box.set_margin_bottom((page - anchor).ceil() as i32);
+    }
+
+    fn populate_rows(
+        &self, lines: impl Iterator<Item = (usize, LyricLine)>,
+        intervals: &mut std::iter::Peekable<impl Iterator<Item = super::lyric_display::LyricGap>>,
+        versions: &[String], seek: &Rc<dyn Fn(f64)>, offset: &Rc<Cell<f64>>, test_generation: u64,
+    ) {
         let appearance = self.appearance.get();
         let lines_box = &self.line_box;
-        let synced = &self.rows;
-        let gaps = &self.gaps;
-        let mut intervals = super::lyric_display::lyric_gaps(&lines).into_iter().peekable();
-        let mut gap_widgets = gaps.borrow_mut();
-        let mut rows = synced.borrow_mut();
-        for (i, mut line) in lines.into_iter().enumerate() {
+        let mut gap_widgets = self.gaps.borrow_mut();
+        let mut rows = self.rows.borrow_mut();
+        for (i, mut line) in lines {
             if intervals.peek().is_some_and(|gap| gap.before_line == i)
                 && let Some(interval) = intervals.next()
             {
@@ -435,12 +537,10 @@ impl LyricsSurface {
             } else {
                 None
             };
-            let label = text(if line.words.is_empty() {
-                "♪"
-            } else {
-                &line.words
-            });
-            label.set_selectable(false);
+            let label = gtk::Label::new(Some(if line.words.is_empty() { "♪" } else { &line.words }));
+            label.set_wrap(true);
+            label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            label.set_xalign(0.);
             appearance.format_line(&label, false, line.alternate);
             if rows.is_empty() {
                 update_test_state(test_generation, |state| {
@@ -505,24 +605,22 @@ impl LyricsSurface {
                 container.append(&reveal);
                 BackingVocal { label, ink, reveal, glyph_ends: voice.glyph_ends(), paint: Cell::new(None) }
             });
-            let source_translation = line.translated.as_deref().filter(|_| appearance.source_translation);
-            let translation = text(source_translation.unwrap_or(""));
-            translation.add_css_class("lyrics-subtitle");
-            translation.set_visible(source_translation.is_some());
-            appearance.format_line(&translation, false, line.alternate);
-            container.append(&translation);
-            rows.push(LyricRow {
+            let row = LyricRow {
                 line,
                 label,
                 ink,
                 subtitle,
-                translation,
+                translation: RefCell::default(),
                 container,
                 glyph_ends,
                 backing,
-                active: Cell::new(false),
+                phase: Cell::new("karaoke-future"),
                 paint: Cell::new(None),
-            });
+            };
+            if appearance.source_translation && let Some(words) = &row.line.translated {
+                row.set_translation(words, appearance);
+            }
+            rows.push(row);
         }
     }
 
@@ -533,14 +631,16 @@ impl LyricsSurface {
     ) {
         let synced = &self.rows;
         let gaps = &self.gaps;
-        let active = &self.active;
         let lines_box = &self.line_box;
         let lyrics_box = &self.body;
         let sync = &self.sync;
         let lyrics_scroll = &self.scroll;
         let timer_lines = synced.clone();
         let timer_gaps = gaps.clone();
-        let timer_active = active.clone();
+        let initial_anchor = self.initial_anchor.clone();
+        let building_rows = self.building_rows.clone();
+        let entrance = self.entrance.clone();
+        let anchor_aligned = Cell::new(false);
         let timer_box = lines_box.clone();
         let timer_container = lyrics_box.clone();
         let timer_sync = sync.clone();
@@ -555,7 +655,11 @@ impl LyricsSurface {
         lyrics_scroll.add_tick_callback(move |timer_scroll, clock| {
             let appearance = style.get();
             let lines = timer_lines.borrow();
-            if lines.is_empty() {
+            if lines.is_empty() || building_rows.get() {
+                if !building_rows.get() {
+                    LyricsEntrance::paint(&entrance, timer_scroll, clock.frame_time());
+                }
+                anchor_aligned.set(false);
                 *camera.borrow_mut() = Default::default();
                 return glib::ControlFlow::Continue;
             }
@@ -567,6 +671,9 @@ impl LyricsSurface {
             if page > 0. && (timer_box.margin_top() != head || timer_box.margin_bottom() != tail) {
                 timer_box.set_margin_top(head);
                 timer_box.set_margin_bottom(tail);
+                if initial_anchor.get() {
+                    return glib::ControlFlow::Continue;
+                }
             }
             let follows_track = timer_current();
             let frame = clock.frame_time();
@@ -587,13 +694,12 @@ impl LyricsSurface {
             } else {
                 None
             };
-            let changed = timer_active.replace(current) != current;
             let motion =
                 gtk::Settings::default().is_some_and(|settings| settings.is_gtk_enable_animations());
             use super::lyric_display::CameraMotion;
             let camera_motion = if motion { appearance.camera } else { CameraMotion::Instant };
             for indicator in gaps.iter() {
-                indicator.update(now, frame, playing, motion);
+                indicator.update(now, frame, playing, motion && !initial_anchor.get());
             }
             if test_generation != 0 {
                 update_test_state(test_generation, |state| {
@@ -606,6 +712,7 @@ impl LyricsSurface {
                     state["follow"] = serde_json::json!(timer_sync.is_active());
                     state["sync_visible"] = serde_json::json!(timer_sync.is_mapped());
                     state["scroll"] = serde_json::json!(timer_scroll.vadjustment().value());
+                    state["rows_visible"] = serde_json::json!(!initial_anchor.get());
                     state["viewport_width"] = serde_json::json!(timer_scroll.width());
                     state["lyric_column_width"] = serde_json::json!(timer_container.width());
                     if let Some(window) = timer_scroll.root().and_downcast::<gtk::Window>() {
@@ -627,6 +734,43 @@ impl LyricsSurface {
             let focused = gap.map(|gap| gap.widget.upcast_ref::<gtk::Widget>())
                 .or_else(|| focus_index.map(|index| lines[index].label.upcast_ref::<gtk::Widget>()));
             let auto_follow = follows_track && timer_sync.is_active();
+            let target = if auto_follow {
+                // While the ring folds, its following row is already moving towards the
+                // anchor through layout. Follow where that row will finish.
+                let collapsing_height = preceding_gap.filter(|indicator| {
+                    gap.is_none() && focus_index == Some(indicator.interval.before_line)
+                        && indicator.widget.is_visible()
+                }).map_or(0., |indicator| f64::from(indicator.widget.height()));
+                focused.and_then(|widget| {
+                    focus_target(&adjustment, widget, &timer_container, anchor + collapsing_height)
+                })
+            } else {
+                None
+            };
+            let value = adjustment.value();
+            let needs_alignment = initial_anchor.get() && auto_follow && seconds.is_finite();
+            if needs_alignment {
+                let Some(target) = target else {
+                    return glib::ControlFlow::Continue;
+                };
+                // GTK allocates the scrolling child in whole pixels.
+                if (target - value).abs() > 1. {
+                    anchor_aligned.set(false);
+                    adjustment.set_value(target.round().clamp(adjustment.lower(),
+                        (adjustment.upper() - page).max(adjustment.lower())));
+                    return glib::ControlFlow::Continue;
+                }
+            }
+            let ready_to_show = !needs_alignment || anchor_aligned.replace(true);
+            if ready_to_show {
+                LyricsEntrance::paint(&entrance, timer_scroll, frame);
+                if timer_box.opacity() < 1. {
+                    timer_box.set_opacity(1.);
+                }
+                if initial_anchor.replace(false) {
+                    *camera.borrow_mut() = Default::default();
+                }
+            }
             let old_focus = previous_focus.replace(focus_index);
             if auto_follow && playing && camera_motion == CameraMotion::Expressive
                 && gap.is_none()
@@ -646,6 +790,14 @@ impl LyricsSurface {
             let blur_anchor = blur_anchor.clamp(0., page);
             let mut max_blur = 0.0f64;
             for (i, row) in lines.iter().enumerate() {
+                // Offscreen rows need their geometry but no glyph or blur updates.
+                let bounds = row.container.compute_bounds(timer_scroll);
+                let nearby = bounds.as_ref().is_some_and(|bounds| {
+                    f64::from(bounds.y()) < page + 48. && bounds.y() + bounds.height() > -48.
+                });
+                if !nearby && Some(i) != focus_index {
+                    continue;
+                }
                 super::lyric_display::LyricInk::sync_wrapping(&row.label);
                 let shift = stagger.get().map_or(0., |(at, start, direction)| {
                     let distance = at.abs_diff(i);
@@ -661,21 +813,22 @@ impl LyricsSurface {
                 let is_current = Some(i) == current;
                 let is_active = is_current || !before_next && appearance.real_timing
                     && row.line.seconds <= now && row.line.timed_end().is_some_and(|end| now < end);
-                let active_changed = row.active.replace(is_active) != is_active;
-                if changed || active_changed {
-                    for class in ["karaoke-past", "karaoke-active", "karaoke-future"] {
-                        row.label.remove_css_class(class);
-                    }
-                    row.label.add_css_class(if is_active {
-                        "karaoke-active"
-                    } else if row.line.seconds <= now {
-                        "karaoke-past"
-                    } else {
-                        "karaoke-future"
-                    });
+                let phase = if is_active {
+                    "karaoke-active"
+                } else if row.line.seconds <= now {
+                    "karaoke-past"
+                } else {
+                    "karaoke-future"
+                };
+                let previous = row.phase.replace(phase);
+                if previous != phase {
+                    row.label.remove_css_class(previous);
+                    row.label.add_css_class(phase);
                     appearance.format_line(&row.label, is_active, row.line.alternate);
-                    appearance.format_line(&row.translation, is_active, row.line.alternate);
-                    row.translation.set_opacity(if is_active { 1. } else { 0.52 });
+                    if let Some(translation) = row.translation.borrow().as_ref() {
+                        appearance.format_line(translation, is_active, row.line.alternate);
+                        translation.set_opacity(if is_active { 1. } else { 0.52 });
+                    }
                     if let Some(subtitle) = &row.subtitle {
                         appearance.format_line(subtitle, is_active, row.line.alternate);
                         subtitle.set_opacity(if is_active { 1. } else { 0.52 });
@@ -743,20 +896,6 @@ impl LyricsSurface {
                     }
                 }
             }
-            let target = if auto_follow {
-                // While the ring folds, its following row is already moving towards the
-                // anchor through layout. Follow where that row will finish.
-                let collapsing_height = preceding_gap.filter(|indicator| {
-                    gap.is_none() && focus_index == Some(indicator.interval.before_line)
-                        && indicator.widget.is_visible()
-                }).map_or(0., |indicator| f64::from(indicator.widget.height()));
-                focused.and_then(|widget| {
-                    focus_target(&adjustment, widget, &timer_container, anchor + collapsing_height)
-                })
-            } else {
-                None
-            };
-            let value = adjustment.value();
             let cue_spacing = focus_index.and_then(|index| {
                 let next = lines.get(index + 1)?;
                 Some(next.line.seconds - lines[index].line.seconds)
@@ -768,6 +907,7 @@ impl LyricsSurface {
             if test_generation != 0 {
                 update_test_state(test_generation, |state| {
                     state["max_blur"] = serde_json::json!(max_blur);
+                    state["rows_opacity"] = serde_json::json!(timer_box.opacity() * timer_scroll.opacity());
                     state["focus_screen_y"] = serde_json::json!(focused.and_then(|focus| {
                         focus.compute_bounds(timer_scroll).map(|b| b.y() + b.height() / 2.)
                     }));
@@ -812,7 +952,7 @@ pub fn show(
     track_reader: Option<TrackReader>,
     info_first: bool,
     navigation: Option<(Rc<dyn Fn()>, Rc<dyn Fn()>)>,
-    prefetch: Option<std::sync::Arc<LyricPrefetch>>,
+    working_lyrics: Option<Rc<super::lyric_sources::Match>>,
 ) -> Rc<super::viewer::Reader> {
     let artist_only = track.title.trim().is_empty()
         && track
@@ -886,6 +1026,7 @@ pub fn show(
             let link = gtk::Button::new();
             link.add_css_class("flat");
             link.add_css_class("media-link");
+            link.set_cursor_from_name(Some("pointer"));
             link.set_child(Some(&title));
             let reader = reader.clone();
             link.connect_clicked(move |_| {
@@ -1117,6 +1258,11 @@ pub fn show(
     stats_link.set_halign(gtk::Align::Start);
     stats_link.set_visible(false);
     info_box.append(&stats_link);
+    let lastfm_status = text("");
+    lastfm_status.add_css_class("muted");
+    lastfm_status.set_widget_name("reader-lastfm-status");
+    lastfm_status.set_visible(false);
+    info_box.append(&lastfm_status);
     let info = text("Ищем сведения…");
     info.set_widget_name("reader-article");
     info.set_focusable(false);
@@ -1127,9 +1273,25 @@ pub fn show(
     info_box.append(&attribution);
     stack.add_titled(&scroll(&info_box), Some("info"), "Информация");
     if let Some(track_reader) = track_reader {
-        track_reader.audio.set_margin_start(24);
-        track_reader.audio.set_margin_end(24);
-        stack.add_titled(&track_reader.audio, Some("sources"), "Источники аудио");
+        let audio = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        audio.set_margin_start(24);
+        audio.set_margin_end(24);
+        let create = track_reader.audio.clone();
+        audio.connect_map(move |audio| {
+            if audio.first_child().is_none() {
+                let audio = audio.downgrade();
+                let create = create.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(audio) = audio.upgrade()
+                        && audio.is_mapped() && audio.first_child().is_none()
+                        && let Some(sources) = create()
+                    {
+                        audio.append(&sources);
+                    }
+                });
+            }
+        });
+        stack.add_titled(&audio, Some("sources"), "Источники аудио");
         stack.set_visible_child_name(&track_reader.initial_tab);
         if let Some(tab) = std::iter::successors(tabs.first_child(), |child| child.next_sibling())
             .find(|tab| tab.widget_name() == format!("reader-tab-{}", track_reader.initial_tab))
@@ -1232,13 +1394,27 @@ pub fn show(
     let source_name_loading = source_name.clone();
     let close_rx = rx.clone();
     let seek: Rc<dyn Fn(f64)> = Rc::new(seek);
-    let editor_result = editor.as_ref().map(|editor| (editor.toggle.downgrade(), editor.buffer.clone()));
+    let editor_result = editor.as_ref().map(|editor| (editor.toggle.downgrade(), editor.pending_text.clone()));
     let copy_text = Rc::new(RefCell::new(String::new()));
     let copy_result = lyrics_actions.as_ref().map(|(_, copy, _)| (copy.downgrade(), copy_text.clone()));
+    let lyrics_reader = Rc::downgrade(&reader);
     glib::MainContext::default().spawn_local(async move {
+        let mut info_ready = false;
+        let mut displayed_lyrics = None;
         while let Ok(event) = rx.recv().await {
+            let event = match event {
+                Event::CachedInfo(info) if !info_ready => Event::Info(Ok(info)),
+                Event::CachedInfo(_) | Event::Info(Err(_)) if info_ready => continue,
+                other => other,
+            };
             match event {
                 Event::Lyrics(id, result, versions) if id == expected_request.get() => {
+                    let document = result.as_ref().ok().and_then(|found| LyricDocument::from_lyrics(&found.lyrics));
+                    // A late provider result updates the disk cache. Rebuilding an already
+                    // synced view would hide its rows while the camera is initialized again.
+                    if !LyricDocument::should_show(displayed_lyrics, id, document) {
+                        continue;
+                    }
                     if let Some((button, copied)) = &copy_result {
                         let text = result.as_ref().ok().map_or_else(String::new, |found| {
                             match &found.lyrics {
@@ -1254,12 +1430,12 @@ pub fn show(
                         }
                         copied.replace(text);
                     }
-                    if let Some((toggle, buffer)) = &editor_result && let Some(toggle) = toggle.upgrade() {
+                    if let Some((toggle, pending)) = &editor_result && let Some(toggle) = toggle.upgrade() {
                         toggle.set_sensitive(true);
                         if !toggle.is_active() {
-                            buffer.set_text(&result.as_ref().ok().map_or_else(String::new, |found| {
+                            pending.replace(Some(result.as_ref().ok().map_or_else(String::new, |found| {
                                 found.raw_ttml.clone().unwrap_or_else(|| lyrics_for_editing(&found.lyrics))
-                            }));
+                            })));
                         }
                     }
                     surface.clear();
@@ -1299,23 +1475,45 @@ pub fn show(
                         }
                         found.lyrics
                     });
+                    let mode = lyrics_reader.upgrade().map_or(0, |reader| reader.motion());
                     match result {
                         Ok(Lyrics::Synced(lines)) => {
                             update_test_state(test_generation, |state| {
                                 state["synced"] = Value::Bool(true);
                                 state["line_count"] = serde_json::json!(lines.len());
                             });
-                            lyrics.set_text("Караоке · синхронизация с воспроизведением");
                             *original_lines.borrow_mut() =
                                 lines.iter().map(|line| line.words.clone()).collect();
-                            surface.populate(lines, &versions, seek.clone(), offset.clone(), test_generation);
+                            surface.prepare_opening(is_current(), mode);
+                            const FIRST_BATCH: usize = 6;
+                            // Yield between batches even for short synced documents with word timing.
+                            surface.building_rows.set(true);
+                            surface.line_box.set_opacity(0.);
+                            surface.set_opening_insets();
+                            let mut gaps = super::lyric_display::lyric_gaps(&lines).into_iter().peekable();
+                            let mut remaining = lines.into_iter().enumerate();
+                            let mut batch = FIRST_BATCH;
+                            while remaining.len() > 0 {
+                                surface.populate_rows(remaining.by_ref().take(batch), &mut gaps,
+                                    &versions, &seek, &offset, test_generation);
+                                if remaining.len() > 0 {
+                                    glib::timeout_future(Duration::from_millis(12)).await;
+                                }
+                                if rx.is_closed() { return; }
+                                if id != expected_request.get() { break; }
+                                batch = if remaining.len() > 24 { 16 } else { FIRST_BATCH };
+                            }
+                            if id != expected_request.get() {
+                                surface.clear();
+                                continue;
+                            }
+                            surface.building_rows.set(false);
                         }
                         Ok(Lyrics::Plain(words)) => {
                             update_test_state(test_generation, |state| {
                                 state["synced"] = Value::Bool(false);
                                 state["line_count"] = serde_json::json!(words.lines().count());
                             });
-                            lyrics.set_text("Обычный текст · синхронизация недоступна");
                             *original_lines.borrow_mut() =
                                 words.lines().map(str::to_owned).collect();
                             let text = if versions.is_empty() {
@@ -1336,6 +1534,10 @@ pub fn show(
                                     .collect::<Vec<_>>()
                                     .join("\n")
                             };
+                            surface.prepare_opening(false, mode);
+                            if surface.entrance.get().is_some() {
+                                surface.scroll.set_opacity(0.);
+                            }
                             plain_lyrics.set_text(&text);
                             plain_lyrics.set_visible(true);
                         }
@@ -1345,6 +1547,7 @@ pub fn show(
                         lyrics.add_css_class("lyrics-ready");
                         lyrics.set_visible(false);
                     }
+                    displayed_lyrics = document.map(|document| (id, document));
                     let can_translate =
                         translation_mode != 0 && !original_lines.borrow().is_empty();
                     translate.set_visible(can_translate);
@@ -1363,8 +1566,7 @@ pub fn show(
                                 plain_translation.set_visible(true);
                             } else {
                                 for (row, words) in rows.iter().zip(lines) {
-                                    row.translation.set_text(&words);
-                                    row.translation.set_visible(!words.trim().is_empty());
+                                    row.set_translation(&words, appearance);
                                 }
                             }
                             translation_status.set_text("Перевод DeepL");
@@ -1385,6 +1587,10 @@ pub fn show(
                     }
                     show_lastfm(&tags, &statistics, &stats_link, &entry.tags, entry.published.as_deref(), entry.stats.as_ref());
                 }
+                Event::LastFmStatus(failure) => {
+                    lastfm_status.set_text(failure.status());
+                    lastfm_status.set_visible(true);
+                }
                 Event::YoutubeViews(url, count) => {
                     statistics.set_text(&format!("Просмотры на YouTube: {}", lastfm::grouped(count)));
                     statistics.set_visible(true);
@@ -1392,8 +1598,10 @@ pub fn show(
                     stats_link.set_label("Открыть на YouTube");
                     stats_link.set_visible(true);
                 }
+                Event::CachedInfo(_) => (),
                 Event::Info(result) => match result {
                     Ok(result) => {
+                        info_ready = true;
                         info.set_text(&result.text);
                         show_lastfm(&tags, &statistics, &stats_link, &result.tags, result.published.as_deref(), result.stats.as_ref());
                         info.select_region(0, 0);
@@ -1416,6 +1624,7 @@ pub fn show(
     let request = {
         let track = track.clone();
         let tx = tx.clone();
+        let request_api = api.clone();
         let loading = lyrics_status;
         let retry = retry.downgrade();
         let source = source_loading.downgrade();
@@ -1444,35 +1653,65 @@ pub fn show(
             lyric_request.set(id);
             let track = track.clone();
             let tx = tx.clone();
-            let prefetch = prefetch.clone();
+            let store = super::metadata_disk::Store::new(&request_api);
+            let working_lyrics = working_lyrics.as_deref().cloned();
             let failure = tx.clone();
-            let queued = reader_workers().run(move || {
-                if tx.is_closed() {
-                    return;
+            let queue_request = move || {
+                let local = (mode == LyricsRequest::Open)
+                    .then(|| custom_lyrics(&track).or_else(|| saved_lyrics(&track))).flatten();
+                let disk_result = local.clone().or_else(|| {
+                    if mode == LyricsRequest::Open {
+                        store.as_ref().and_then(|store| store.read(&super::metadata_disk::track_key(&track, "lyrics")))
+                            .or(working_lyrics)
+                            .filter(|found| provider == 0 || found.source.as_ref()
+                                .is_some_and(|source| source.provider + 1 == provider as usize))
+                    } else {
+                        None
+                    }
+                });
+                let refresh = disk_result.is_some() && local.is_none();
+                if let Some(found) = &disk_result {
+                    let _ = tx.send_blocking(lyrics_event(id, Ok(found.clone()), appearance, &track));
+                    if local.is_some() {
+                        return;
+                    }
                 }
-                let agent = external_agent();
-                let mut published = false;
-                let result = if (1..=super::lyric_sources::PROVIDERS.len() as u32).contains(&provider) {
-                    super::lyric_sources::lookup_one(&agent, &track, provider as usize - 1)
-                } else if let Some(prefetch) = prefetch.filter(|_| mode == LyricsRequest::Open) {
-                    custom_lyrics(&track).or_else(|| saved_lyrics(&track)).map(Ok).unwrap_or_else(|| {
-                        prefetch.get_or_init(|| fetch_lyrics(&agent, &track)).clone()
-                    })
-                } else {
+                let fallback = tx.clone();
+                if !reader_workers().run(move || {
+                    if tx.is_closed() { return; }
+                    let agent = external_agent();
+                    let mut visible = disk_result;
+                    let manually_selected = (1..=super::lyric_sources::PROVIDERS.len() as u32).contains(&provider);
                     let mut publish = |found: &super::lyric_sources::Match| {
-                        published = true;
-                        let _ = tx.send_blocking(lyrics_event(id, Ok(found.clone()), appearance, &track));
+                        if visible.as_ref() != Some(found) {
+                            let _ = tx.send_blocking(lyrics_event(id, Ok(found.clone()), appearance, &track));
+                            visible = Some(found.clone());
+                        }
                     };
-                    if mode == LyricsRequest::Refetch {
+                    let result = if manually_selected {
+                        super::lyric_sources::lookup_one(&agent, &track, provider as usize - 1)
+                    } else if mode == LyricsRequest::Refetch || refresh {
                         search_lyrics(&agent, &track, &mut publish)
                     } else {
                         fetch_lyrics_with_updates(&agent, &track, &mut publish)
+                    };
+                    match result {
+                        Ok(found) if matches!(found.lyrics, Lyrics::Plain(_) | Lyrics::Synced(_)) => {
+                            if !manually_selected && found.source.is_some() && let Some(store) = &store {
+                                store.write(&super::metadata_disk::track_key(&track, "lyrics"), &found);
+                            }
+                            publish(&found);
+                        }
+                        result if visible.is_none() => {
+                            let _ = tx.send_blocking(lyrics_event(id, result, appearance, &track));
+                        }
+                        _ => (),
                     }
-                };
-                if !published {
-                    let _ = tx.send_blocking(lyrics_event(id, result, appearance, &track));
+                }) {
+                    let _ = fallback.try_send(Event::Lyrics(id, Err("Поиск текста занят. Повторите попытку.".into()), vec![]));
                 }
-            });
+            };
+            let queued = super::metadata_disk::disk().run(queue_request);
             if !queued {
                 let _ = failure.try_send(Event::Lyrics(id, Err("Поиск текста занят. Повторите попытку.".into()), vec![]));
             }
@@ -1526,9 +1765,49 @@ pub fn show(
         });
     }
     if !track.title.trim().is_empty() {
-        request(saved_provider, LyricsRequest::Open);
+        let started = Rc::new(Cell::new(false));
+        let schedule = move |stack: &gtk::Stack| {
+            let stack = stack.downgrade();
+            let request = request.clone();
+            let started = started.clone();
+            glib::idle_add_local_once(move || {
+                if stack.upgrade().is_some_and(|stack| stack.is_mapped()
+                    && stack.visible_child_name().as_deref() == Some("lyrics"))
+                    && !started.replace(true)
+                {
+                    request(saved_provider, LyricsRequest::Open);
+                }
+            });
+        };
+        let mapped = schedule.clone();
+        stack.connect_map(move |stack| mapped(stack));
+        stack.connect_visible_child_name_notify(move |stack| schedule(stack));
     }
+    let info_started = Cell::new(false);
+    let load_info = Rc::new(move |stack: &gtk::Stack| {
+        if !stack.is_mapped() || stack.visible_child_name().as_deref() != Some("info") || info_started.replace(true) {
+            return;
+        }
+        if let Some(store) = super::metadata_disk::Store::new(&api) {
+            let tx = tx.clone();
+            let track = track.clone();
+            let key = if artist_only { super::metadata_disk::artist_info_key(&track) }
+                else { super::metadata_disk::track_key(&track, "info") };
+            super::metadata_disk::disk().run(move || {
+                if let Some(info) = store.read::<Info>(&key).or_else(|| saved_info(&track)) {
+                    let _ = tx.send_blocking(Event::CachedInfo(info));
+                }
+                if let Some(value) = store.read(&super::metadata_disk::track_key(&track, "catalog"))
+                    && let Some(facts) = catalog_track_facts(&track, &value)
+                {
+                    let _ = tx.send_blocking(Event::Metadata(facts));
+                }
+            });
+        }
     let metadata_track = track.clone();
+    let tx = tx.clone();
+    let api = api.clone();
+    let track = track.clone();
     let metadata_sender = tx.clone();
     if !metadata_track.title.is_empty() && !metadata_track.reference.is_empty() {
         let api = api.clone();
@@ -1543,8 +1822,19 @@ pub fn show(
         if tx.is_closed() {
             return;
         }
+        let store = super::metadata_disk::Store::new(&api);
         let agent = external_agent();
         let key = lastfm::key().filter(|_| !crate::config::test());
+        if artist_only {
+            let result = fetch_artist_info(&agent, &track, key.as_deref(), |failure| {
+                let _ = tx.send_blocking(Event::LastFmStatus(failure));
+            });
+            if let (Ok(info), Some(store)) = (&result, &store) {
+                store.write(&super::metadata_disk::artist_info_key(&track), info);
+            }
+            let _ = tx.send_blocking(Event::Info(result));
+            return;
+        }
         let recording = lastfm_recording(&agent, key.as_deref(), &track);
         let saved = saved_info(&track);
         if let Some(entry) = &recording {
@@ -1565,9 +1855,29 @@ pub fn show(
                 }
             });
         }
-        let _ = tx.send_blocking(Event::Info(fetch_info_with_recording(&agent, &track, key.as_deref(), recording, saved)));
+        let result = fetch_info_with_recording(&agent, &track, key.as_deref(), recording, saved);
+        if let (Ok(info), Some(store)) = (&result, &store) {
+            store.write(&super::metadata_disk::track_key(&track, "info"), info);
+        }
+        let _ = tx.send_blocking(Event::Info(result));
     }) {
         let _ = failure.try_send(Event::Info(Err("Поиск сведений занят. Откройте окно ещё раз.".into())));
+    }
+    });
+    let schedule = move |stack: &gtk::Stack| {
+        let load = load_info.clone();
+        let stack = stack.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(stack) = stack.upgrade() {
+                load(&stack);
+            }
+        });
+    };
+    let mapped = schedule.clone();
+    stack.connect_map(move |stack| mapped(stack));
+    stack.connect_visible_child_name_notify(move |stack| schedule(stack));
+    if stack.visible_child_name().as_deref() == Some("lyrics") {
+        reader.pace_opening();
     }
     reader.mount(&root, &close, move || { close_rx.close(); });
     reader
@@ -1842,7 +2152,7 @@ fn active_line(lines: &[LyricRow], position: f64, real_timing: bool) -> Option<u
     Some(i)
 }
 
-fn saved_lyrics(track: &Track) -> Option<super::lyric_sources::Match> {
+pub(super) fn saved_lyrics(track: &Track) -> Option<super::lyric_sources::Match> {
     use super::lyric_sources::Match;
     let directory = companion_directory(track);
     let found = |lyrics| {
@@ -1879,6 +2189,7 @@ struct LyricsEditor {
     toggle: gtk::ToggleButton,
     revealer: gtk::Revealer,
     buffer: gtk::TextBuffer,
+    pending_text: Rc<RefCell<Option<String>>>,
     save: gtk::Button,
     remove: gtk::Button,
     status: gtk::Label,
@@ -1919,19 +2230,25 @@ impl LyricsEditor {
         content.append(&actions);
         revealer.set_child(Some(&content));
         let weak = revealer.downgrade();
+        let pending_text = Rc::new(RefCell::new(None::<String>));
+        let pending = pending_text.clone();
+        let editor_buffer = buffer.clone();
         toggle.connect_toggled(move |toggle| {
+            if toggle.is_active() && let Some(text) = pending.take() {
+                editor_buffer.set_text(&text);
+            }
             if let Some(revealer) = weak.upgrade() {
                 revealer.set_reveal_child(toggle.is_active());
             }
         });
-        Self { toggle, revealer, buffer, save, remove, status }
+        Self { toggle, revealer, buffer, pending_text, save, remove, status }
     }
 
     fn connect(
         &self, track: &Track, provider: &gtk::DropDown, request: Rc<dyn Fn(u32, LyricsRequest)>,
         reload: Option<Rc<dyn Fn()>>,
     ) {
-        self.remove.set_visible(custom_lyrics(track).is_some());
+        self.remove.set_visible(custom_lyrics_text(track).is_some());
         let track = track.clone();
         let toggle = self.toggle.downgrade();
         let buffer = self.buffer.clone();
@@ -1998,24 +2315,26 @@ fn lyrics_for_editing(lyrics: &Lyrics) -> String {
     }
 }
 
-fn custom_lyrics(track: &Track) -> Option<super::lyric_sources::Match> {
+fn custom_lyrics_text(track: &Track) -> Option<String> {
     let saved = crate::config::preference(CUSTOM_LYRICS_PREF);
     let text = saved[&track.reference].as_str()?.trim();
-    if text.is_empty() || text.len() > MAX_CUSTOM_LYRICS_BYTES {
-        return None;
-    }
+    (!text.is_empty() && text.len() <= MAX_CUSTOM_LYRICS_BYTES).then(|| text.to_owned())
+}
+
+pub(super) fn custom_lyrics(track: &Track) -> Option<super::lyric_sources::Match> {
+    let text = custom_lyrics_text(track)?;
     let is_ttml = text.starts_with('<');
     let lines = if is_ttml {
-        super::lyric_sources::parse_ttml(text)
+        super::lyric_sources::parse_ttml(&text)
     } else {
-        parse_lrc(text)
+        parse_lrc(&text)
     };
     let mut found = super::lyric_sources::Match::local(if lines.is_empty() {
-        Lyrics::Plain(text.to_owned())
+        Lyrics::Plain(text.clone())
     } else {
         Lyrics::Synced(lines)
     });
-    found.raw_ttml = (is_ttml && matches!(found.lyrics, Lyrics::Synced(_))).then(|| text.to_owned());
+    found.raw_ttml = (is_ttml && matches!(found.lyrics, Lyrics::Synced(_))).then_some(text);
     Some(found)
 }
 
@@ -2434,15 +2753,31 @@ pub(super) struct ArtistPreview {
     pub listeners: Option<u64>,
 }
 
+pub(super) fn saved_artist_preview(api: &Api, track: &Track) -> Option<ArtistPreview> {
+    let store = super::metadata_disk::Store::new(api)?;
+    let info: Info = store.read(&super::metadata_disk::artist_info_key(track))?;
+    let wiki = info.source.as_ref().is_some_and(|(_, url)| url.contains(".wikipedia.org/"));
+    let summary = artist_summary(&info);
+    Some(ArtistPreview {
+        summary: if wiki { trim_wiki_lead(summary) } else { summary.into() },
+        image: info.image,
+        listeners: info.stats.as_ref().and_then(|stats| stats.listeners),
+    })
+}
+
+fn artist_summary(info: &Info) -> &str {
+    info.text.split("\n\n").find(|part| {
+        !part.starts_with("Статья на английском") && !part.starts_with("Об исполнителе:")
+    }).unwrap_or("").trim()
+}
+
 pub(super) fn artist_preview(track: &Track, needs_image: bool) -> Option<ArtistPreview> {
     let artist = Track { artist: track.artist.clone(), ..Track::default() };
     let agent = external_agent();
     let info = fetch_info(&agent, &artist).ok();
     let wiki = info.as_ref().and_then(|info| info.source.as_ref())
         .is_some_and(|(_, url)| url.contains(".wikipedia.org/"));
-    let summary = info.as_ref().map_or("", |info| info.text.as_str()).split("\n\n").find(|part| {
-        !part.starts_with("Статья на английском") && !part.starts_with("Об исполнителе:")
-    }).unwrap_or("").trim();
+    let summary = info.as_ref().map_or("", artist_summary);
     let image = info.as_ref().and_then(|info| info.image.clone()).or_else(|| {
         if !needs_image || crate::config::test() {
             return None;
@@ -2500,18 +2835,116 @@ fn trim_wiki_lead(text: &str) -> String {
     }
 }
 
-pub(super) fn lastfm_track_duration(track: &Track) -> Option<f64> {
-    let key = lastfm::key()?;
-    if crate::config::test() {
-        return None;
-    }
-    lastfm::lookup(&external_agent(), &key, "song", &track.title, &track.artist, "ru")?.duration_s
-}
-
 fn fetch_info(agent: &ureq::Agent, track: &Track) -> Result<Info, String> {
     let key = lastfm::key().filter(|_| !crate::config::test());
+    if artist_only(track) {
+        return fetch_artist_info(agent, track, key.as_deref(), |_| {});
+    }
     let recording = lastfm_recording(agent, key.as_deref(), track);
     fetch_info_with_recording(agent, track, key.as_deref(), recording, saved_info(track))
+}
+
+fn artist_only(track: &Track) -> bool {
+    track.title.trim().is_empty()
+        && track.album_title.as_deref().is_none_or(|title| title.trim().is_empty())
+}
+
+struct CachedBiography {
+    artist: String,
+    allow_english: bool,
+    received_at: Instant,
+    info: Info,
+}
+
+static ARTIST_BIOGRAPHIES: Mutex<VecDeque<CachedBiography>> = Mutex::new(VecDeque::new());
+
+fn fetch_artist_info(
+    agent: &ureq::Agent,
+    track: &Track,
+    key: Option<&str>,
+    report: impl FnOnce(lastfm::Failure),
+) -> Result<Info, String> {
+    if crate::config::test() || track.artist.trim().is_empty() {
+        return fetch_info_with_recording(agent, track, None, None, None);
+    }
+    let artist = normalized(&track.artist);
+    let allow_english = crate::config::preference("wiki_english").as_bool().unwrap_or(true);
+    let cached = ARTIST_BIOGRAPHIES.lock().unwrap().iter().find(|entry| {
+        entry.artist == artist && entry.allow_english == allow_english
+    }).map(|entry| (entry.received_at.elapsed(), entry.info.clone()));
+
+    // Keep verified text for an outage, while refreshing a healthy Last.fm cache periodically.
+    if key.is_some()
+        && let Some((age, info)) = cached.as_ref()
+        && *age < Duration::from_secs(3600)
+        && info.source.as_ref().is_some_and(|(_, url)| lastfm::public_url(url).is_some())
+    {
+        return Ok(info.clone());
+    }
+    let lastfm = key.ok_or(lastfm::Failure::MissingKey).and_then(|key| {
+        lastfm::lookup_checked(agent, key, "artist", &track.artist, &track.artist, "ru")
+    });
+    let failure = match &lastfm {
+        Ok(entry) => {
+            if let Some(summary) = entry.summary.as_deref().filter(|summary| {
+                allow_english || russian_summary(summary)
+            }) {
+                let info = Info {
+                    text: format!("{}: {}\n\n{summary}", article_label("artist"), entry.title),
+                    source: Some((entry.title.clone(), entry.url.clone())),
+                    stats: entry.stats.clone(),
+                    image: None,
+                    tags: entry.tags.clone(),
+                    published: entry.published.clone(),
+                };
+                cache_artist_biography(artist, allow_english, &info);
+                return Ok(info);
+            }
+            lastfm::Failure::NoBiography
+        }
+        Err(failure) => *failure,
+    };
+    report(failure);
+    let mut info = if let Some((_, info)) = cached {
+        info
+    } else {
+        let unavailable = "Подходящая биография исполнителя в Википедии не найдена.";
+        match fetch_info_with_recording(agent, track, None, None, None) {
+            Ok(info) => {
+                cache_artist_biography(artist, allow_english, &info);
+                info
+            }
+            Err(_) if lastfm.as_ref().is_ok_and(|entry| {
+                entry.stats.is_some() || !entry.tags.is_empty() || entry.published.is_some()
+            }) => Info {
+                text: unavailable.into(), source: None, stats: None,
+                image: None, tags: Vec::new(), published: None,
+            },
+            Err(_) => return Err(unavailable.into()),
+        }
+    };
+    if let Ok(entry) = lastfm {
+        info.stats = entry.stats.or(info.stats);
+        if !entry.tags.is_empty() {
+            info.tags = entry.tags;
+        }
+        info.published = entry.published.or(info.published);
+    }
+    Ok(info)
+}
+
+fn cache_artist_biography(artist: String, allow_english: bool, info: &Info) {
+    let mut cache = ARTIST_BIOGRAPHIES.lock().unwrap();
+    cache.retain(|entry| entry.artist != artist || entry.allow_english != allow_english);
+    if cache.len() >= 128 {
+        cache.pop_front();
+    }
+    cache.push_back(CachedBiography {
+        artist,
+        allow_english,
+        received_at: Instant::now(),
+        info: info.clone(),
+    });
 }
 
 fn saved_info(track: &Track) -> Option<Info> {
@@ -2781,6 +3214,16 @@ pub(super) fn same(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synced_lyrics_stay_visible_for_late_results_of_the_same_request() {
+        use LyricDocument::{Plain, Synced};
+        assert!(LyricDocument::should_show(None, 1, Some(Synced)));
+        assert!(!LyricDocument::should_show(Some((1, Synced)), 1, Some(Synced)));
+        assert!(!LyricDocument::should_show(Some((1, Synced)), 1, None));
+        assert!(LyricDocument::should_show(Some((1, Plain)), 1, Some(Synced)));
+        assert!(LyricDocument::should_show(Some((1, Synced)), 2, Some(Synced)));
+    }
 
     #[test]
     fn lrc_expands_multiple_timestamps_and_orders_lines() {
@@ -3075,6 +3518,38 @@ mod tests {
 }
 
 /// Optional companion files for an explicitly requested permanent track download.
+pub(super) fn warm_lyrics(store: &super::metadata_disk::Store, track: &Track) -> bool {
+    let key = super::metadata_disk::track_key(track, "lyrics");
+    let available = store.read::<super::lyric_sources::Match>(&key).is_some();
+    match fetch_lyrics(&external_agent(), track) {
+        Ok(found) if matches!(found.lyrics, Lyrics::Synced(_) | Lyrics::Plain(_)) => store.write(&key, &found),
+        _ => available,
+    }
+}
+
+pub(super) fn warm_info(store: &super::metadata_disk::Store, track: &Track) -> bool {
+    let key = super::metadata_disk::track_key(track, "info");
+    let available = store.read::<Info>(&key).is_some();
+    match fetch_info(&external_agent(), track) {
+        Ok(info) if !info.text.trim().is_empty() => store.write(&key, &info),
+        _ => available,
+    }
+}
+
+pub(super) fn warm_artist(store: &super::metadata_disk::Store, api: &Api, track: &Track) -> (bool, bool) {
+    let key = super::metadata_disk::artist_info_key(track);
+    let artist = Track { artist: track.artist.clone(), ..Track::default() };
+    let agent = external_agent();
+    let lastfm = lastfm::key().filter(|_| !crate::config::test());
+    let info = fetch_artist_info(&agent, &artist, lastfm.as_deref(), |_| ())
+        .ok().filter(|info| !info.text.trim().is_empty() && store.write(&key, info))
+        .or_else(|| store.read::<Info>(&key));
+    let mut keys = std::collections::HashSet::new();
+    let image = info.as_ref().and_then(|info| info.image.as_deref())
+        .is_some_and(|url| store.record_art(api, url, &mut keys));
+    (store.links(&key, &keys) && info.is_some(), image)
+}
+
 pub(super) fn save_extras(
     api: &Api,
     track: &Track,

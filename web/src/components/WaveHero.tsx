@@ -2,7 +2,7 @@ import { toggle, useListen } from '../lib/listen';
 import { canWave, startWave, useWave } from '../lib/wave';
 import { Icon } from './Icon';
 import { Spinner } from './ui';
-import { WaveLanguageControls, useWaveLanguage } from './Wave';
+import { WavePresetControls, useWaveLanguage } from './Wave';
 import { WaveGlow } from './WaveGlow';
 
 /** «Моя волна» as the hero of «Главная» on a computer (`useDesktop()`): no card, a living soft blob glows right on the
@@ -35,7 +35,7 @@ export function WaveHero() {
     running ? 'Моя волна: пауза' : on ? 'Моя волна: продолжить' : 'Моя волна: слушать';
 
   return (
-    <div className="relative mt-1 flex h-[360px] items-center justify-center">
+    <div className="relative mt-1 flex min-h-[360px] items-center justify-center py-4">
       <WaveGlow
         playing={playing}
         cover={cover}
@@ -65,7 +65,7 @@ export function WaveHero() {
           {busy ? <Spinner size={24} /> : running && !changeLanguage ? <Icon name="pause" size={24} stroke={3} /> : <Icon name="play" size={24} stroke={2.4} className="translate-x-px" />}
         </button>
         <div className="mt-4 rounded-xl bg-raised px-3 py-2 text-left" style={{ textShadow: 'none' }}>
-          <WaveLanguageControls language={language} disabled={starting !== null} exhausted={on && !!deficit} />
+          <WavePresetControls origin="home_card" language={language} disabled={starting !== null} exhausted={on && !!deficit} />
         </div>
       </div>
     </div>

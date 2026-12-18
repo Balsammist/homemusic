@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-rem Toggle the HomeMusic stack (Navidrome, Hub, YouTube provider): starts it when it is off or partly down, stops it when it runs.
+rem Toggle the HomeMusic stack (Navidrome, Hub, tunnel): starts it when it is off or partly down, stops it when it runs.
 rem Starts Docker Desktop if needed. Never stops Docker Desktop itself: other containers may run in it.
 setlocal
 title HomeMusic
@@ -11,8 +11,8 @@ if errorlevel 1 goto start_docker
 
 set RUNNING=0
 set SERVICES=0
-for /f %%n in ('docker compose ps -q --status running navidrome hub youtube-pot 2^>nul ^| find /c /v ""') do set RUNNING=%%n
-for /f %%n in ('docker compose config --services 2^>nul ^| findstr /x /c:"navidrome" /c:"hub" /c:"youtube-pot" ^| find /c /v ""') do set SERVICES=%%n
+for /f %%n in ('docker compose ps -q --status running 2^>nul ^| find /c /v ""') do set RUNNING=%%n
+for /f %%n in ('docker compose config --services 2^>nul ^| find /c /v ""') do set SERVICES=%%n
 if %SERVICES% equ 0 (
   echo Не удалось прочитать docker-compose.yml и .env в "%CD%".
   goto fail
@@ -38,7 +38,7 @@ goto wait_docker
 
 
 :start
-echo Запускаю HomeMusic: Navidrome, Хаб, YouTube-провайдер...
+echo Запускаю HomeMusic: Navidrome, Хаб, туннель...
 docker compose up -d
 if errorlevel 1 goto fail
 echo Жду, пока Хаб ответит...

@@ -1,10 +1,10 @@
 import { useSyncExternalStore } from 'react';
 import { ApiError, api } from '../api/client';
-import type { PlayEventIn, WaveLanguagePolicy, WaveOrigin, WaveOut, WaveSeedIn, WaveTrackOut } from '../api/types';
+import type { PlayEventIn, WaveLanguagePolicy, WaveOrigin, WaveOut, WavePreset, WaveSeedIn, WaveTrackOut } from '../api/types';
 import { EMBEDDED } from './embedded';
 import { getListenState, listenAll, replaceUpcoming, type ListenTrack } from './listen';
 import { canPlayAll, canPlayWave, playWave } from './player';
-import { onPlayEvent } from './plays';
+import { newEventId, onPlayEvent } from './plays';
 import { toast, toastError } from './ui';
 
 /** «Моя волна» (MIXES.md 7): an endless stream the Hub picks for the user, 5 tracks at a time
@@ -37,6 +37,8 @@ interface Session {
   refs: Set<string>;
   songs: Set<string>;
   languagePolicy: WaveLanguagePolicy | null;
+  bufferRevision?: number;
+  requestId?: string;
   deficit: WaveOut['deficit'];
   /** events of the wave's tracks not yet handed to the Hub */
   pending: PlayEventIn[];
@@ -67,6 +69,7 @@ function persistWave() {
     if (!session) localStorage.removeItem(key);
     else localStorage.setItem(key, JSON.stringify({ id: session.id, title: session.title,
       languagePolicy: session.languagePolicy, deficit: session.deficit,
+      bufferRevision: session.bufferRevision, requestId: session.requestId,
       refs: [...session.refs], songs: [...session.songs], pending: [...session.inFlight, ...session.pending] }));
   } catch { /* The current wave can still play without storage. */ }
 }
@@ -80,7 +83,8 @@ export function restoreWave(account: number | null) {
   if (account !== null && !canPlayAll() && st.track && st.context.startsWith('wave:')) {
     const id = st.context.slice('wave:'.length);
     let saved: { id?: string; title?: string; refs?: string[]; songs?: string[]; pending?: PlayEventIn[];
-      languagePolicy?: WaveLanguagePolicy | null; deficit?: WaveOut['deficit'] } | null = null;
+      languagePolicy?: WaveLanguagePolicy | null; deficit?: WaveOut['deficit'];
+      bufferRevision?: number; requestId?: string } | null = null;
     try { saved = JSON.parse(localStorage.getItem(SESSION_KEY + account) ?? 'null'); } catch { /* rebuild from the queue */ }
     if (saved?.id !== id) saved = null;
     if (!saved?.languagePolicy && st.queue.some((t) => t.playback_ref)) {
@@ -93,6 +97,7 @@ export function restoreWave(account: number | null) {
       refs: new Set([...(Array.isArray(saved?.refs) ? saved.refs.filter((r) => typeof r === 'string') : []), ...st.queue.map((t) => t.ref)]),
       songs: new Set(Array.isArray(saved?.songs) ? saved.songs.filter((r) => typeof r === 'string') : []),
       languagePolicy: saved?.languagePolicy ?? null, deficit: saved?.deficit ?? null,
+      bufferRevision: saved?.bufferRevision, requestId: saved?.requestId,
       pending: Array.isArray(saved?.pending) ? saved.pending.filter((e) => e && typeof e.event_id === 'string') : [],
       inFlight: [], busy: false, again: false };
   }
@@ -132,7 +137,8 @@ export function artistSeed(t: SeedTrack): WaveSeedIn | null {
 
 const listenTrack = (t: WaveTrackOut, policy: WaveLanguagePolicy | null): ListenTrack => ({
   ref: t.ref,
-  ...(policy && t.vocal_language_ref ? { playback_ref: t.vocal_language_ref } : {}),
+  offer: t.offer,
+  playback_ref: t.wave_playback_ref ?? (policy ? t.vocal_language_ref ?? undefined : undefined),
   title: t.title,
   artist: t.artists?.length ? t.artists.join(', ') : t.artist,
   cover_url: t.cover_url,
@@ -166,25 +172,31 @@ function confirmsPolicy(w: WaveOut, requested: WaveLanguagePolicy): boolean {
 /** Starts the user's own wave, or one from a track or an artist («Волна по треку»). `origin` — where it was started
  * (INSIGHTS.md 6.3: analytics only, the Hub keeps it with the session). */
 export async function startWave(seed: WaveSeedIn | null | undefined, origin: WaveOrigin,
-  languagePolicy: WaveLanguagePolicy | null = null): Promise<boolean> {
+  languagePolicy: WaveLanguagePolicy | null = null, preset?: WavePreset): Promise<boolean> {
+  if (preset) languagePolicy = preset.options.language_policy?.mode === 'strict' ? preset.options.language_policy : null;
   if (starting !== null || (languagePolicy && (EMBEDDED || canPlayWave()))) return false;
+  const account = sessionAccount;
+  const previous = !seed && getListenState().context === session?.context ? session : null;
   starting = seedKey(seed);
   emit();
   try {
-    let w = await api.waveStart({ seed: seed ?? null, origin, client: EMBEDDED ? 'pwa-app' : 'pwa',
-      ...(languagePolicy ? { language_policy: languagePolicy } : {}) });
+    let w = await api.waveStart({ origin, client: EMBEDDED ? 'pwa-app' : 'pwa',
+      ...(preset ? { preset_id: preset.id, preset_revision: preset.revision }
+        : { seed: seed ?? null, ...(languagePolicy ? { language_policy: languagePolicy } : {}) }) });
+    if (preset && (w.preset_id !== preset.id || w.preset_revision !== preset.revision)) return false;
     if (languagePolicy) {
       const id = w.session_id;
       for (let retries = 0; retries < 2 && confirmsPolicy(w, languagePolicy) && !w.tracks.length && w.pending; retries++) {
         await new Promise<void>((resolve) => setTimeout(resolve, RETRY_MS));
-        w = await api.waveNext(id, { played: [], queued: [] });
+        w = await api.waveNext(id, { played: [], queued: [], buffer_revision: w.buffer_revision });
       }
       if (w.session_id !== id || !confirmsPolicy(w, languagePolicy)) {
         toast(LANGUAGE_UNSUPPORTED, 'error');
         return false;
       }
     }
-    if (!w.tracks.length) {
+    if (sessionAccount !== account || (previous && session !== previous)) return false;
+    if (!w.tracks.length && !previous) {
       toast(w.deficit ? LANGUAGE_EMPTY : 'Волна пока пустая: попробуйте чуть позже', 'error');
       return false;
     }
@@ -194,12 +206,17 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
       return true;
     }
     const s: Session = { id: w.session_id, title: w.title, context: `wave:${w.session_id}`, refs: new Set(), songs: new Set(),
-      languagePolicy, deficit: w.deficit ?? null, pending: [], inFlight: [], busy: false, again: false };
+      languagePolicy, bufferRevision: w.buffer_revision,
+      deficit: w.deficit ?? null, pending: [], inFlight: [], busy: false, again: false };
     remember(s, w);
     const tracks = w.tracks.map((track) => listenTrack(track, languagePolicy));
     // A wave is a new list even when its seed is already playing; listen() would only toggle pause.
-    listenAll(tracks, { shuffle: false, context: s.context });
     session = s;
+    if (previous) {
+      replaceUpcoming(tracks, s.context);
+      if (w.buffer_revision !== undefined) void api.retireWave(previous.id).catch(() => undefined);
+    } else listenAll(tracks, { shuffle: false, context: s.context });
+    if (!tracks.length && w.pending) setTimeout(() => { if (session === s) void ask(); }, RETRY_MS);
     return true;
   } catch (e) {
     toastError(e);
@@ -221,20 +238,23 @@ async function ask() {
   s.busy = true;
   const played = s.pending.splice(0);
   s.inFlight = played;
+  if (s.bufferRevision !== undefined) s.requestId ??= newEventId();
   persistWave();
   const st = getListenState();
   const queued = st.queue.slice(st.index + 1).map((t) => t.ref);
   try {
-    const w = await api.waveNext(s.id, { played, queued });
+    const w = await api.waveNext(s.id, { played, queued, buffer_revision: s.bufferRevision, request_id: s.requestId });
     if (session !== s || getListenState().context !== s.context) return;
     if (s.languagePolicy && (w.session_id !== s.id || !confirmsPolicy(w, s.languagePolicy))) {
-      replaceUpcoming([]);
+      replaceUpcoming([], s.context);
       toast(LANGUAGE_UNSUPPORTED, 'error');
       end();
       return;
     }
     remember(s, w);
-    if (w.tracks.length || s.languagePolicy) replaceUpcoming(w.tracks.map((track) => listenTrack(track, s.languagePolicy)));
+    s.bufferRevision = w.buffer_revision;
+    s.requestId = undefined;
+    if (w.tracks.length || s.languagePolicy) replaceUpcoming(w.tracks.map((track) => listenTrack(track, s.languagePolicy)), s.context);
     const deficit = w.deficit ?? null;
     if (s.deficit !== deficit) {
       s.deficit = deficit;
@@ -242,7 +262,8 @@ async function ask() {
     }
     if (!w.tracks.length && w.pending) setTimeout(() => { if (session === s) void ask(); }, RETRY_MS);
   } catch (e) {
-    if (e instanceof ApiError && e.status === 404) {
+    if (e instanceof ApiError && (e.status === 404 || e.status === 409)) {
+      if (e.status === 409) toast('Сессия волны обновилась в другом окне. Запустите волну снова.', 'error');
       end(); // the session is over (a day without it): the queue plays out
     } else s.pending.unshift(...played); // offline: with the next call
   } finally {
@@ -266,7 +287,7 @@ function end() {
 }
 
 onPlayEvent((e) => {
-  if (e.kind === 'progress' || e.kind === 'interrupted' || e.kind === 'error') return;
+  if (!['start', 'finish', 'skip', 'like', 'unlike', 'dislike', 'undislike'].includes(e.kind)) return;
   if ((e.target_type && e.target_type !== 'track') || e.reverts_event_id) return;
   const s = session;
   if (!s) return;

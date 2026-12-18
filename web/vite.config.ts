@@ -26,7 +26,7 @@ function buildId(): Plugin {
   };
 }
 
-const backend = 'http://127.0.0.1:8080';
+const backend = 'http://localhost:8080';
 
 export default defineConfig(({ command, mode }) => ({
   plugins: [react(), tailwindcss(), buildId(), ...(mode === 'mock' ? [mockApi()] : [])],

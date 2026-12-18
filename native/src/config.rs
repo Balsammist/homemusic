@@ -63,9 +63,38 @@ pub fn test_root() -> &'static PathBuf {
                 }
             }
         }
+        if let Some(seed) = std::env::var_os("HOMEMUSIC_TEST_SEED_METADATA") {
+            let seed = PathBuf::from(seed).canonicalize().expect("fixture metadata seed");
+            assert!(seed.starts_with(root().join("evidence")));
+            let target = fixture_root.join("metadata");
+            std::fs::create_dir(&target).expect("fixture metadata root");
+            record_test_change(&fixture_root, &target);
+            for profile in std::fs::read_dir(seed).expect("read fixture metadata").flatten() {
+                if !profile.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let directory = target.join(profile.file_name());
+                std::fs::create_dir(&directory).expect("fixture metadata profile");
+                record_test_change(&fixture_root, &directory);
+                for entry in std::fs::read_dir(profile.path()).expect("read fixture profile").flatten() {
+                    if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                        let path = directory.join(entry.file_name());
+                        std::fs::copy(entry.path(), &path).expect("copy fixture metadata");
+                        record_test_change(&fixture_root, &path);
+                    }
+                }
+            }
+        }
         fixture_root
     })
 }
+fn record_test_change(root: &std::path::Path, path: &std::path::Path) {
+    use std::io::Write;
+    if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(root.join("CHANGELOG.md")) {
+        let _ = writeln!(log, "{:?} CREATE {} — seed metadata for isolated restart", std::time::SystemTime::now(), path.display());
+    }
+}
+
 pub fn settings_path() -> PathBuf {
     if test() {
         test_root().join("settings.json")
@@ -212,7 +241,10 @@ pub fn record_change(operation: &str, path: &std::path::Path, reason: &str) {
     } else {
         std::env::var_os("HOMEMUSIC_CHANGELOG")
             .map(PathBuf::from)
-            .unwrap_or_else(|| root().join("CHANGELOG.md"))
+            .unwrap_or_else(|| {
+                let shared = PathBuf::from("/d/codex/CHANGELOG.md");
+                if shared.is_file() { shared } else { root().join("CHANGELOG.md") }
+            })
     };
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .append(true)

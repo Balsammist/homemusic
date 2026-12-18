@@ -1,6 +1,6 @@
 //! Hosts modal readers in the main window and moves the live widget tree when detached.
 use super::motion;
-use gtk::{gdk, glib, prelude::*};
+use gtk::{gdk, glib, graphene, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -9,6 +9,94 @@ use std::{
 thread_local! {
     static STAGE: glib::WeakRef<gtk::Overlay> = glib::WeakRef::new();
     static INLINE: RefCell<Weak<Reader>> = const { RefCell::new(Weak::new()) };
+    static ACTIVATION: RefCell<Option<Activation>> = const { RefCell::new(None) };
+}
+
+struct Activation {
+    widget: glib::WeakRef<gtk::Widget>,
+    point: Option<graphene::Point>,
+    time: i64,
+    menu_origin: Option<motion::Origin>,
+}
+
+impl Activation {
+    fn control_origin(&self, stage: &gtk::Overlay) -> Option<motion::Origin> {
+        let widget = self.widget.upgrade().filter(gtk::Widget::is_mapped)?;
+        let bounds = widget.compute_bounds(stage)?;
+        (bounds.width() > 1. && bounds.height() > 1.
+            && graphene::Rect::new(0., 0., stage.width() as f32, stage.height() as f32)
+                .contains_rect(&bounds)
+        ).then(|| motion::Origin::capture(&widget, bounds, super::ripple::corner_radius(&widget) as f32))
+    }
+
+    fn origin(&self, stage: &gtk::Overlay) -> Option<motion::Origin> {
+        self.menu_origin.clone().or_else(|| self.control_origin(stage))
+            .or_else(|| self.point.map(|point| motion::Origin::point(point.x(), point.y())))
+    }
+}
+
+fn install_activation_capture(stage: &gtk::Overlay) {
+    let controller = gtk::EventControllerLegacy::new();
+    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak_stage = stage.downgrade();
+    controller.connect_event(move |_, event| {
+        let Some(stage) = weak_stage.upgrade() else { return glib::Propagation::Proceed };
+        if !stage.root().and_downcast::<gtk::Window>()
+            .is_some_and(|window| window.has_css_class("motion-expressive"))
+        {
+            return glib::Propagation::Proceed;
+        }
+        let time = glib::monotonic_time();
+        let activation = match event.event_type() {
+            gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd => {
+                event.position().and_then(|(x, y)| {
+                    let native = gtk::Native::for_surface(&event.surface()?)?;
+                    let (dx, dy) = native.surface_transform();
+                    let native = native.dynamic_cast::<gtk::Widget>().ok()?;
+                    let point = native.compute_point(&stage, &graphene::Point::new((x + dx) as f32, (y + dy) as f32))?;
+                    let picked = native.pick(x + dx, y + dy, gtk::PickFlags::DEFAULT);
+                    let widget = picked.and_then(|widget| {
+                        if widget.is::<gtk::Button>() {
+                            return Some(widget);
+                        }
+                        widget.ancestor(gtk::Button::static_type())
+                            .or_else(|| (widget.width() <= 160 && widget.height() <= 160).then_some(widget))
+                    });
+                    let mut activation = Activation {
+                        widget: widget.as_ref().map_or_else(glib::WeakRef::new, ObjectExt::downgrade),
+                        point: Some(point), time, menu_origin: None,
+                    };
+                    if native.is::<gtk::Popover>() {
+                        // Menu callbacks can pop down the native before they create the Reader.
+                        activation.menu_origin = activation.control_origin(&stage);
+                    }
+                    Some(activation)
+                })
+            }
+            gdk::EventType::KeyPress | gdk::EventType::KeyRelease => {
+                stage.root().and_downcast::<gtk::Window>()
+                    .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
+                    .map(|widget| {
+                        let mut activation = Activation {
+                            widget: widget.downgrade(), point: None, time, menu_origin: None,
+                        };
+                        if widget.ancestor(gtk::Popover::static_type()).is_some() {
+                            activation.menu_origin = activation.control_origin(&stage);
+                        }
+                        activation
+                    })
+            }
+            _ => return glib::Propagation::Proceed,
+        };
+        ACTIVATION.with(|pending| pending.replace(activation));
+        glib::idle_add_local_once(move || ACTIVATION.with(|pending| {
+            if pending.borrow().as_ref().is_some_and(|activation| activation.time == time) {
+                pending.take();
+            }
+        }));
+        glib::Propagation::Proceed
+    });
+    stage.add_controller(controller);
 }
 
 pub(super) fn inline_active() -> bool {
@@ -25,12 +113,29 @@ pub(super) fn close_inline() -> bool {
     }
 }
 
+pub(super) fn settle_motion(window: &gtk::Window) {
+    let reader = INLINE.with(|active| active.borrow().upgrade());
+    if let Some(reader) = reader.filter(|reader| {
+        reader.parent.upgrade().is_some_and(|parent| parent.upcast_ref::<gtk::Window>() == window)
+    }) {
+        reader.slide_revision.set(reader.slide_revision.get().wrapping_add(1));
+        reader.expand_revision.set(reader.expand_revision.get().wrapping_add(1));
+        if reader.closing.get() {
+            reader.dismiss_now();
+        } else {
+            reader.paint_presence(1.);
+            reader.paint_extent(if reader.expanded.get() { 1. } else { 0. });
+        }
+    }
+}
+
 pub(super) fn stage(
     application: &impl IsA<gtk::Widget>,
     workspace: &impl IsA<gtk::Widget>,
 ) -> gtk::Overlay {
     let stage = gtk::Overlay::new();
     stage.set_child(Some(application));
+    install_activation_capture(&stage);
     let workspace = workspace.as_ref().downgrade();
     stage.connect_get_child_position(move |stage, child| {
         let reader = INLINE.with(|active| active.borrow().upgrade())?;
@@ -66,6 +171,9 @@ pub(super) fn test_state() -> serde_json::Value {
     let Some((parent, content)) = reader.parent.upgrade().zip(reader.content.upgrade()) else {
         return serde_json::Value::Null;
     };
+    let surface = content.downcast_ref::<motion::Surface>();
+    let first_container_paint = surface.and_then(motion::Surface::first_container_paint);
+    let rect = |b: graphene::Rect| (b.x(), b.y(), b.width(), b.height());
     serde_json::json!({
         "expanded": reader.expanded.get(),
         "presence": reader.presence.get(),
@@ -73,6 +181,13 @@ pub(super) fn test_state() -> serde_json::Value {
         "closing": reader.closing.get(),
         "bounds": content.compute_bounds(&parent).map(|b| (b.x(), b.y(), b.width(), b.height())),
         "fullscreen": gtk::prelude::GtkWindowExt::is_fullscreen(&parent),
+        "origin": reader.origin.borrow().as_ref().map(|origin| rect(origin.bounds())),
+        "painted_container": surface.and_then(motion::Surface::painted_container).map(rect),
+        "first_container_bounds": first_container_paint.map(|(_, bounds)| rect(bounds)),
+        "activation_to_first_paint_ms": first_container_paint
+            .zip(reader.activation.as_ref()).map(|((paint, _), activation)| (paint - activation.time) as f64 / 1000.),
+        "open_ms": reader.open_ms.get(),
+        "frame_gaps_us": *reader.frame_gaps.borrow(),
     })
 }
 
@@ -82,6 +197,10 @@ pub(super) struct Reader {
     backdrop: glib::WeakRef<gtk::Widget>,
     detached: glib::WeakRef<gtk::Window>,
     previous_focus: glib::WeakRef<gtk::Widget>,
+    activation: Option<Activation>,
+    origin: RefCell<Option<motion::Origin>>,
+    open_ms: Cell<Option<f64>>,
+    frame_gaps: RefCell<Vec<i64>>,
     detach_button: glib::WeakRef<gtk::Button>,
     expand_button: glib::WeakRef<gtk::Button>,
     close_button: glib::WeakRef<gtk::Button>,
@@ -90,6 +209,7 @@ pub(super) struct Reader {
     expanded: Cell<bool>,
     closing: Cell<bool>,
     presence: Cell<f32>,
+    paced_opening: Cell<bool>,
     extent: Cell<f32>,
     slide_revision: Cell<u64>,
     expand_revision: Cell<u64>,
@@ -103,12 +223,19 @@ impl Reader {
         title: &str,
         size: (i32, i32),
     ) -> Rc<Self> {
+        let activation = ACTIVATION.with(RefCell::take)
+            .filter(|_| parent.has_css_class("motion-expressive") && motion::enabled(2));
         Rc::new(Self {
             parent: parent.downgrade(),
             content: glib::WeakRef::new(),
             backdrop: glib::WeakRef::new(),
             detached: glib::WeakRef::new(),
             previous_focus: glib::WeakRef::new(),
+            origin: RefCell::new(STAGE.with(glib::WeakRef::upgrade)
+                .and_then(|stage| activation.as_ref()?.origin(&stage))),
+            activation,
+            open_ms: Cell::new(None),
+            frame_gaps: RefCell::default(),
             detach_button: glib::WeakRef::new(),
             expand_button: glib::WeakRef::new(),
             close_button: glib::WeakRef::new(),
@@ -117,6 +244,7 @@ impl Reader {
             expanded: Cell::new(false),
             closing: Cell::new(false),
             presence: Cell::new(1.),
+            paced_opening: Cell::new(false),
             extent: Cell::new(0.),
             slide_revision: Cell::new(0),
             expand_revision: Cell::new(0),
@@ -191,8 +319,6 @@ impl Reader {
         painted.set_overflow(gtk::Overflow::Hidden);
         let content = motion::surface(&painted);
         content.set_widget_name("reader-surface");
-        content.set_overflow(gtk::Overflow::Visible);
-        content.set_overflow(gtk::Overflow::Hidden);
         content.set_accessible_role(gtk::AccessibleRole::Dialog);
         content.update_property(&[
             gtk::accessible::Property::Label(&self.title),
@@ -264,10 +390,17 @@ impl Reader {
                 stage.remove_overlay(&backdrop);
             }
             INLINE.with(|active| active.replace(Weak::new()));
-            if let Some(application) = stage.child() {
-                application.set_can_target(true);
-                application.set_can_focus(true);
-            }
+            self.release_background(&stage);
+
+        }
+    }
+
+    fn release_background(&self, stage: &gtk::Overlay) {
+        if let Some(application) = stage.child()
+            && !application.can_target()
+        {
+            application.set_can_target(true);
+            application.set_can_focus(true);
             if let Some(focus) = self.previous_focus.upgrade() {
                 focus.grab_focus();
             }
@@ -335,6 +468,20 @@ impl Reader {
         if let Some(detached) = self.detached.upgrade() {
             detached.close();
         } else if !self.closing.replace(true) {
+            self.expand_revision.set(self.expand_revision.get().wrapping_add(1));
+            if let Some(content) = self.content.upgrade() {
+                content.set_can_target(false);
+                if let Some(backdrop) = self.backdrop.upgrade() {
+                    backdrop.set_can_target(false);
+                }
+                if let Some(stage) = content.parent().and_downcast::<gtk::Overlay>() {
+                    if self.presence.get() == 1. && self.motion() == 2 {
+                        self.origin.replace(self.activation.as_ref()
+                            .and_then(|activation| activation.control_origin(&stage)));
+                    }
+                    self.release_background(&stage);
+                }
+            }
             self.animate(false, 0.);
         }
     }
@@ -346,7 +493,7 @@ impl Reader {
         self.finish();
     }
 
-    fn motion(&self) -> u32 {
+    pub(super) fn motion(&self) -> u32 {
         if !motion::enabled(1) {
             return 0;
         }
@@ -359,12 +506,23 @@ impl Reader {
 
     fn paint_presence(&self, value: f32) {
         self.presence.set(value);
+        let mode = self.motion();
         if let Some(content) = self.content.upgrade().and_downcast::<motion::Surface>() {
-            content.set_opacity(f64::from(value.clamp(0., 1.)));
-            content.set_pose(0.94 + 0.06 * value, 18. * (1. - value));
+            let origin = (mode == 2 && value < 1.).then(|| self.origin.borrow().clone()).flatten();
+            if let Some(origin) = origin {
+                let radius = if self.extent.get() >= 1. { 0. } else { 24. };
+                content.set_container(Some((origin, value, radius)));
+                content.set_opacity(1.);
+                content.set_pose(1., 0.);
+            } else {
+                content.set_container(None);
+                content.set_opacity(f64::from(value.clamp(0., 1.)));
+                let (scale, offset) = if mode == 1 { (0.06, 18.) } else { (0.04, 12.) };
+                content.set_pose(1. - scale * (1. - value), offset * (1. - value));
+            }
         }
         if let Some(backdrop) = self.backdrop.upgrade() {
-            backdrop.set_opacity(f64::from(value.clamp(0., 1.)));
+            backdrop.set_opacity(if mode == 1 { f64::from(value.clamp(0., 1.)) } else { 1. });
         }
     }
 
@@ -382,6 +540,10 @@ impl Reader {
                 stage.queue_allocate();
             }
         }
+    }
+
+    pub(super) fn pace_opening(&self) {
+        self.paced_opening.set(true);
     }
 
     fn animate(self: &Rc<Self>, resize: bool, target: f32) {
@@ -403,25 +565,54 @@ impl Reader {
             if !resize && target == 0. { self.dismiss_now(); }
             return;
         }
+        let container = !resize && mode == 2 && self.origin.borrow().is_some();
         let duration = match (mode, resize, target == 0.) {
             (2, true, _) => 340_000.,
+            (2, false, true) if container => 170_000.,
+            (2, false, false) if container => 240_000.,
             (2, false, true) => 225_000.,
-            (2, false, false) => 320_000.,
+            (2, false, false) => 260_000.,
             (_, true, _) => 300_000.,
             (_, false, true) => 190_000.,
             (_, false, false) => 270_000.,
         };
-        let time = glib::monotonic_time();
+        let duration = if container { duration * (from - target).abs().max(0.25) } else { duration };
+        let started = glib::monotonic_time();
+        let first_frame = Cell::new(None);
+        let last_frame = Cell::new(None);
+        let opening = !resize && target == 1.;
+        let paced_opening = opening && self.paced_opening.get();
+        let opening_elapsed = Cell::new(0);
+        let measure = crate::config::test() && opening;
         let reader = self.clone();
         content.add_tick_callback(move |_, clock| {
+            let frame = clock.frame_time();
+            let start = if mode == 1 { started } else { first_frame.get().unwrap_or(frame) };
+            first_frame.set(Some(start));
             let current_token = if resize { reader.expand_revision.get() } else { reader.slide_revision.get() };
             if current_token != token { return glib::ControlFlow::Break; }
+            let gap = last_frame.replace(Some(frame)).map_or(0, |last| frame - last);
+            if measure && gap > 0 {
+                reader.frame_gaps.borrow_mut().push(gap);
+            }
+            // Advance from presented frames so opening does not jump after delayed layout.
+            let elapsed = if paced_opening {
+                let elapsed = opening_elapsed.get() + gap.clamp(0, 25_000);
+                opening_elapsed.set(elapsed);
+                elapsed
+            } else {
+                frame - start
+            };
             let t = if reader.motion() == 0 { 1. }
-                else { ((clock.frame_time() - time) as f32 / duration).clamp(0., 1.) };
+                else { (elapsed as f32 / duration).clamp(0., 1.) };
             let curve = if !resize && target == 0. { t * t }
-                else { 1. - (1. - t).powi(3) };
+                else { motion::ease_out(t) };
             set(&reader, from + (target - from) * curve);
             if t >= 1. {
+                if !resize && target == 1. {
+                    reader.open_ms.set(Some((frame - reader.activation.as_ref()
+                        .map_or(started, |activation| activation.time)) as f64 / 1000.));
+                }
                 if !resize && target == 0. { reader.dismiss_now(); }
                 glib::ControlFlow::Break
             } else {

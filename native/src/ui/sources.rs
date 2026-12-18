@@ -1,5 +1,27 @@
 use super::*;
 impl Ui {
+    pub(super) fn accept_wave_session(&self, value: &Value) {
+        let Some(id) = value["session_id"].as_str() else { return };
+        let previous = self.wave.replace(Some(id.into()));
+        self.set_wave_buffer(value);
+        if self.wave_buffer_revision.get().is_some() && let Some(previous) = previous.filter(|old| old != id) {
+            let api = self.api.clone();
+            self.net.run(move || {
+                let _ = api.post_with_status(&format!("/api/wave/{previous}/retire"), json!({}), Duration::from_secs(8));
+            });
+        }
+    }
+
+    pub(super) fn set_wave_buffer(&self, value: &Value) {
+        self.wave_buffer_revision.set(value["buffer_revision"].as_u64());
+        self.wave_buffer_request.borrow_mut().take();
+        *self.wave_strict_policy.borrow_mut() = if value["language_policy"]["mode"] == "strict" {
+            value["language_policy"].clone()
+        } else {
+            Value::Null
+        };
+    }
+
     pub(super) fn open_details(self: &Rc<Self>, track: Track) {
         self.open_details_tab(track, "lyrics");
     }
@@ -26,8 +48,10 @@ impl Ui {
         let seek_track = track.reference.clone();
         let lyrics_track = seek_track.clone();
         let reload_track = track.reference.clone();
+        let audio_ui = Rc::downgrade(self);
+        let audio_track = track.clone();
         let reader = details::TrackReader {
-            audio: self.audio_sources(&track).upcast(),
+            audio: Rc::new(move || Some(audio_ui.upgrade()?.audio_sources(&audio_track).upcast())),
             current: Rc::new(move || current_ui.upgrade()?.current.borrow().clone()),
             playing: Rc::new(move || playing_ui.upgrade().is_some_and(|ui| {
                 !ui.player.flag("pause") && !ui.player.flag("idle-active") && !ui.player.loading()
@@ -50,7 +74,9 @@ impl Ui {
         let album_track = track.clone();
         let artist_ui = Rc::downgrade(self);
         let album_ui = Rc::downgrade(self);
-        let lyrics_prefetch = self.now_lyrics.prefetch(&track);
+        let working_lyrics = self.current.borrow().as_ref()
+            .filter(|current| current.reference == track.reference)
+            .and_then(|_| self.now_lyrics.preview_document());
         details::show(
             &self.window,
             self.api.clone(),
@@ -82,7 +108,7 @@ impl Ui {
                     }
                 }),
             )),
-            lyrics_prefetch,
+            working_lyrics,
         )
     }
 
@@ -92,28 +118,16 @@ impl Ui {
             self.continue_from_track(track);
             return;
         }
-        self.set_wave_anchor(track.cloned());
-        self.start_wave();
+        let mut choice = self.wave_tuning.selected();
+        let seed = wave_payload("track_menu", track, 0, 0);
+        choice.preset = None;
+        choice.options["seed"] = seed["seed"].clone();
+        choice.options["seed_as_anchor"] = json!(seed["seed_as_anchor"] == true);
+        self.launch_wave(choice, false, None, false);
     }
 
 }
 impl Ui {
-    pub(super) fn preview_wave_from(self: &Rc<Self>, track: &Track) {
-        self.set_wave_anchor(Some(track.clone()));
-        self.load_wave_options();
-        self.begin_wave_deadline();
-        *self.wave_hint.borrow_mut() = "Подбираем треки…".into();
-        self.wave_relax_language.set_visible(false);
-        self.show_wave_page("wave_preview");
-        self.title.set_text(&format!("Волна · {}", track.title));
-        self.subtitle.set_text(&track.artist);
-        self.request(
-            format!("wave_preview:{}:{}:{}", track.reference, self.wave_language.selected(), self.wave_mood.selected()),
-            "/api/wave/start".into(),
-            vec![],
-            Some(wave_payload("home_card", Some(track), self.wave_language.selected(), self.wave_mood.selected())),
-        );
-    }
     pub(super) fn set_shuffle(self: &Rc<Self>, enabled: bool) {
         if self.shuffled.replace(enabled) == enabled {
             return;
@@ -170,15 +184,18 @@ impl Ui {
         let generation = self.continuation_generation.get();
         let api = self.api.clone();
         let tx = self.tx.clone();
-        let body = wave_payload("queue_end", track, settings::wave_language_index(), settings::wave_mood_index());
+        let mut body = self.wave_tuning.confirmed().body("queue_end", false);
+        let seed = wave_payload("queue_end", track, 0, 0);
+        body["seed"] = seed["seed"].clone();
+        body["seed_as_anchor"] = json!(seed["seed_as_anchor"] == true);
         if !self.net.run(move || {
-            let code = strict_wave_code(&body).map(str::to_owned);
+            let policy = body["language_policy"].clone();
             let _ = tx.send_blocking(Event::Continuation(
                 generation,
                 String::new(),
                 api.post("/api/wave/start", body).and_then(|value| {
-                    if let Some(language) = code.as_deref() {
-                        api::confirm_strict_wave(value, Some(language))
+                    if policy["mode"] == "strict" {
+                        api::confirm_wave_policy(value, &policy)
                     } else {
                         Ok(value)
                     }
@@ -200,8 +217,16 @@ impl Ui {
         let path = format!("/api/wave/{id}/next");
         let session = id.to_string();
         let generation = self.continuation_generation.get();
+        let revision = self.wave_buffer_revision.get();
+        let request_id = revision.map(|_| {
+            self.wave_buffer_request.borrow_mut().get_or_insert_with(unique).clone()
+        });
+        if request_id.is_some() {
+            self.save_playback();
+        }
         let played: Vec<Value> = vec![]; // Playback events are reported through /api/plays, never forge plays for buffering.
-        let strict_wave = self.queue.borrow().iter().any(|t| t.vocal_language_ref.is_some());
+        let strict = self.wave_strict_policy.borrow().clone();
+        let legacy_strict = revision.is_none() && self.queue.borrow().iter().any(|t| t.vocal_language_ref.is_some());
         let queued: Vec<_> = self
             .queue
             .borrow()
@@ -216,9 +241,11 @@ impl Ui {
                 session,
                 api.post(
                     &path,
-                    json!({"played":played,"queued":queued,"append":true}),
+                    json!({"played":played,"queued":queued,"append":true,"buffer_revision":revision,"request_id":request_id}),
                 ).and_then(|value| {
-                    if strict_wave {
+                    if !strict.is_null() {
+                        api::confirm_wave_policy(value, &strict)
+                    } else if legacy_strict {
                         api::confirm_strict_wave(value, None)
                     } else {
                         Ok(value)
@@ -266,10 +293,11 @@ impl Ui {
                                 .any(|q| q.reference == t.reference)
                     })
                     .collect();
-                if let Some(sid) = v["session_id"].as_str() {
-                    *self.wave.borrow_mut() = Some(sid.into());
+                if v["session_id"].is_string() {
+                    self.accept_wave_session(&v);
                 }
                 if fresh.is_empty() {
+                    self.save_playback();
                     self.refill_after
                         .set(Instant::now() + Duration::from_secs(15));
                     let message = if v["deficit"].as_str() == Some("language_candidates_exhausted") {
@@ -284,6 +312,7 @@ impl Ui {
                 self.queue_original.borrow_mut().extend(fresh.clone());
                 self.queue.borrow_mut().extend(fresh);
                 if self.wave_waiting.replace(false) {
+                    self.clear_queue_collection();
                     self.play_index(next);
                 }
                 if self.queue_panel.is_visible() {

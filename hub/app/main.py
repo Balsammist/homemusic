@@ -42,6 +42,7 @@ async def lifespan(app: FastAPI):
     from app.catalog.lyrics_language import enrichment_loop
     from app.housekeeping import scheduler_loop
     from app.jobs.downloads import playlist_adds_loop
+    from app.jobs.torrent_seeding import loop as torrent_seeding_loop
     from app.jobs.queue import WorkerPool, recover_stale
     from app.mixes import smart, wave
     from app.mixes.core import schedule_loop
@@ -61,6 +62,7 @@ async def lifespan(app: FastAPI):
         tasks.append(asyncio.create_task(scrobbles_loop(), name="scrobbles"))
         tasks.append(asyncio.create_task(schedule_loop(), name="mixes"))
         tasks.append(asyncio.create_task(playlist_adds_loop(), name="playlist-adds"))
+        tasks.append(asyncio.create_task(torrent_seeding_loop(), name="torrent-seeding"))
         tasks.append(asyncio.create_task(enrichment_loop(), name="lyrics-language"))
     log.info("hub started")
     try:
@@ -68,6 +70,7 @@ async def lifespan(app: FastAPI):
     finally:
         for t in tasks:
             t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await pool.stop()
         await listen.reset()
         await wave.reset()
@@ -91,6 +94,7 @@ def create_app() -> FastAPI:
         mixes,
         playlists,
         plays,
+        rutracker,
         search,
         smart_shuffle,
         system,
@@ -102,7 +106,7 @@ def create_app() -> FastAPI:
                   openapi_url="/api/openapi.json", redoc_url=None)
     for r in (auth.router, search.router, catalog.router, downloads.router, listen.router, library.router, medialib.router,
               uploads.router, playlists.router, plays.router, mixes.router, wave.router, smart_shuffle.router, imports.router, events.router, system.router, admin.router,
-              insights.router):
+              insights.router, rutracker.router):
         app.include_router(r)
     try:
         from app.api import assistant

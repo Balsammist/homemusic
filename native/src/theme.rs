@@ -432,13 +432,14 @@ pub fn install_fonts(widget: &impl IsA<gtk::Widget>) {
 }
 
 fn scaled_stylesheet(size: u64) -> String {
+    let source = [include_str!("style.css"), include_str!("ui/downloads.css")].join("\n");
     let scale = match size {
         0 => 0.9,
         2 => 1.15,
-        _ => return include_str!("style.css").into(),
+        _ => return source,
     };
     let mut css = String::new();
-    for line in include_str!("style.css").lines() {
+    for line in source.lines() {
         if let Some((prefix, rest)) = line.split_once("font-size: ")
             && !prefix.contains(".md-icon")
             && !prefix.contains(".art-symbol")

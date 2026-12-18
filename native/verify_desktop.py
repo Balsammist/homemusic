@@ -11,7 +11,7 @@ import sys
 import time
 import traceback
 
-from fixture_backend import backend, ColdStartFixture, TRACKS
+from fixture_backend import backend, ColdStartFixture, PERSONAL_GROUPS, TRACKS
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -454,7 +454,7 @@ def check_wavy_pointer_seek(app, display, playing):
                  and abs(s['position'] / s['duration'] - .33) < .02)
 
 
-def check_status_insets(state):
+def status_insets(state):
     x, y, _, height = state['progress-status']
     if state['sidebar_open']:
         sidebar_x, _, sidebar_width, _ = state['ux']['sidebar']
@@ -463,7 +463,12 @@ def check_status_insets(state):
         left_edge = 0
     left = x - left_edge
     bottom = state['height'] - state['chrome']['bottom'] - (y + height)
-    assert abs(left - 12) <= 1 and abs(left - bottom) <= 1, (left, bottom)
+    return left, bottom
+
+
+def check_status_insets(state):
+    left, bottom = status_insets(state)
+    assert abs(left - 24) <= 1 and abs(bottom - 20) <= 1, (left, bottom)
 
 
 def check_cold_start(output, display, captures):
@@ -487,7 +492,7 @@ def check_cold_start(output, display, captures):
         try:
             app.until(lambda s: s['page'] == 'home' and s['status'] == '')
             app.resize(960)
-            assert widget(app, 'taste-picker') and not widget(app, 'home-wave')
+            app.until(lambda _: widget(app, 'taste-picker') and not widget(app, 'home-wave'))
             app.until(lambda _: widget(app, 'taste-retry'))
             fixture.fail('/api/taste/onboarding', False)
             click(app, 'taste-retry')
@@ -550,17 +555,17 @@ def check_cold_start(output, display, captures):
             check_status_insets(collapsed)
             app.rpc('library_toggle')
             app.until(lambda s: s['sidebar_open'] and s['sidebar_width'] >= 256)
-            click(app, 'home-wave')
-            app.until(lambda s: s['page'] == 'wave' and s['items'] == 5)
+            click(app, 'home-wave-play')
+            app.until(lambda s: s['page'] == 'home' and s['wave_id'] and s['playing'])
         finally:
             app.close()
 
     with backend(ColdStartFixture(report_onboarding=False)) as (fixture, base):
         app = Instance(output, 'cold-wave', base)
         try:
-            app.until(lambda s: s['page'] == 'home' and s['status'].startswith('404:'))
+            app.until(lambda s: s['page'] == 'home' and widget(app, 'home-wave-play'))
             app.resize(960)
-            click(app, 'home-wave')
+            click(app, 'home-wave-play')
             app.until(lambda s: s['page'] == 'home' and s['status'] == '' and widget(app, 'taste-artist-dz:1'))
             assert any(r['path'] == '/api/wave/start' and r['status'] == 409 for r in fixture.requests)
         finally:
@@ -654,6 +659,633 @@ def check_dismissal_frames(app):
     return timings
 
 
+def check_rutracker_panel(app, display, requests, captures):
+    opened = app.rpc(probe_widget='rutracker-open')
+    display.pointer(opened, opened['widget_rect'], 0)
+    app.until(lambda s: 'rutracker-status' in s)
+    app.rpc('fixture_text_setting', widget='rutracker-query', text='Noctilucent — Возвращение')
+    app.until(lambda s: '60' in s.get('rutracker-status', ''))
+    app.until(lambda s: s.get('rutracker-status') == 'Готово')
+    calls = [r for r in requests if r['method'] == 'POST' and r['path'].startswith('/api/downloads/rutracker')]
+    assert [r['path'].rsplit('/', 1)[-1] for r in calls] == ['catalog', 'releases', 'rutracker']
+    assert calls[-1]['body']['selection'] == 'fixture-flac'
+    captures.append(app.screenshot('rutracker-confirmed'))
+    app.rpc('close_dialogs')
+
+
+def check_audio_source_picker(app, display, fixture, captures):
+    def rect(name):
+        bounds = app.rpc(probe_widget=name)['widget_rect']
+        return bounds if bounds and bounds[2] > 0 and bounds[3] > 0 else None
+
+    fixture.audio_picker_fallback.clear()
+    try:
+        app.rpc('sources')
+        app.until(lambda s: rect('source-file:hitmoz:fast'))
+        hitmoz_widget = app.rpc(probe_widget='source-file:hitmoz:fast')['widget_instance']
+        assert rect('source-file:ytdlp:low') is None
+    finally:
+        fixture.audio_picker_fallback.set()
+    app.until(lambda s: rect('source-file:ytdlp:low'))
+    hitmoz = rect('source-file:hitmoz:fast')
+    flac = rect('source-download-flac')
+    low = rect('source-file:ytdlp:low')
+    other = rect('source-file:hitmos_fm:strong')
+    assert hitmoz[1] < other[1] < low[1] and flac[1] < other[1], (hitmoz, flac, other, low)
+    sources = [hitmoz, flac, other, low]
+    current_source = rect('source-nd:fixture-2') or rect('source-nd:fixture-1')
+    if current_source:
+        sources.append(current_source)
+    assert sorted(sources, key=lambda source: source[1])[1] == flac, sources
+    def text(name):
+        return app.rpc(probe_widget=name).get('widget_text') or ''
+
+    app.until(lambda s: '320 кбит/с · 1.8 МБ' in text('source-facts-file:hitmoz:fast'))
+    assert app.rpc(probe_widget='source-file:hitmoz:fast')['widget_instance'] == hitmoz_widget
+    preview = app.rpc(probe_widget='source-flac-preview')
+    display.pointer(preview, preview['widget_rect'], 0)
+    app.until(lambda s: '8.7 МБ' in text('source-flac-details')
+              and 'сидов' in text('source-flac-details').lower()
+              and '24 бит / 96 кГц' in text('source-flac-details'))
+    captures.append(app.screenshot('audio-source-flac'))
+    flac = app.rpc(probe_widget='source-download-flac')
+    display.pointer(flac, flac['widget_rect'], 0)
+    app.until(lambda s: 'Ожидаем данные от пиров' in text('source-flac-state'))
+    app.until(lambda s: '40 %' in text('source-flac-state') and 'пиров 4' in text('source-flac-state')
+              and '128 КиБ/с' in text('source-flac-state'))
+    captures.append(app.screenshot('audio-source-flac-transfer'))
+    app.until(lambda s: 'Пиры перестали отдавать данные' in text('source-flac-details'))
+    planned = next(r for r in fixture.requests if r['path'] == '/api/downloads/rutracker/plan')
+    submitted = next(r for r in fixture.requests if r['path'] == '/api/downloads/rutracker/confirm')
+    assert planned['body']['tracks'][0]['title'] and planned['body']['tracks'][0]['reference']
+    assert submitted['body']['selection'] == 'fixture-plan-0'
+    fixture.auto_success = True
+    try:
+        display.pointer(app.rpc(), rect('source-download-flac'), 0)
+        app.until(lambda s: 'Подтвердить скачивание' in text('source-flac-state'))
+        display.pointer(app.rpc(), rect('source-download-flac'), 0)
+        app.until(lambda s: 'FLAC скачан' in text('source-flac-state') and rect('source-nd:fixture-flac'))
+    finally:
+        fixture.auto_success = False
+    app.rpc('close_dialogs')
+
+
+def check_download_preferences(app, fixture):
+    app.rpc('preferences')
+    app.rpc('fixture_select_settings', widget='settings-sections', index=3)
+    app.until(lambda s: app.rpc(probe_widget='torrent-settings-enabled').get('widget_sensitive'))
+    for key in ('enabled', 'flac', 'mp3', 'fallback', 'reuse', 'seeding'):
+        name = f'torrent-settings-{key}'
+        original = fixture.torrent_settings[key]
+        for desired in (not original, original):
+            app.until(lambda s: app.rpc(probe_widget=name).get('widget_sensitive'))
+            app.rpc('fixture_toggle_setting', widget=name, enabled=desired)
+            app.until(lambda s: fixture.torrent_settings[key] == desired)
+
+    app.rpc('fixture_value_setting', widget='torrent-seed-speed', value=512)
+    app.rpc('fixture_value_setting', widget='torrent-seed-storage', value=6)
+    app.rpc('fixture_click_settings', widget='torrent-seed-save')
+    app.until(lambda s: fixture.torrent_settings.get('seed_upload_kib') == 512
+                         and fixture.torrent_settings.get('seed_storage_gib') == 6)
+    app.rpc('fixture_toggle_setting', widget='torrent-settings-seeding', enabled=True)
+    app.until(lambda s: app.rpc(probe_widget='torrent-seed-restore').get('widget_sensitive'))
+    app.rpc('fixture_click_settings', widget='torrent-seed-restore')
+    app.until(lambda s: 'Трек из CUE' in (app.rpc(probe_widget='torrent-seed-restore-result').get('widget_text') or ''))
+    app.rpc('fixture_toggle_setting', widget='torrent-settings-seeding', enabled=False)
+    app.until(lambda s: fixture.torrent_settings['seeding'] is False)
+
+
+def check_download_confirmation(app, display, fixture):
+    app.rpc('navigate', page='downloads')
+    app.until(lambda s: s['page'] == 'downloads' and s['items'] > 0)
+    assert app.rpc(probe_widget='rutracker-open')['widget_rect'] is None
+    app.rpc('download_index', index=1)
+    app.until(lambda s: app.rpc(probe_widget='download-confirm')['widget_rect'])
+    assert not any(row['method'] == 'POST' and row['path'] == '/api/downloads'
+                   for row in fixture.requests[-3:])
+    app.until(lambda s: any(row['path'] == '/api/search/download-providers' for row in fixture.requests))
+    app.until(lambda s: app.rpc(probe_widget='download-source-kind').get('widget_choices') == 3)
+    app.rpc('fixture_select_settings', widget='download-source-kind', index=2)
+    confirm = app.rpc(probe_widget='download-confirm')
+    display.pointer(confirm, confirm['widget_rect'], 0)
+    app.until(lambda s: any(row['path'] == '/api/downloads/rutracker/plan'
+                            and row['body']['tracks'][0].get('codec') == 'mp3' for row in fixture.requests))
+    app.until(lambda s: app.rpc(probe_widget='download-plan-details')['widget_rect'])
+    app.rpc('fixture_click_settings', widget='download-confirm')
+    app.until(lambda s: not s['reader_inline'])
+    app.rpc('fixture_click_settings', widget='download-jobs')
+    app.until(lambda s: s['page'] == 'download_jobs')
+    app.rpc('fixture_select_settings', widget='download-group', index=3)
+    app.until(lambda s: 'Раздача выключена' in s['subtitle'])
+    fixture.torrent_settings['seeding'] = True
+    try:
+        app.until(lambda s: s['items'] == 1 and 'Отдача через' in s['subtitle'] and 'ГиБ' in s['subtitle'])
+        app.rpc('play', index=0)
+        app.until(lambda s: app.rpc(probe_widget='torrent-seed-pause')['widget_rect'])
+        app.rpc('fixture_click_settings', widget='torrent-seed-pause')
+        app.until(lambda s: fixture.seed_paused)
+        app.until(lambda s: not s['reader_inline'])
+    finally:
+        fixture.torrent_settings['seeding'] = False
+    app.rpc('fixture_select_settings', widget='download-group', index=0)
+
+
+def check_release_confirmation(app, display, fixture, captures):
+    def widget(name):
+        return app.rpc(probe_widget=name)
+
+    app.rpc('navigate', page='/api/nd/albums/fixture-album')
+    app.until(lambda s: s['items'] > 1 and widget('album-download')['widget_rect'])
+    album = widget('album-download')
+    display.pointer(album, album['widget_rect'], 0)
+    app.until(lambda s: widget('download-confirm')['widget_rect'])
+    track = widget('download-track-nd:fixture-1')
+    display.pointer(track, track['widget_rect'], 0)
+    app.until(lambda s: widget('download-track-preview')['widget_rect'])
+    app.until(lambda s: (widget('download-track-source').get('widget_choices') or 0) > 1)
+    app.rpc('fixture_select_settings', widget='download-track-source', index=1)
+    preview = widget('download-track-preview')
+    display.pointer(preview, preview['widget_rect'], 0)
+    app.until(lambda s: any(r['path'] == '/api/listen' and r['query'].get('ref') == ['file:hitmoz:fast']
+                            for r in fixture.requests))
+    app.until(lambda s: any(r['path'] == '/api/listen/stream' and r['query'].get('compare') == ['1']
+                            for r in fixture.requests))
+    app.until(lambda s: widget('download-preview-strip')['widget_rect'])
+    captures.append(app.screenshot('redesign-download-preview'))
+    opened = widget('download-queue')
+    display.pointer(opened, opened['widget_rect'], 0)
+    app.until(lambda s: widget('download-back-options')['widget_rect'])
+    back = widget('download-back-options')
+    display.pointer(back, back['widget_rect'], 0)
+    assert widget('download-track-source')['widget_rect']
+    assert not widget('download-preview-strip')['widget_rect']
+    app.rpc('fixture_focus', widget='download-confirm')
+    confirm = widget('download-confirm')
+    display.pointer(confirm, confirm['widget_rect'], 0, key_only='Return')
+    app.until(lambda s: not s['reader_inline'])
+    submitted = [r for r in fixture.requests if r['method'] == 'POST' and r['path'] == '/api/downloads'][-1]
+    assert len(submitted['body']['items']) > 1
+    assert submitted['body']['items'][0]['source_ref'] == 'file:hitmoz:fast'
+
+    app.rpc('navigate', page='/api/nd/artists/fixture-artist')
+    app.until(lambda s: s['artist_visible'] and widget('artist-download-releases')['widget_rect'])
+    action = widget('artist-download-releases')
+    display.pointer(action, action['widget_rect'], 0)
+    app.until(lambda s: widget('release-download-next')['widget_rect'])
+    app.rpc('fixture_click_settings', widget='release-download-next')
+    app.until(lambda s: widget('download-confirm')['widget_rect'])
+    app.until(lambda s: widget('download-source-kind').get('widget_choices') == 3)
+    app.rpc('fixture_select_settings', widget='download-source-kind', index=1)
+    app.rpc('fixture_click_settings', widget='download-confirm')
+    app.until(lambda s: widget('download-plan-details')['widget_rect'])
+    submitted = [r for r in fixture.requests if r['path'] == '/api/downloads/rutracker/plan'][-1]
+    refs = {row['reference'] for row in submitted['body']['tracks']}
+    assert {'nd:fixture-ep', 'nd:fixture-single'} <= refs
+    assert len(refs) > 2 and submitted['body']['tracks'][0]['codec'] == 'flac'
+    app.rpc('fixture_click_settings', widget='download-confirm')
+    app.until(lambda s: not s['reader_inline'])
+    app.rpc('navigate', page='download_jobs')
+    app.until(lambda s: s['items'] == len(refs) + 2)
+    app.rpc('play', index=0)
+    app.until(lambda s: s['items'] == 2)
+    app.rpc('play', index=0)
+    app.until(lambda s: s['items'] == len(refs) + 2)
+    group = widget('download-batch-44')
+    captures.append(app.screenshot('download-release-group'))
+    display.pointer(group, group['widget_rect'], 0, button='right')
+    app.until(lambda s: widget('download-batch-retry-action')['widget_rect'])
+    app.rpc('fixture_click_settings', widget='download-batch-retry-action')
+    app.until(lambda s: any(r['path'] == '/api/downloads/rutracker/release-batches/44/retry'
+                            for r in fixture.requests))
+
+
+def check_reader_container(app, display, checks, report):
+    initial = app.rpc()
+    if initial['page'] != 'home':
+        app.rpc('navigate', page='home')
+    app.until(lambda s: s['page'] == 'home' and s['navigation_motion']['progress'] is None
+              and app.rpc(probe_widget='wave-presets')['widget_rect'])
+    app.rpc('motion', mode=2)
+
+    def wait_for_open():
+        return app.until(lambda s: s['reader_inline'] and s['reader']['presence'] == 1.)['reader']
+
+    def check_anchor(reader, bounds):
+        for actual in (reader['origin'], reader['first_container_bounds']):
+            assert actual and all(abs(a - b) <= 2 for a, b in zip(actual, bounds)), (reader, bounds)
+        assert 0 <= reader['activation_to_first_paint_ms'] <= 150, reader
+        assert reader['open_ms'] <= 420, reader
+        return {key: round(reader[key], 1) for key in ('activation_to_first_paint_ms', 'open_ms')}
+
+    measurements = {}
+    report['reader_motion_ms'] = measurements
+    for activation in ('mouse', 'repeat', 'keyboard'):
+        control = app.rpc('fixture_focus' if activation == 'keyboard' else 'status',
+                          widget='wave-presets', probe_widget='wave-presets')
+        wave_bounds = control['widget_rect']
+        display.pointer(control, wave_bounds, 0, click_only=True,
+                        key_only='Return' if activation == 'keyboard' else None)
+        reader = wait_for_open()
+        measurements[activation] = check_anchor(reader, wave_bounds)
+        display.pointer(control, wave_bounds, 0, key_only='Escape')
+        app.until(lambda s: not s['reader_inline'])
+    checks.append('expressive_reader_grows_from_mouse_or_keyboard_control_and_returns_on_escape')
+
+    app.rpc('navigate', page='/api/nd/albums/fixture-album')
+    app.until(lambda s: s['items'] > 1 and s['navigation_motion']['progress'] is None
+              and app.rpc(probe_widget='album-download').get('widget_rect'))
+    album = app.rpc(probe_widget='album-download')
+    display.pointer(album, album['widget_rect'], 0, click_only=True)
+    measurements['album_download'] = check_anchor(wait_for_open(), album['widget_rect'])
+    display.pointer(album, album['widget_rect'], 0, key_only='Escape')
+    app.until(lambda s: not s['reader_inline'])
+
+    for mode in (1, 0):
+        app.rpc('motion', mode=mode)
+        display.pointer(album, album['widget_rect'], 0, click_only=True)
+        reader = wait_for_open()
+        assert reader['origin'] is None and reader['first_container_bounds'] is None, reader
+        if mode == 1:
+            assert 260 <= reader['open_ms'] <= 400, reader
+            measurements['standard_open_ms'] = round(reader['open_ms'], 1)
+        else:
+            assert reader['open_ms'] is None, reader
+        display.pointer(album, album['widget_rect'], 0, key_only='Escape')
+        app.until(lambda s: not s['reader_inline'])
+    app.rpc('motion', mode=initial['motion_mode'])
+    checks.append('shared_reader_transition_covers_album_download_standard_and_reduced_motion')
+
+
+def check_wave_redesign(fourth, display, fixture, captures, checks, report, strict):
+    fourth.resize(1920, 1080)
+    hd = fourth.until(lambda s: s['width'] == 1920 and s['height'] == 1080 and s['scale'] == 1)
+    report['wave_geometry'] = [hd['width'], hd['height'], hd['scale']]
+    if fourth.rpc()['page'] != 'home':
+        fourth.rpc('navigate', page='home')
+    initial = fourth.until(lambda s: s['page'] == 'home' and s['home_mix_count'] == 7)
+    assert '/api/nd/albums/fixture-album' not in initial['home_recent_paths'], initial['home_recent_paths']
+    wave = fourth.rpc(probe_widget='home-wave')
+    display.pointer(wave, wave['widget_rect'], 0, click_only=True)
+    still_home = fourth.rpc()
+    assert still_home['page'] == 'home' and still_home['wave_id'] == initial['wave_id']
+    checks.append('wave_card_surface_has_no_tracklist_action')
+
+    def open_control(name):
+        def visible(_):
+            state = fourth.rpc(probe_widget=name)
+            return state if state.get('widget_rect') else None
+        control = fourth.until(visible)
+        control = fourth.rpc(probe_widget=name)
+        display.pointer(control, control['widget_rect'], 0, click_only=True)
+
+    open_control('sidebar-likes')
+    fourth.until(lambda s: s['page'] == 'likes' and s['items'] == 6)
+    fourth.rpc('navigate', page='home')
+    home = fourth.until(lambda s: s['page'] == 'home' and s['navigation_motion']['progress'] is None)
+    assert home['home_recent_paths'] == initial['home_recent_paths'], home['home_recent_paths']
+    open_control('home-collection-open')
+    fourth.until(lambda s: s['page'] == 'personal:fixture-daily-0' and s['items'] == 2)
+    before_refresh = getattr(fixture, 'personal_groups', PERSONAL_GROUPS)
+    open_control('personal-mix-refresh')
+    fourth.until(lambda _: any(r['method'] == 'POST' and
+        r['path'] == '/api/mixes/personal/fixture-daily-0/refresh' for r in fixture.requests))
+    assert fixture.personal_groups[1:] == before_refresh[1:]
+    assert fixture.personal_groups[0]['tracks'] == before_refresh[0]['tracks'][::-1]
+    fourth.rpc('navigate', page='home')
+    fourth.until(lambda s: s['page'] == 'home' and s['navigation_motion']['progress'] is None)
+    open_control('home-mood-open')
+    fourth.until(lambda s: s['page'] == 'personal:fixture-mood-0' and s['items'] == 2)
+    open_control('sidebar-mix')
+    fourth.until(lambda s: s['page'] == 'mix')
+    fourth.rpc('navigate', page='home')
+    home = fourth.until(lambda s: s['page'] == 'home' and s['navigation_motion']['progress'] is None)
+    assert home['home_recent_paths'] == initial['home_recent_paths'], home['home_recent_paths']
+    captures.append(fourth.screenshot('redesign-home-mixes'))
+    checks.append('opening_collections_does_not_log_recents_mixes_still_open_and_refresh')
+    check_reader_container(fourth, display, checks, report)
+    fourth.rpc('navigate', page='likes')
+    fourth.until(lambda s: s['page'] == 'likes' and s['items'] == 6)
+    manually_queued = fourth.rpc('enqueue', index=2)
+    manual = manually_queued['queue_refs'][1]
+    fourth.rpc('navigate', page='home')
+    fourth.until(lambda s: s['page'] == 'home')
+    captures.append(fourth.screenshot('redesign-home-hd'))
+
+    def wave_control(name, key=None):
+        fourth.until(lambda _: fourth.rpc(probe_widget=name).get('widget_rect'))
+        control = fourth.rpc('fixture_focus' if key else 'status', widget=name, probe_widget=name)
+        bounds = control['widget_rect']
+        if name == 'wave-advanced':
+            x, y, w, h = bounds
+            bounds = [x, y, min(w, 120), min(h, 30)]
+        display.pointer(control, bounds, 0, key_only=key)
+
+    def wave_capture(name):
+        if isinstance(display, NativeDisplay):
+            path = display.output / (name + '.png')
+            subprocess.run(['import', '-window', 'root', '-crop', '1920x1080+0+0', str(path)],
+                           check=True, timeout=8)
+            captures.append(str(path))
+        else:
+            captures.append(fourth.screenshot(name))
+
+    wave_control('wave-presets')
+    fourth.until(lambda s: fourth.rpc(probe_widget='wave-preset-discover')['widget_rect'])
+    for duplicate in ('calm', 'energetic', 'instrumental'):
+        assert not fourth.rpc(probe_widget=f'wave-preset-{duplicate}')['widget_rect']
+    wave_capture('redesign-wave-hd')
+    fixture.wave_strict_pending = True
+    wave_control('wave-mood-1')
+    fourth.until(lambda s: s['wave_tuning_pending'] and s['wave_options_selected'].get('mood') == 'calm')
+    empty = fourth.until(lambda s: not s['wave_tuning_pending'])
+    assert empty['canonical_ref'] == strict['canonical_ref'] and empty['queue_refs'][1] == manual, empty
+    assert empty['wave_options_confirmed'].get('mood') is None, empty
+    fixture.wave_strict_pending = False
+
+    wave_control('wave-reset')
+    recovered = fourth.until(lambda s: s['wave_id'] != strict['wave_id'] and s['playing'])
+    assert recovered['canonical_ref'] != strict['canonical_ref'] and recovered['queue_refs'][1] == manual
+    fourth.rpc('seek', position=24.)
+    fourth.until(lambda s: 24 <= s['position'] < 26 and s['timeline_display']['seek'] >= 24)
+    fixture.delays['/api/wave/start'] = .6
+    wave_control('wave-mood-1')
+    wave_control('wave-mood-2')
+    wave_control('wave-preset-discover', 'Return')
+    preset_wave = fourth.until(lambda s: not s['wave_tuning_pending'] and s['wave_id'] != recovered['wave_id'])
+    fixture.delays.pop('/api/wave/start', None)
+    assert fixture.wave_start_bodies[preset_wave['wave_id']]['preset_id'] == 'discover'
+    assert preset_wave['canonical_ref'] != recovered['canonical_ref'] and preset_wave['queue_refs'][1] == manual
+    assert fourth.rpc(probe_widget='home-wave-caption')['widget_text'] == 'Открытия'
+    clock = preset_wave['timeline_display']
+    assert clock['seek'] < 3 and abs(clock['seek'] - preset_wave['position']) < .25, clock
+    assert clock['fraction'] < .08, clock
+    checks.append('wave_clicks_change_current_audio_latest_wins_preserves_manual_queue')
+    wave_capture('redesign-wave-preset-hd')
+
+    wave_control('wave-advanced')
+    fourth.until(lambda _: fourth.rpc(probe_widget='wave-novelty').get('widget_rect'))
+    fourth.rpc('fixture_value_setting', widget='wave-novelty', value=63.)
+    wave_capture('redesign-wave-advanced-hd')
+    draft = fourth.rpc()
+    assert draft['wave_id'] == preset_wave['wave_id']
+    wave_control('wave-apply', 'Return')
+    custom = fourth.until(lambda s: not s['wave_tuning_pending'] and s['wave_id'] != preset_wave['wave_id'])
+    assert custom['wave_options_confirmed']['tuning']['novelty'] == .63
+    assert fourth.rpc(probe_widget='wave-character-custom')['widget_rect']
+    checks.append('wave_advanced_slider_waits_for_apply_and_displays_custom_character')
+    wave_control('wave-manage-presets', 'Return')
+    fourth.until(lambda _: fourth.rpc(probe_widget='wave-preset-name').get('widget_rect'))
+    fourth.rpc('fixture_text_setting', widget='wave-preset-name', text='Вечер')
+    wave_control('wave-preset-save', 'Return')
+    fourth.until(lambda _: len(fixture.wave_presets) == 1)
+    preset_id = next(iter(fixture.wave_presets))
+    fourth.until(lambda _: fourth.rpc(probe_widget=f'wave-preset-{preset_id}').get('widget_rect'))
+    assert fixture.wave_presets[preset_id]['options']['tuning']['novelty'] == .63
+    assert fourth.rpc()['wave_id'] == custom['wave_id']
+    fourth.rpc('fixture_text_setting', widget='wave-preset-name', text='Вечерний')
+    wave_control('wave-preset-rename', 'Return')
+    fourth.until(lambda _: fixture.wave_presets[preset_id]['name'] == 'Вечерний')
+    fourth.until(lambda _: fourth.rpc(probe_widget='wave-preset-status')['widget_text'] == 'Изменения сохранены')
+    with fixture.lock:
+        fixture.wave_presets[preset_id]['revision'] += 1
+    wave_control('wave-preset-update', 'Return')
+    fourth.until(lambda _: 'другом устройстве' in (fourth.rpc(probe_widget='wave-preset-status')['widget_text'] or ''))
+    assert fourth.rpc()['wave_id'] == custom['wave_id']
+    checks.append('wave_save_rename_and_revision_conflict_have_no_playback_effect')
+    wave_control('wave-preset-delete', 'Return')
+    fourth.until(lambda _: not fixture.wave_presets)
+    wave_control('wave-close-settings')
+    fourth.resize(820, 760)
+    narrow = fourth.until(lambda s: s['width'] == 820 and s['height'] == 760 and s['scale'] == 1)
+    report['wave_narrow_geometry'] = [narrow['width'], narrow['height'], narrow['scale']]
+    captures.append(fourth.screenshot('redesign-home-narrow'))
+    if isinstance(display, NativeDisplay):
+        main = fourth.rpc()
+        for _ in range(5):
+            display.wheel(main, [300, 455, 460, 45], True)
+        def mood_scrollbar(_):
+            state = fourth.rpc(probe_widget='home-mood-scrollbar')
+            rect = state['widget_rect']
+            return state if rect and 70 < rect[1] < 640 else None
+        fourth.until(mood_scrollbar)
+        shelf = fourth.rpc(probe_widget='home-mood-scrollbar')
+        x, y, w, h = shelf['widget_rect']
+        assert shelf['home_mood_scroll'][1] > 0, shelf['home_mood_scroll']
+        display.pointer(shelf, [x + w * .76, y, 4, h], 0, click_only=True)
+        scrolled = fourth.until(lambda s: s['home_mood_scroll'][0] > 1)
+        report['mood_horizontal_scroll'] = scrolled['home_mood_scroll']
+        captures.append(fourth.screenshot('mood-row-scrolled-narrow'))
+        fourth.rpc('scroll_media', area='home', fraction=0)
+        checks.append('mood_shelf_scrolls_horizontally_with_pointer_in_narrow_layout')
+    wave_control('wave-presets')
+    wave_control('wave-close-settings', 'Return')
+    fourth.until(lambda s: not s['reader_inline'])
+    without_navigation = fourth.rpc()['wave_id']
+    wave_control('home-wave-play')
+    fourth.until(lambda s: s['page'] == 'home' and s['paused']
+                 and s['home_wave_motion']['progress'] == 0.)
+    wave_control('home-wave-play', 'Return')
+    fourth.until(lambda s: s['page'] == 'home' and s['playing'] and s['wave_id'] == without_navigation
+                 and s['home_wave_motion']['progress'] == 1.)
+    checks.append('narrow_home_mouse_pause_keyboard_play_stays_on_home_and_keeps_session')
+
+    fourth.rpc('navigate', page='likes')
+    fourth.until(lambda s: s['page'] == 'likes' and s['items'] == 6)
+    fourth.rpc('context', index=1)
+    previous = fourth.rpc()
+    wave_control('track-menu-wave')
+    seeded = fourth.until(lambda s: not s['wave_tuning_pending'] and s['wave_id'] != previous['wave_id'])
+    seeded_body = fixture.wave_start_bodies[seeded['wave_id']]
+    assert seeded_body['seed'] and seeded_body['origin'] == 'track_menu', seeded_body
+    assert seeded['wave_options_confirmed'] == previous['wave_options_confirmed'], seeded
+    assert seeded['queue_refs'][1] == manual, seeded
+    fourth.rpc('navigate', page='home')
+    fourth.until(lambda s: s['page'] == 'home')
+    fixture.delays['/api/wave/start'] = 7
+    wave_control('home-wave-play')
+    fourth.until(lambda s: s['wave_tuning_pending'])
+    time.sleep(5.3)
+    feedback = fourth.rpc(probe_widget='progress-status')
+    assert feedback['wave_tuning_pending'] and feedback['widget_rect'], feedback
+    assert feedback['widget_text'] == 'Подбираем треки…', feedback
+    assert not fourth.rpc(probe_widget='home-wave-feedback')['widget_rect']
+    check_status_insets(feedback)
+    wave_capture('personal-wave-pending')
+    wave_control('home-wave-play')
+    cancelled = fourth.until(lambda s: not s['wave_tuning_pending'])
+    assert cancelled['wave_id'] == seeded['wave_id'] and cancelled['queue_refs'][1] == manual, cancelled
+    fixture.delays['/api/wave/start'] = 16
+    wave_control('home-wave-play')
+    personal = fourth.until(lambda s: not s['wave_tuning_pending'] and s['wave_id'] != seeded['wave_id'],
+                            timeout=24)
+    del fixture.delays['/api/wave/start']
+    personal_body = fixture.wave_start_bodies[personal['wave_id']]
+    assert 'seed' not in personal_body and personal_body['origin'] == 'home_card', personal_body
+    assert personal['queue_refs'][1] == manual, personal
+    checks.append('track_menu_seed_is_ephemeral_and_shared_wave_status_stays_visible_until_cancelled')
+
+    before_timeout = fourth.rpc()
+    fixture.delays['/api/wave/start'] = 25
+    wave_control('wave-presets')
+    started_at = time.monotonic()
+    wave_control('wave-preset-favorites')
+    fourth.until(lambda s: s['wave_tuning_pending'])
+    timed_out = fourth.until(
+        lambda s: not s['page_loader_visible'] and not s['wave_tuning_pending'],
+        timeout=22,
+    )
+    assert time.monotonic() - started_at < 22, timed_out
+    assert timed_out['canonical_ref'] == before_timeout['canonical_ref'], timed_out
+    assert timed_out['wave_id'] == before_timeout['wave_id'], timed_out
+    assert timed_out['wave_options_confirmed'] == before_timeout['wave_options_confirmed'], timed_out
+    # The existing session may append more recommendations while the replacement times out.
+    assert timed_out['queue_refs'][:len(before_timeout['queue_refs'])] == before_timeout['queue_refs'], timed_out
+    fixture.delays.pop('/api/wave/start', None)
+    wave_control('wave-close-settings', 'Return')
+    fourth.until(lambda s: not s['reader_inline'])
+    checks.append('unresponsive_wave_request_finishes_with_a_bounded_wait_and_keeps_playback')
+
+    transport = fourth.rpc(probe_widget='home-wave-play')
+    if isinstance(display, NativeDisplay):
+        x, y, w, h = transport['widget_rect']
+        display.move_pointer(transport, x + w / 2, y + h / 2)
+        subprocess.run(['xdotool', 'click', '--repeat', '2', '--delay', '70', '1'],
+                       check=True, timeout=5)
+        fourth.until(lambda s: s['playing'] and s['wave_id'] == transport['wave_id'])
+    display.pointer(transport, transport['player-next-face'], 0, click_only=True)
+    following = fourth.until(lambda s: s['playing'] and s['canonical_ref'] != transport['canonical_ref'])
+    assert following['home_recent_paths'] == transport['home_recent_paths']
+    assert following['wave_id'] == transport['wave_id']
+    checks.append('rapid_wave_transport_and_next_track_keep_home_recents_and_session')
+
+    fourth.resize(1920, 1080)
+    fourth.until(lambda s: s['width'] == 1920 and s['height'] == 1080)
+    daily = 'personal:fixture-daily-0'
+    if isinstance(display, NativeDisplay):
+        tile = fourth.rpc(probe_widget='home-collection-open')
+        x, y, w, h = tile['widget_rect']
+        display.move_pointer(tile, x + w / 2, y + h / 2)
+    wave_control('home-collection-play', 'Return')
+    started = fourth.until(lambda s: s['playing'] and s['queue_collection'] == daily
+                           and s['home_recent_paths'][:1] == [daily])
+    assert len(started['home_recent_paths']) == len(following['home_recent_paths']) + 1
+    active = fourth.rpc(probe_widget='home-collection-play')
+    assert active['widget_collection_playing'] and active['widget_can_target'], active['widget_rect']
+    wave_control('home-collection-play')
+    fourth.until(lambda s: s['paused'] and s['queue_collection'] == daily)
+    open_control('home-collection-open')
+    page = fourth.until(lambda s: s['page'] == daily and s['items'] == 2 and s['collection_play_rect']
+                        and s['navigation_motion']['progress'] is None)
+    display.pointer(page, page['collection_play_rect'], 0, click_only=True)
+    resumed = fourth.until(lambda s: s['playing'] and s['collection_play_label'] == 'Пауза')
+    assert resumed['queue_refs'] == started['queue_refs'], resumed['queue_refs']
+    fourth.rpc('navigate', page='home')
+    fourth.until(lambda s: s['page'] == 'home' and s['navigation_motion']['progress'] is None)
+    assert fourth.rpc(probe_widget='home-recent-play')['widget_collection_playing']
+    captures.append(fourth.screenshot('collection-pause-home-and-recent'))
+    open_control('sidebar-likes')
+    likes = fourth.until(lambda s: s['page'] == 'likes' and s['items'] == 6 and s['collection_play_rect']
+                         and s['navigation_motion']['progress'] is None)
+    display.pointer(likes, likes['collection_play_rect'], 0, click_only=True)
+    fourth.until(lambda s: s['queue_collection'] == 'likes' and s['playing']
+                 and s['collection_play_label'] == 'Пауза')
+    fourth.rpc('navigate', page='home')
+    fourth.until(lambda s: s.get('home_recent_paths', [])[:2] == ['likes', daily])
+    fourth.until(lambda _: fourth.rpc(probe_widget='home-likes-play')['widget_collection_playing'])
+    assert not fourth.rpc(probe_widget='home-collection-play')['widget_collection_playing']
+    wave_control('home-likes-play')
+    fourth.until(lambda s: s['paused'] and s['queue_collection'] == 'likes')
+    checks.append('intentional_play_adds_recents_and_home_collection_and_recent_controls_share_pause')
+
+    before_artist_mix = fourth.rpc()['home_recent_paths']
+    cover = fourth.rpc(probe_widget='home-artist-mix-cover')['widget_rect']
+    assert cover and cover[2:] == [144., 144.], cover
+    open_control('home-artist-mix-open')
+    artist_mix = fourth.until(lambda s: s['page'] == 'artist-mix:nd:fixture-artist'
+                              and s['items'] >= 10 and s['collection_play_rect']
+                              and s['navigation_motion']['progress'] is None)
+    assert artist_mix['title'] == 'Микс · Fixture Artist'
+    assert artist_mix['paused'] and artist_mix['queue_collection'] == 'likes'
+    seeded_mix = [(sid, body) for sid, body in fixture.wave_start_bodies.items()
+                  if body.get('origin') == 'artist_mix']
+    assert len(seeded_mix) == 1 and seeded_mix[0][1]['seed'] == {'nd_artist_id': 'fixture-artist'}
+    display.pointer(artist_mix, artist_mix['collection_play_rect'], 0, click_only=True)
+    mixed = fourth.until(lambda s: s['playing'] and s['collection_play_label'] == 'Пауза'
+                         and s['queue_collection'] == artist_mix['page'])
+    assert mixed['queue_refs'][:2] == ['nd:fixture-1', 'nd:wave-30'], mixed['queue_refs']
+    fourth.rpc('navigate', page='home')
+    fourth.until(lambda s: s.get('home_recent_paths') == [artist_mix['page'], *before_artist_mix][:4])
+    fourth.until(lambda _: fourth.rpc(probe_widget='home-artist-mix-play')['widget_collection_playing'])
+    assert any(request['path'] == f'/api/wave/{seeded_mix[0][0]}/retire' for request in fixture.requests)
+    captures.append(fourth.screenshot('artist-mixes-home'))
+    checks.append('artist_shelf_opens_a_seeded_mix_and_plays_artist_and_related_tracks')
+
+    fourth.rpc('navigate', page='/api/nd/artists/fixture-artist')
+    fourth.until(lambda s: s['artist_visible'] and s['navigation_motion']['progress'] is None)
+    if isinstance(display, NativeDisplay):
+        fourth.until(lambda _: fourth.rpc(probe_widget='media-card-play')['widget_rect'])
+        release = fourth.rpc(probe_widget='media-card-play')['widget_rect']
+        x, y, w, h = release
+        display.move_pointer(fourth.rpc(), x + w / 2, y + h / 2)
+    wave_control('media-card-play', 'Return')
+    album_playing = fourth.until(lambda s: s['playing'] and
+                                 (s['queue_collection'] or '').startswith('/api/nd/albums/'))
+    assert fourth.rpc(probe_widget='media-card-play')['widget_collection_playing']
+    wave_control('media-card-play')
+    fourth.until(lambda s: s['paused'] and s['queue_collection'] == album_playing['queue_collection'])
+    checks.append('artist_release_card_shows_pause_and_keeps_its_album_queue')
+
+    if isinstance(display, NativeDisplay):
+        fourth.rpc('navigate', page='likes')
+        fourth.until(lambda _: fourth.rpc(probe_widget='track-list-row')['widget_rect'])
+        row = fourth.rpc(probe_widget='track-list-row')['widget_rect']
+        x, y, w, h = row
+        display.move_pointer(fourth.rpc(), x + w / 2, y + h / 2)
+        subprocess.run(['xdotool', 'click', '3'], check=True, timeout=5)
+        wave_control('track-menu-download')
+        fourth.until(lambda s: s['reader_inline'])
+        captures.append(fourth.screenshot('track-download-from-context-menu'))
+        subprocess.run(['xdotool', 'key', 'Escape'], check=True, timeout=5)
+        fourth.until(lambda s: not s['reader_inline'])
+        checks.append('track_download_opens_from_the_secondary_pointer_menu')
+
+
+def run_redesign(output):
+    output.mkdir()
+    (output/'theme.json').write_text(json.dumps({'primary': '#c3b4ff', 'on_primary': '#2d1761'}))
+    report = {'status': 'failed', 'checks': [], 'screenshots': []}
+    display = test_display(output)
+    app = None
+    try:
+        display.start()
+        with backend() as (fixture, base):
+            app = Instance(output, 'redesign', base)
+            app.until(lambda s: s['page'] == 'home' and not s['status'])
+            app.resize(1920, 1080)
+            app.rpc('preferences')
+            app.rpc('fixture_select_settings', widget='settings-sections', index=1)
+            app.rpc('fixture_select_settings', widget='pref-wave_language', index=1)
+            app.rpc('quick', kind='wave')
+            strict = app.until(lambda s: s['playing'] and s['canonical_ref'] == 'dz:fixture-vocal')
+            check_wave_redesign(app, display, fixture, report['screenshots'], report['checks'], report, strict)
+            app.resize(1920, 1080)
+            check_release_confirmation(app, display, fixture, report['screenshots'])
+            report['checks'].append('album_and_artist_download_select_preview_and_confirm')
+            usage = Path(f'/proc/{app.app.pid}/smaps_rollup').read_text()
+            report['client_memory_kib'] = {line.split(':')[0]: int(line.split()[1])
+                                           for line in usage.splitlines() if line.startswith(('Rss:', 'Pss:'))}
+            report['status'] = 'passed'
+    except Exception:
+        report['error'] = traceback.format_exc()
+    finally:
+        if app:
+            app.close()
+        display.close()
+        (output/'desktop.json').write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n')
+    print(json.dumps(report, ensure_ascii=False))
+    return int(report['status'] != 'passed')
+
+
 def run(output):
     output.mkdir()
     (output/'theme.json').write_text(json.dumps({'primary': '#c3b4ff', 'on_primary': '#2d1761'}))
@@ -719,17 +1351,44 @@ def run(output):
             first.until(lambda s: s['cover_viewer']['zoom'] == 1.25)
             first.rpc('fixture_click_settings', widget='cover-reset')
             first.until(lambda s: s['cover_viewer']['angle'] == 0 and s['cover_viewer']['zoom'] == 1)
+            if isinstance(display, NativeDisplay):
+                canvas = first.rpc(probe_widget='cover-viewer-canvas')['widget_rect']
+                assert canvas, 'The viewer canvas must be mapped'
+                x, y, w, h = canvas
+                below_center = [x, y + h * .30, w, h]
+                display.wheel(cover, below_center, down=False)
+                zoomed = first.until(lambda s: s['cover_viewer']['zoom'] > 1)
+                dx, dy = zoomed['cover_viewer']['offset']
+                assert abs(dx) < 2 and dy < -4, zoomed['cover_viewer']
+                display.pointer(zoomed, canvas, 0, dy=24)
+                first.until(lambda s: s['cover_viewer']['offset'][1] > dy + 8)
+                display.pointer(zoomed, canvas, 0, key_only='0')
+                first.until(lambda s: s['cover_viewer']['zoom'] == 1 and s['cover_viewer']['offset'] == [0, 0])
+                checks.append('cover_wheel_anchors_to_pointer_drag_pans_and_keyboard_resets')
             first.rpc('fixture_click_settings', widget='reader-detach')
             first.until(lambda s: not s['reader_inline'] and s['cover_viewer']['image'])
             first.rpc('close_dialogs')
             first.until(lambda s: not s['cover_viewer'])
             album = first.until(lambda s: s['page_cover_rect'])
-            display.pointer(album, album['page_cover_rect'], 0)
+            first.rpc('motion', mode=2)
+            started = time.monotonic()
+            display.pointer(album, album['page_cover_rect'], 0, click_only=True)
             first.until(lambda s: s['reader_inline'] and s['reader']['presence'] == 1.)
+            opened_ms = round((time.monotonic() - started) * 1000)
+            started = time.monotonic()
             closing = first.rpc('fixture_click_settings', widget='reader-close')
             assert closing['reader_inline'] and closing['reader']['closing']
             first.until(lambda s: not s['reader_inline'])
+            report['expressive_reader_wall_ms'] = {
+                'open': opened_ms, 'close': round((time.monotonic() - started) * 1000),
+            }
+            display.pointer(album, album['page_cover_rect'], 0, click_only=True)
+            first.until(lambda s: s['reader_inline'])
+            first.rpc('fixture_click_settings', widget='reader-close')
+            first.rpc('motion', mode=1)
+            assert not first.rpc()['reader_inline'], 'Changing the motion style must finish the reader close'
             checks.append('reader_remains_mounted_for_exit_animation_then_releases_focus')
+            checks.append('expressive_reader_close_cleans_layers_when_motion_style_changes')
             checks.append('album_cover_pointer_opens_inline_viewer_with_rotation_zoom_reset_and_detach')
             first.rpc('motion', mode=2)
             display.pointer(album, album['subtitle_rect'], 0)
@@ -908,11 +1567,15 @@ def run(output):
             fixture.fail('/fixture/audio.wav', True)
             first.rpc('quick', kind='mix')
             failed = first.until(lambda s: 'Ошибка воспроизведения' in s['status']
-                                 and s['progress-status'] and s['progress-status'][1] > 0)
+                                 and s['progress-status'] and s['progress-status'][1] > 0
+                                 and all(abs(actual - expected) <= 1 for actual, expected
+                                         in zip(status_insets(s), (24, 20))))
             assert not failed['playing'] and failed['queue'] == 6
             check_status_insets(failed)
             captures.append(first.screenshot('audio-error'))
             fixture.fail('/fixture/audio.wav', False)
+            first.until(lambda s: not s['status'] and s['progress-status'] is None, timeout=7)
+            checks.append('status_message_hides_after_idle_timeout')
             display.pointer(failed, failed['play_button_rect'], 0)
             first.until(lambda s: s['playing'] and s['position'] > .5)
             checks.append('play_retries_failed_audio_without_losing_queue')
@@ -1181,6 +1844,8 @@ def run(output):
                          and abs(s['list_scroll'][0] - saved_scroll) < 60)
             checks.append('large_list_direct_middle_artwork_cache_and_restore_anchor')
             second.rpc('download_index',index=0)
+            second.until(lambda s: second.rpc(probe_widget='download-confirm')['widget_rect'])
+            second.rpc('fixture_click_settings', widget='download-confirm')
             second.until(lambda s:'часть дополнительных данных' in s['status'])
             folders=list((second.root/'downloads').iterdir())
             assert len(folders)==1 and (folders[0]/'track.json').exists() and (folders[0]/'cover.img').exists()
@@ -1283,18 +1948,18 @@ def run(output):
             manual = '[00:00.00]First edited line\n[00:02.00]Second edited line'
             second.rpc('fixture_text_setting', widget='reader-lyrics-editor-text', text=manual)
             second.rpc('fixture_click_settings', widget='reader-lyrics-save')
-            second.until(lambda s: s['lyrics']['synced'] and s['lyrics']['active_index'] == 0)
+            second.until(lambda s: s.get('lyrics') and s['lyrics']['synced'] and s['lyrics']['active_index'] == 0)
             prefs = json.loads((second.root/'settings.json').read_text())
             playing_ref = second.rpc()['canonical_ref']
             assert prefs['track_custom_lyrics'][playing_ref] == manual
             second.rpc('close_dialogs')
             second.until(lambda s: not s['reader_inline'])
             second.rpc('details_index', index=0)
-            second.until(lambda s: s['lyrics']['synced'] and s['lyrics']['active_index'] == 0)
+            second.until(lambda s: s.get('lyrics') and s['lyrics']['synced'] and s['lyrics']['active_index'] == 0)
             second.rpc('fixture_click_settings', widget='reader-lyrics-edit')
             second.until(lambda _: second.rpc(probe_widget='reader-lyrics-remove')['widget_rect'])
             second.rpc('fixture_click_settings', widget='reader-lyrics-remove')
-            second.until(lambda s: not s['lyrics']['synced'] and s['lyrics']['line_count'] == 2)
+            second.until(lambda s: s.get('lyrics') and not s['lyrics']['synced'] and s['lyrics']['line_count'] == 2)
             second.rpc('close_dialogs')
             second.until(lambda s: not s['reader_inline'])
             second.rpc('preferences')
@@ -1365,14 +2030,9 @@ def run(output):
             second.until(lambda s: s['page'] == 'likes' and s['items'] == 6)
             fixture.delays['/api/wave/start'] = .6
             second.rpc('toggle_play')
-            loading = second.until(lambda s: s['page'] == 'wave' and s['page_loader_visible']
-                                   and s.get('page-loading-indicator') and s['page-loading-indicator'][2] >= 32)
-            sx, sy, sw, _ = loading['page_stage_rect']
-            lx, ly, lw, _ = loading['page-loading-indicator']
-            assert abs(lx + lw / 2 - sx - sw / 2) <= 1 and 0 <= ly - sy <= 24, (
-                loading['page_stage_rect'], loading['page-loading-indicator'])
-            assert loading['progress-status'] is None
-            checks.append('centered_wave_loading_indicator_independent_of_hidden_progress_status')
+            loading = second.until(lambda s: s['page'] == 'likes' and s['wave_tuning_pending'])
+            assert loading['items'] == 6 and loading['progress-status'] is None, loading
+            checks.append('empty_play_keeps_current_collection_and_reports_wave_pending')
             wave = second.until(lambda s:s['wave_id'] and s['queue'] >= 20 and s['playing'])
             fixture.delays.pop('/api/wave/start', None)
             assert len(wave['queue_refs']) == len(set(wave['queue_refs'])), wave
@@ -1400,6 +2060,8 @@ def run(output):
             assert started['queue_refs'] == restored['queue_refs'] and started['position'] < .5, started
             checks.append('settings_startup_page_and_disable_position_restore_independently')
             fourth.rpc('preferences')
+            fourth.rpc('fixture_select_settings', widget='settings-sections', index=0)
+            fourth.rpc('fixture_select_settings', widget='pref-progress_status', index=2)
             fourth.rpc('fixture_select_settings', widget='settings-sections', index=1)
             fourth.rpc('fixture_select_settings', widget='pref-wave_language', index=1)
             captures.append(fourth.screenshot('settings-wave-language'))
@@ -1409,56 +2071,15 @@ def run(output):
             assert fixture.wave_languages[strict['wave_id']] == {'mode': 'strict', 'languages': ['ru']}
             assert any(r['path'] == '/api/listen' and r['query'].get('ref') == ['nd:wave-0']
                        and r['status'] == 200 for r in requests)
-            fourth.until(lambda s: 'Не хватает треков с выбранным языком вокала' in s['status'])
             checks.append('strict_wave_uses_vocal_playback_ref_and_keeps_canonical_queue_identity')
-            fourth.resize(1920, 1080)
-            fourth.rpc('navigate', page='likes')
-            fourth.until(lambda s: s['page'] == 'likes' and s['items'] == 6)
-            manually_queued = fourth.rpc('enqueue', index=2)
-            manual = manually_queued['queue_refs'][1]
-            fixture.wave_strict_pending = True
-            fourth.rpc('quick', kind='wave')
-            fourth.until(lambda s: 'Источники ещё' in s.get('wave_hint', ''))
-            assert fourth.rpc(probe_widget='wave-relax-language')['widget_rect'], 'Recovery must be visible while pending'
-            empty = fourth.until(lambda s: 'Мало треков' in s.get('wave_hint', ''))
-            assert empty['canonical_ref'] == strict['canonical_ref'] and empty['items'] == 0, empty
-            assert requests[-1]['path'].endswith('/next') or any(
-                r['path'] == f'/api/wave/fixture-wave-{fixture.wave_number}/next' for r in requests)
-            captures.append(fourth.screenshot('wave-language-deficit'))
-            anchor = fourth.rpc(probe_widget='wave-anchor')
-            display.pointer(anchor, anchor['widget_rect'], 0)
-            fourth.until(lambda s: s.get('wave_anchor') == 'dz:fixture-vocal')
-            mood = fourth.rpc('fixture_focus', widget='wave-mood', probe_widget='wave-mood')
-            keys = ('space', 'End', 'Return') if isinstance(display, NativeDisplay) else ('Space', 'End', 'Enter')
-            for key in keys:
-                display.pointer(mood, mood['widget_rect'], 0, key_only=key)
-            fourth.until(lambda s: s.get('wave_mood_index') == 2)
-            relax = fourth.rpc(probe_widget='wave-relax-language')
-            display.pointer(relax, relax['widget_rect'], 0)
-            recovered = fourth.until(lambda s: s['wave_id'] != strict['wave_id'] and s['items'] == 5)
-            body = fixture.wave_start_bodies[recovered['wave_id']]
-            assert body['language_policy'] == {'mode': 'auto', 'languages': ['ru']}, body
-            assert body['seed'] == {'nd_song_id': 'wave-0'} and body['seed_as_anchor'] and body['mood'] == 'energetic', body
-            assert recovered['canonical_ref'] == strict['canonical_ref'] and recovered['queue_refs'][1] == manual, recovered
-            assert 'likes' not in recovered['nav_active'], recovered
-            captures.append(fourth.screenshot('wave-combined-options'))
-            fixture.wave_strict_pending = False
-            checks.append('wave_pending_then_language_recovery_combines_anchor_and_mood_preserves_playing_and_manual_queue')
-            fixture.delays['/api/wave/start'] = 25
-            started_at = time.monotonic()
-            fourth.rpc('quick', kind='wave')
-            timed_out = fourth.until(
-                lambda s: not s['page_loader_visible']
-                and ('ответила вовремя' in s.get('wave_hint', '') or 'Подбор не загрузился' in s.get('wave_hint', '')),
-                timeout=22,
-            )
-            assert time.monotonic() - started_at < 22 and timed_out['queue_refs'] == recovered['queue_refs'], timed_out
-            fixture.delays.pop('/api/wave/start', None)
-            checks.append('unresponsive_wave_request_finishes_with_a_bounded_wait_and_keeps_playback')
+            check_wave_redesign(fourth, display, fixture, captures, checks, report, strict)
             fourth.close()
             assert first.app.poll() is None and first.rpc()['queue_refs'] == expected
             checks.append('closing_owned_instance_preserves_other')
             first.resize(1920, 1080)
+            if isinstance(display, NativeDisplay):
+                front = first.rpc(probe_widget='settings-button')
+                display.pointer(front, front['widget_rect'], 0, hover_only=True)
             first.rpc('preferences')
             settings = first.until(lambda s: s.get('settings-sections') == 0)
             assert settings['preview_player']['playing']
@@ -1622,16 +2243,14 @@ def run(output):
             checks.append('settings_connection_failure_and_retry_in_place')
 
             first.rpc('fixture_select_settings', widget='settings-sections', index=6)
-            first.rpc('fixture_select_settings', widget='pref-home_grid_columns', index=0)
             first.rpc('navigate', page='home')
-            first.until(lambda s: s.get('home_mix_columns') == 2 and s.get('home_has_track_waves'))
+            first.until(lambda s: s.get('home_mix_count') == 7)
             first.rpc('preferences')
             first.rpc('fixture_select_settings', widget='settings-sections', index=6)
             first.rpc('fixture_toggle_setting', widget='pref-home_show_mixes', enabled=False)
-            first.rpc('fixture_toggle_setting', widget='pref-home_show_waves', enabled=False)
             first.rpc('navigate', page='home')
-            first.until(lambda s: s['page'] == 'home' and not s.get('home_mix_columns') and not s.get('home_has_track_waves'))
-            checks.append('home_sections_and_mix_column_setting_apply_on_navigation')
+            first.until(lambda s: s['page'] == 'home' and not s.get('home_mix_count') )
+            checks.append('home_mix_visibility_setting_applies_on_navigation')
 
             first.rpc('navigate', page='downloads')
             downloads = first.until(lambda s: s['items'] == 2 and s['collection_actions']['play'])
@@ -1683,6 +2302,17 @@ def run(output):
             assert first.rpc()['items'] == 1
             first.rpc('close_dialogs')
             checks.append('download_status_and_retry_same_job')
+            first.until(lambda s: 'download-status' not in s)
+            check_rutracker_panel(first, display, requests, captures)
+            checks.append('rutracker_search_selective_download_progress_result')
+            check_audio_source_picker(first, display, fixture, captures)
+            checks.append('audio_sources_progressive_quality_and_flac_preview_progress_failure')
+            check_download_preferences(first, fixture)
+            checks.append('account_torrent_switches_toggle_and_persist')
+            check_download_confirmation(first, display, fixture)
+            checks.append('download_confirmation_mp3_and_seeding_filter')
+            check_release_confirmation(first, display, fixture, captures)
+            checks.append('album_and_artist_download_select_preview_and_confirm')
             timings = {}
             for route, condition in (
                 ('likes', lambda state: state['items'] == 6),
@@ -1737,7 +2367,7 @@ def run(output):
             first.rpc('enqueue', index=4)
             first.rpc('panel_tab', tab='queue')
             groups = first.until(lambda s: s.get('queue_grouped') and s.get('queue_clear_rect')
-                                 and len(s['queue_rows']) == 7)
+                                 and len(s['queue_rows']) == 7 and s['panel_motion']['progress'] is None)
             assert [row['section'] for row in groups['queue_rows'] if row['section']] == [
                 'Сейчас играет', 'Далее в очереди', 'Далее из «Fixture Playlist»',
             ], groups['queue_rows']
@@ -1776,7 +2406,8 @@ def run(output):
                 first.until(lambda s: s['items'] == 6 and not s['status'])
                 first.rpc('play', index=0)
                 first.rpc('panel_tab', tab='queue')
-                limited = first.until(lambda s: s.get('queue_rendered') == 2 and s.get('queue_load_more_rect'))
+                limited = first.until(lambda s: s.get('queue_rendered') == 2 and s.get('queue_load_more_rect')
+                                      and s['panel_motion']['progress'] is None)
                 refs = limited['queue_refs']
                 assert len(refs) == 6 and limited['queue_has_more']
                 display.pointer(limited, limited['queue_load_more_rect'], 0)
@@ -1834,5 +2465,7 @@ def run(output):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--focus', choices=['redesign'])
     args = parser.parse_args()
-    raise SystemExit(run(args.output_dir.resolve()))
+    runner = run_redesign if args.focus else run
+    raise SystemExit(runner(args.output_dir.resolve()))

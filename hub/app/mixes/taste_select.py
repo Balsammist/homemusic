@@ -31,25 +31,30 @@ async def prepare(p: V2Profile) -> None:
         pass
 
 
-async def geometry_scores(p: V2Profile, candidates, extra_keys=()):
+async def geometry_scores(p: V2Profile, candidates, extra_keys=(), *, reuse_space=False, vector_limit=None):
     """One operation, one mean. Any stale batch discards every old coordinate, then retries once."""
     for c in candidates:
         c.sim = None
+    space = p.geometry if reuse_space else None
     p.geometry = None
     if not embedder.configured():
         return {}
     positive, negative = source_weights(p)
-    keys = list(dict.fromkeys([*(c.key for c in candidates), *extra_keys]))
     for attempt in range(2):
         try:
             async with embedder.EmbedderClient() as client:
-                geometry = await client.profile_v2(positive, negative)
+                geometry = space if space is not None and not attempt else await client.profile_v2(positive, negative)
                 similarity = await client.similarity_v2([c.key for c in candidates], geometry)
+                scores = similarity.scores
+                ranked = candidates if vector_limit is None else sorted(
+                    candidates, key=lambda c: -(c.score + 1.5 * (scores.get(c.key) or 0.)),
+                )[:vector_limit]
+                keys = list(dict.fromkeys([*(c.key for c in ranked), *extra_keys]))
                 vectors = await client.vectors_v2(keys, geometry)
             # Publish only after every batch succeeds, never partial results from a stale space.
             p.geometry = geometry
             for c in candidates:
-                c.sim = similarity.scores.get(c.key)
+                c.sim = scores.get(c.key)
             return vectors.vectors
         except embedder.EmbedderSpaceExpired:
             if attempt:

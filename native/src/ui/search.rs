@@ -176,6 +176,7 @@ impl Ui {
                 "Слушать подборку",
                 "primary card-play",
             );
+            play.set_widget_name("media-card-play");
             play.set_halign(gtk::Align::Start);
             play.set_width_request(44);
             play.set_height_request(44);
@@ -183,35 +184,28 @@ impl Ui {
             play.set_valign(gtk::Align::Start);
             play.set_margin_top(98);
             play.set_margin_end(0);
-            let u = self.clone();
-            let route = if path == "likes" {
-                "/api/nd/liked".into()
-            } else {
-                path.to_string()
-            };
+            let collection = collection_playback::Collection::new(path, title, subtitle, cover);
+            let u = Rc::downgrade(self);
+            let source = collection.clone();
             play.connect_clicked(move |_| {
-                let api = u.api.clone();
-                let tx = u.tx.clone();
-                let path = route.clone();
-                let generation = u.resolve.get() + 1;
-                u.resolve.set(generation);
-                u.resolving_pause.set(None);
-                u.restore_position.set(None);
-                u.update_play_control();
-                u.notice("Загружаем треки подборки…", false);
-                if !u.net.run(move || {
-                    let _ = tx.send_blocking(Event::Collection(generation, api.get(&path)));
-                }) {
-                    u.notice("Не удалось открыть подборку. Повторите попытку", true);
-                }
+                if let Some(u) = u.upgrade() { u.request_collection(source.clone()); }
             });
             let hover = gtk::EventControllerMotion::new();
-            let b = play.clone();
-            hover.connect_enter(move |_, _, _| b.set_can_target(true));
-            let b = play.clone();
-            hover.connect_leave(move |_| b.set_can_target(false));
+            let update = {
+                let (button, hover) = (play.downgrade(), hover.downgrade());
+                Rc::new(move || {
+                    if let Some(button) = button.upgrade() {
+                        button.set_can_target(button.has_css_class("collection-playing")
+                            || hover.upgrade().is_some_and(|hover| hover.contains_pointer()));
+                    }
+                })
+            };
+            let pointer = update.clone();
+            hover.connect_contains_pointer_notify(move |_| pointer());
             root.add_controller(hover);
             play.set_can_target(false);
+            play.connect_css_classes_notify(move |_| update());
+            self.register_collection_control(&play, &collection);
             root.add_overlay(&play);
         }
         root.upcast()
@@ -352,35 +346,44 @@ impl Ui {
         self.track_action_row(index, track, move || u.activate_or_toggle(index))
     }
 
+    pub(super) fn track_row_frame(
+        self: &Rc<Self>,
+        get_track: impl Fn() -> Option<Track> + Clone + 'static,
+    ) -> (gtk::Box, gtk::Button, gtk::Picture, gtk::Label) {
+        let row = hbox(12);
+        let play = material::row_play_button(&row);
+        row.append(&play);
+        let picture = gtk::Picture::new();
+        picture.set_can_shrink(true);
+        picture.set_size_request(44, 44);
+        picture.set_content_fit(gtk::ContentFit::Cover);
+        picture.add_css_class("cover");
+        row.append(&cover_frame(&picture, 48));
+        let texts = vbox(3);
+        texts.set_hexpand(true);
+        texts.set_valign(gtk::Align::Center);
+        let title = label("", "track-title");
+        title.set_halign(gtk::Align::Start);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        self.link_track_title(&title, get_track.clone());
+        texts.append(&title);
+        texts.append(&self.metadata_line(get_track));
+        row.append(&texts);
+        (row, play, picture, title)
+    }
+
     pub(super) fn track_action_row(
         self: &Rc<Self>,
         index: usize,
         track: &Track,
         activate: impl Fn() + 'static,
     ) -> gtk::Widget {
-        let row = hbox(12);
+        let recording = track.clone();
+        let (row, play, picture, title) = self.track_row_frame(move || Some(recording.clone()));
         row.add_css_class("artist-track");
-        let picture = gtk::Picture::new();
-        picture.set_size_request(48, 48);
-        picture.set_can_shrink(true);
-        picture.set_content_fit(gtk::ContentFit::Cover);
-        row.append(&cover_frame(&picture, 48));
+        title.set_text(&track.title);
         self.defer_cover(&track.cover(), &picture);
-        let texts = vbox(4);
-        texts.set_hexpand(true);
-        texts.set_valign(gtk::Align::Center);
-        let title = label(&track.title, "track-title");
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        title.set_halign(gtk::Align::Start);
-        let t = track.clone();
-        self.link_track_title(&title, move || Some(t.clone()));
-        texts.append(&title);
-        let metadata = track.clone();
-        texts.append(&self.metadata_line(move || Some(metadata.clone())));
-        row.append(&texts);
         let activate = Rc::new(activate);
-        let play = material::row_play_button(&row);
-        play.add_css_class("row-action");
         let active = self.current.borrow().as_ref().is_some_and(|current| current.reference == track.reference);
         let state = if active { self.track_row_playback() } else { material::RowPlayback::Idle };
         material::set_row_playback(&play, state);
@@ -391,17 +394,39 @@ impl Ui {
         }
         let start = activate.clone();
         play.connect_clicked(move |_| start());
-        row.append(&play);
+        let like = icon_button("emblem-favorite-symbolic", "Избранное", "flat");
+        set_like_icon(&like, track.liked);
+        if track.liked { like.add_css_class("liked"); }
+        let u = Rc::downgrade(self);
+        let recording = track.clone();
+        like.connect_clicked(move |button| {
+            if let Some(u) = u.upgrade() {
+                let liked = !button.has_css_class("liked");
+                u.favorite(&recording, liked);
+                set_like_icon(button, liked);
+                if liked { button.add_css_class("liked"); } else { button.remove_css_class("liked"); }
+            }
+        });
+        row.append(&like);
         let more = icon_button("view-more-symbolic", "Действия с треком", "flat");
         more.add_css_class("row-action");
         let u = self.clone();
         let data = Item::Track(track.clone());
         more.connect_clicked(move |b| u.context_item(data.clone(), index, b.upcast_ref(), 0., 0.));
-        row.append(&more);
         let duration = label(&track.duration_s.map(time_text).unwrap_or_else(|| "—".into()), "small muted");
         duration.set_xalign(1.);
         duration.set_width_chars(5);
         row.append(&duration);
+        if !track.owned {
+            let download = icon_button("folder-download-symbolic", "Скачать трек", "flat");
+            let recording = track.clone();
+            let u = Rc::downgrade(self);
+            download.connect_clicked(move |_| {
+                if let Some(u) = u.upgrade() { u.download(&recording); }
+            });
+            row.append(&download);
+        }
+        row.append(&more);
         let activate_row = gtk::GestureClick::new();
         activate_row.set_button(1);
         activate_row.connect_released(move |_, presses, _, _| {

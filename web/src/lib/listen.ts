@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { api, errorMessage, isAbort, listenStreamUrl } from '../api/client';
-import type { LaunchOrigin, ListenOut } from '../api/types';
+import type { LaunchOrigin, ListenOut, RecommendationEvent, WaveOffer } from '../api/types';
 import { startDownload } from './actions';
 import { hubEvents } from './events';
 import { NATIVE_PLAYING_EVENT, canPlayAll, pauseNative, webPlayerShown } from './player';
@@ -27,6 +27,8 @@ export interface ListenTrack {
   ref: string;
   /** Playback source selected by the wave. Keep `ref` as the queue and event identity. */
   playback_ref?: string;
+  queued_by_user?: boolean;
+  offer?: WaveOffer | null;
   /** the library song, when the track is one: the Hub knows a playlist's song by this id (`idOf`) */
   nd_song_id?: string | null;
   /** a recommendation of the smart shuffle (`lib/smartShuffle.ts`): ✨ in the player and the queue; `label` — «Рекомендация
@@ -177,6 +179,22 @@ const deviceId = (() => {
     return id;
   } catch { return newEventId(); }
 })();
+const exposed = new Set<string>();
+
+export function recommendationEvent(kind: RecommendationEvent, track: ListenTrack) {
+  const offer = track.offer;
+  const account = listeningAccount();
+  if (!offer || account === null) return;
+  const exposureId = `pwa-${deviceId.slice(0, 20)}-${offer.item_id}`;
+  const key = `${account}:${exposureId}`;
+  if (kind === 'exposure' && exposed.has(key)) return;
+  if (kind === 'exposure') {
+    if (exposed.size >= 1000) exposed.clear();
+    exposed.add(key);
+  }
+  playEvent(kind, track, { offer, account, device_id: deviceId, context: `wave:${offer.session_id}`,
+    ...(kind === 'exposure' ? { event_id: exposureId } : {}) });
+}
 
 function accrue(p: OpenPlay) {
   if (p.anchor !== null) {
@@ -192,13 +210,14 @@ function checkpoint() {
   accrue(p);
   const snapshot = { ref: p.ref, context: p.context, playback_id: p.playbackId, device_id: deviceId,
     listened_ms: Math.round(p.listenedMs), nd_song_id: p.ndSongId, track_metadata: metadata(), account: p.account, updated_ms: Date.now(),
-    launch_id: p.launch.id, launch_origin: p.launch.origin };
+    launch_id: p.launch.id, launch_origin: p.launch.origin, offer: state.track?.offer };
   try { localStorage.setItem(OPEN_PLAY_KEY, JSON.stringify(snapshot)); } catch (e) { console.error('Could not persist listening checkpoint', e); }
   playEvent('progress', { ref: p.ref, nd_song_id: p.ndSongId }, snapshot);
 }
 
 type SavedPlay = { ref: string; context: string; playback_id: string; device_id: string; listened_ms: number;
-  nd_song_id?: string | null; account?: number | null; updated_ms?: number; launch_id?: string | null; launch_origin?: LaunchOrigin | null };
+  nd_song_id?: string | null; account?: number | null; updated_ms?: number; launch_id?: string | null;
+  launch_origin?: LaunchOrigin | null; offer?: WaveOffer | null };
 
 function recover(key: string) {
   try {
@@ -280,7 +299,7 @@ function reportStart() {
   p.started = true;
   p.ndSongId = state.info.nd_song_id;
   p.anchor = performance.now();
-  playEvent('start', { ref: p.ref, nd_song_id: p.ndSongId }, { context: p.context, playback_id: p.playbackId, device_id: deviceId, listened_ms: 0, track_metadata: metadata(), account: p.account, launch_id: p.launch.id, launch_origin: p.launch.origin });
+  playEvent('start', { ref: p.ref, nd_song_id: p.ndSongId }, { context: p.context, playback_id: p.playbackId, device_id: deviceId, listened_ms: 0, track_metadata: metadata(), account: p.account, launch_id: p.launch.id, launch_origin: p.launch.origin, offer: state.track?.offer });
   checkpoint();
 }
 
@@ -293,7 +312,8 @@ function reportEnd(ended = false, failed = false, interrupted = false) {
   const duration = state.duration || state.track.duration_s || 0;
   const position = ended ? duration : state.position;
   const kind = interrupted ? 'interrupted' : failed ? 'error' : ended || (duration > 0 && position >= duration * FINISH_SHARE) ? 'finish' : 'skip';
-  const persisted = playEvent(kind, { ref: p.ref, nd_song_id: p.ndSongId }, { position_s: position, duration_s: duration || null, context: p.context, playback_id: p.playbackId, device_id: deviceId, listened_ms: Math.round(p.listenedMs), track_metadata: metadata(), account: p.account, launch_id: p.launch.id, launch_origin: p.launch.origin });
+  const persisted = playEvent(kind, { ref: p.ref, nd_song_id: p.ndSongId }, { position_s: position, duration_s: duration || null, context: p.context, playback_id: p.playbackId, device_id: deviceId, listened_ms: Math.round(p.listenedMs), track_metadata: metadata(), account: p.account, launch_id: p.launch.id, launch_origin: p.launch.origin, offer: state.track.offer,
+    end_reason: kind === 'finish' ? (ended ? 'natural_end' : 'left_after_threshold') : undefined });
   if (persisted) try { localStorage.removeItem(OPEN_PLAY_KEY); } catch (e) { console.error('Could not close listening checkpoint', e); }
 }
 
@@ -727,7 +747,7 @@ export function cycleRepeat() {
 export function playNext(tracks: readonly ListenTrack[]) {
   if (!tracks.length) return;
   if (!state.track) return listen(tracks[0], tracks);
-  const added = tracks.map((t) => ({ ...t })); // own objects: the same track may be in the queue twice
+  const added = tracks.map((t) => ({ ...t, queued_by_user: true }));
   set({ queue: [...state.queue.slice(0, state.index + 1), ...added, ...state.queue.slice(state.index + 1)] });
   prefetchNext();
 }
@@ -737,7 +757,7 @@ export function addToQueue(tracks: readonly ListenTrack[]) {
   if (!tracks.length) return;
   if (!state.track) return listen(tracks[0], tracks);
   const ended = state.phase === 'ended';
-  set({ queue: [...state.queue, ...tracks.map((t) => ({ ...t }))] });
+  set({ queue: [...state.queue, ...tracks.map((t) => ({ ...t, queued_by_user: true }))] });
   if (ended) start(state.queue, state.index + 1, true);
   else prefetchNext();
 }
@@ -763,7 +783,10 @@ export function moveInQueue(from: number, to: number) {
 /** A tap on a track of the queue: it plays now, the queue stays as it is. */
 export function playQueueAt(index: number) {
   if (index === state.index) return toggle();
-  if (index >= 0 && index < state.queue.length) start(state.queue, index);
+  if (index >= 0 && index < state.queue.length) {
+    recommendationEvent(index < state.index ? 'replay' : 'select', state.queue[index]);
+    start(state.queue, index);
+  }
 }
 
 /** More tracks of a list were loaded (search results): if it is the list playing, it plays on through them too. */
@@ -777,10 +800,15 @@ export function extendQueue(list: readonly ListenTrack[]) {
 
 /** The tracks after the current one are replaced (the Hub picked «Моя волна» anew, `lib/wave.ts`). A queue that ran
  * out meanwhile plays on. */
-export function replaceUpcoming(list: readonly ListenTrack[]) {
+export function replaceUpcoming(list: readonly ListenTrack[], waveContext?: string) {
   if (!state.track) return;
   const ended = state.phase === 'ended';
-  set({ queue: [...state.queue.slice(0, state.index + 1), ...list] });
+  const manual = waveContext ? state.queue.slice(state.index + 1).filter((t) => t.queued_by_user) : [];
+  if (waveContext && waveContext !== state.context) {
+    listContext = waveContext;
+    listLaunch = newLaunch(waveContext);
+  }
+  set({ queue: [...state.queue.slice(0, state.index + 1), ...manual, ...list], context: waveContext ?? state.context });
   if (ended && hasNext(state)) start(state.queue, state.index + 1, true);
   else if (state.phase !== 'error') prefetchNext();
 }
@@ -864,7 +892,11 @@ export function stopListening() {
 /** Queues one catalog track (the Hub downloads the file that was listened to, if any). */
 export async function downloadRef(ref: string): Promise<boolean> {
   const r = await startDownload({ track_refs: [ref] });
-  if (r) markQueued(ref);
+  if (r) {
+    const track = state.track?.ref === ref ? state.track : state.queue.find((t) => t.ref === ref);
+    if (track) recommendationEvent('save', track);
+    markQueued(ref);
+  }
   return !!r;
 }
 

@@ -1,5 +1,75 @@
 use super::*;
 impl Ui {
+    pub(super) fn refresh_personal_mixes(self: &Rc<Self>) {
+        let page = self.page.borrow();
+        let Some(id) = page.strip_prefix("personal:") else { return };
+        let mixes = self.personal_mixes.borrow();
+        let Some(id) = mixes["groups"].as_array().and_then(|groups| groups.iter().find(|group| {
+            group["id"] == id || id == "supermix" && group["kind"] == "supermix"
+        })).and_then(|group| group["id"].as_str()) else { return };
+        let endpoint = format!("/api/mixes/personal/{id}/refresh");
+        self.personal_refresh.set_sensitive(false);
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        if !self.net.run(move || {
+            let result = api.post(&endpoint, json!({}));
+            let message = if result.as_ref().is_ok_and(|value| value["queued"] == true) {
+                "Собираем выбранный микс"
+            } else {
+                "Микс уже собирается или недавно обновился"
+            };
+            let _ = tx.send_blocking(Event::Notice(result, message.into()));
+            let _ = tx.send_blocking(Event::PersonalMixes(api.get("/api/mixes/personal")));
+        }) {
+            self.personal_refresh.set_sensitive(true);
+            self.notice("Сеть занята. Попробуйте ещё раз.", false);
+        }
+    }
+
+    pub(super) fn rename_personal_mix(self: &Rc<Self>) {
+        let page = self.page.borrow().clone();
+        let Some(id) = page.strip_prefix("personal:").filter(|id| *id != "supermix") else { return };
+        let Some(title) = self.personal_mixes.borrow()["groups"].as_array()
+            .and_then(|groups| groups.iter().find(|group| group["id"].as_str() == Some(id)))
+            .and_then(|group| group["title"].as_str()).map(str::to_owned) else { return };
+        let dialog = viewer::Reader::new(&self.window, "Название микса", (400, 180));
+        let content = vbox(12);
+        content.set_margin_top(16);
+        content.set_margin_bottom(16);
+        content.set_margin_start(16);
+        content.set_margin_end(16);
+        let entry = gtk::Entry::builder().text(title).max_length(256).build();
+        entry.set_widget_name("personal-mix-name");
+        content.append(&entry);
+        let actions = hbox(8);
+        for (caption, reset) in [("Сохранить", false), ("Сбросить имя", true)] {
+            let button = button(caption, None, if reset { "tonal" } else { "primary" });
+            let (owner, dialog, entry, path) = (Rc::downgrade(self), dialog.clone(), entry.clone(),
+                                                format!("/api/mixes/personal/{id}"));
+            button.connect_clicked(move |_| {
+                let Some(ui) = owner.upgrade() else { return };
+                let title = entry.text().trim().to_owned();
+                if !reset && title.is_empty() {
+                    return;
+                }
+                let (api, tx, path) = (ui.api.clone(), ui.tx.clone(), path.clone());
+                if ui.net.run(move || {
+                    let result = api.mutate("PATCH", &path, json!({"title":(!reset).then_some(title)}));
+                    let ok = result.is_ok();
+                    let _ = tx.send_blocking(Event::Notice(result, "Название обновлено".into()));
+                    if ok {
+                        let _ = tx.send_blocking(Event::PersonalMixes(api.get("/api/mixes/personal")));
+                    }
+                }) {
+                    dialog.close();
+                }
+            });
+            actions.append(&button);
+        }
+        content.append(&actions);
+        dialog.panel(&content, Some(entry.upcast_ref()));
+    }
+
     pub(super) fn history_step(self: &Rc<Self>, direction: isize) {
         if direction < 0 && viewer::close_inline() {
             return;
@@ -52,8 +122,7 @@ impl Ui {
             let u = self.clone();
             b.connect_clicked(move |source| {
                 if path == "wave" {
-                    u.capture_navigation_source(source);
-                    u.start_wave()
+                    u.play_personal_wave()
                 } else {
                     u.navigate_from_widget("mix", source)
                 }
@@ -72,6 +141,7 @@ impl Ui {
             "library-item",
         );
         let u = self.clone();
+        likes.set_widget_name("sidebar-likes");
         likes.connect_clicked(move |source| u.navigate_from_widget("likes", source));
         self.sidebar_items.append(&likes);
         for p in value.as_array().unwrap_or(&vec![]) {
@@ -103,7 +173,7 @@ impl Ui {
             self.personal_sidebar.remove(&child);
         }
         if let Some(groups) = self.personal_mixes.borrow()["groups"].as_array() {
-            for group in groups {
+            for group in groups.iter().filter(|group| group["kind"] != "mood") {
                 let row = hbox(8);
                 let mut pictures = vec![];
                 for t in api::tracks(&group["tracks"]).iter().take(4) {
@@ -126,230 +196,349 @@ impl Ui {
             }
         }
     }
-    pub(super) fn fill_home(self: &Rc<Self>, value: &Value) {
-        let mix_columns = settings::pref_bool("home_show_mixes", true).then(|| {
-            read_pref("home_grid_columns").as_u64().unwrap_or(6).clamp(2, 6) as u32
-        });
+    pub(super) fn remember_home_collection(&self, path: &str, title: &str, caption: &str, cover: &str) {
+        if title.trim().is_empty() {
+            return;
+        }
+        let mut recent = self.home_recent.borrow_mut();
+        let entry = json!({"path": path, "title": title, "artist": caption, "cover_url": cover});
+        if recent.first() == Some(&entry) {
+            return;
+        }
+        recent.retain(|entry| entry["path"] != path);
+        recent.insert(0, entry);
+        recent.truncate(4);
+        self.save_preferences(&[("home_played_collections", json!(*recent))], &[]);
+    }
+
+    pub(super) fn fill_home(self: &Rc<Self>) {
         let shelves = HomeShelves {
-            data: value.clone(),
+            recent: self.home_recent.borrow().clone(),
             groups: self.personal_mixes.borrow()["groups"].clone(),
-            show_waves: settings::pref_bool("home_show_waves", true),
-            mix_columns,
+            building: self.personal_mixes.borrow()["building"] == true,
+            show_mixes: settings::pref_bool("home_show_mixes", true),
         };
         if self.rendered_shelves.borrow().as_ref() == Some(&shelves) {
             return;
         }
-        if self.navigation_stage.dismissing() {
+        if self.shelves.first_child().is_some() && self.navigation_stage.dismissing() {
             let ui = Rc::downgrade(self);
             self.navigation_stage.after_transition(move || {
                 if let Some(ui) = ui.upgrade() {
-                    ui.fill_home(&shelves.data);
+                    ui.fill_home();
                 }
             });
+            return;
+        }
+        let only_recent_changed = self.rendered_shelves.borrow().as_ref().is_some_and(|previous| {
+            previous.groups == shelves.groups && previous.building == shelves.building
+                && previous.show_mixes == shelves.show_mixes
+        });
+        if only_recent_changed
+            && let Some(grid) = self.shelves.first_child().and_then(|row| row.last_child())
+                .and_downcast::<gtk::Grid>()
+        {
+            self.fill_home_recent(&grid, &shelves.recent);
+            self.rendered_shelves.replace(Some(shelves));
             return;
         }
         while let Some(child) = self.shelves.first_child() {
             self.shelves.remove(&child);
         }
-        let quick = gtk::FlowBox::new();
-        quick.set_selection_mode(gtk::SelectionMode::None);
-        quick.set_min_children_per_line(1);
-        quick.set_max_children_per_line(4);
-        quick.set_homogeneous(true);
-        quick.set_column_spacing(8);
-        quick.set_row_spacing(8);
-        for (title, path) in [
-            ("Любимые треки", "likes"),
-            ("Микс дня", "mix"),
-            ("Моя волна", "wave"),
-            ("Плейлисты", "playlists"),
-        ] {
-            let launch = path != "playlists";
-            let b = button(
-                title,
-                if launch {
-                    Some("media-playback-start-symbolic")
-                } else {
-                    Some("view-list-symbolic")
-                },
-                "quick-card",
-            );
-            b.set_widget_name(&format!("home-{path}"));
-            b.set_hexpand(true);
-            if path == "mix" || path == "wave" {
-                let seeds = api::tracks(if path == "mix" {
-                    &value["mix_art"]
-                } else {
-                    &value["daily"]
-                });
-                let mut pictures = vec![];
-                for t in seeds.iter().take(if path == "mix" { 4 } else { 1 }) {
-                    let p = gtk::Picture::new();
-                    p.set_size_request(48, 48);
-                    self.load_cover(&t.cover(), &p);
-                    pictures.push(p);
-                }
-                let content = hbox(8);
-                content.append(&artwork::cover(
-                    &pictures,
-                    if path == "mix" { 4 } else { 9 },
-                    52,
-                ));
-                let name = label(title, "track-title");
-                name.set_hexpand(true);
-                name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                name.set_max_width_chars(20);
-                content.append(&name);
-                content.append(&symbol("media-playback-start-symbolic"));
-                b.set_child(Some(&content));
-            }
-            if path != "mix" && path != "wave" {
-                let content = hbox(8);
-                let icon = symbol(if path == "likes" {
-                    "emblem-favorite-symbolic"
-                } else {
-                    "view-list-symbolic"
-                });
-                icon.set_size_request(52, 52);
-                content.append(&icon);
-                let name = label(title, "track-title");
-                name.set_hexpand(true);
-                name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                name.set_max_width_chars(20);
-                content.append(&name);
-                content.append(&symbol("media-playback-start-symbolic"));
-                b.set_child(Some(&content));
-            }
-            let u = self.clone();
-            b.connect_clicked(move |source| match path {
-                "wave" => {
-                    u.capture_navigation_source(source);
-                    u.start_wave();
-                },
-                "mix" => u.request("mix_play".into(), "/api/mixes/today".into(), vec![], None),
-                "likes" => u.request("likes_play".into(), "/api/nd/liked".into(), vec![], None),
-                _ => u.navigate_from_widget(path, source),
-            });
-            quick.insert(&b, -1);
-            if path == "wave" && let Some(row) = b.parent() {
-                self.taste.widget.bind_property("visible", &row, "visible")
-                    .invert_boolean().sync_create().build();
-            }
+        let wave = gtk::Overlay::new();
+        wave.set_widget_name("home-wave");
+        wave.add_css_class("home-wave-card");
+        wave.set_overflow(gtk::Overflow::Hidden);
+        let art = self.home_wave.get_or_init(home_art::Wave::new);
+        if let Some(previous) = art.widget.parent().and_downcast::<gtk::Overlay>() {
+            previous.set_child(None::<&gtk::Widget>);
         }
-        self.shelves.append(&quick);
-        if let Some(columns) = shelves.mix_columns
-            && let Some(groups) = shelves.groups.as_array()
-        {
-            if !groups.is_empty() {
-                self.shelves
-                    .append(&label("Мои миксы дня", "section-title"));
+        wave.set_child(Some(&art.widget));
+        let content = vbox(3);
+        content.set_halign(gtk::Align::Start);
+        content.set_valign(gtk::Align::Center);
+        content.add_css_class("home-wave-content");
+        content.append(&label("Моя волна", "home-wave-title"));
+        let caption = label(&self.wave_tuning.selected().caption(), "home-wave-caption muted");
+        caption.set_widget_name("home-wave-caption");
+        caption.set_max_width_chars(22);
+        caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        content.append(&caption);
+        self.wave_tuning.caption.replace(caption.downgrade());
+        let actions = hbox(8);
+        actions.add_css_class("home-wave-actions");
+        let play = home_play("Моя волна", "home-wave-play");
+        play.add_css_class("home-wave-play");
+        self.wave_tuning.bind_play(&play);
+        actions.append(&play);
+        actions.append(&wave_presets::trigger(self));
+        content.append(&actions);
+        wave.add_overlay(&content);
+        self.taste.widget.bind_property("visible", &wave, "visible")
+            .invert_boolean().sync_create().build();
+        let ui = Rc::downgrade(self);
+        play.connect_clicked(move |_| {
+            if let Some(ui) = ui.upgrade() {
+                ui.play_personal_wave();
             }
-            let grid = gtk::FlowBox::new();
-            grid.set_selection_mode(gtk::SelectionMode::None);
-            grid.set_homogeneous(true);
-            grid.set_widget_name("home-mix-grid");
-            grid.set_max_children_per_line(columns);
-            grid.set_column_spacing(12);
-            grid.set_row_spacing(12);
-            for group in groups {
-                let tile = button("", None, "recommendation");
-                let column = vbox(8);
-                let mut pictures = vec![];
-                for t in api::tracks(&group["tracks"]).iter().take(4) {
-                    let p = gtk::Picture::new();
-                    p.set_size_request(128, 128);
-                    self.load_cover(&t.cover(), &p);
-                    pictures.push(p);
-                }
-                column.append(&artwork::cover(&pictures, 4, 128));
-                let name = label(group["title"].as_str().unwrap_or("Микс"), "mix-label");
-                name.set_max_width_chars(20);
-                name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                column.append(&name);
-                tile.set_child(Some(&column));
-                let path = format!("personal:{}", group["id"].as_str().unwrap_or(""));
-                let u = self.clone();
-                tile.connect_clicked(move |source| u.navigate_from_widget(&path, source));
-                grid.insert(&tile, -1);
-            }
-            self.shelves.append(&grid);
-        }
-        if shelves.show_waves
-            && let Some(tracks) = value["daily"].as_array() {
-            self.shelves
-                .append(&label("Волны по вашим трекам", "section-title"));
-            let grid = gtk::FlowBox::new();
-            grid.set_selection_mode(gtk::SelectionMode::None);
-            grid.set_widget_name("home-wave-grid");
-            grid.set_max_children_per_line(4);
-            grid.set_min_children_per_line(2);
-            grid.set_column_spacing(8);
-            grid.set_row_spacing(8);
-            grid.set_homogeneous(true);
-            let tracks = api::tracks(&json!(tracks));
-            for track in tracks.iter().take(8) {
-                let b = gtk::Button::new();
-                b.add_css_class("recommendation");
-                let content = hbox(8);
-                let picture = gtk::Picture::new();
-                picture.set_can_shrink(true);
-                picture.set_size_request(48, 48);
-                picture.set_content_fit(gtk::ContentFit::Cover);
-                self.load_cover(&track.cover(), &picture);
-                content.append(&artwork::cover(&[picture.clone()], 9, 64));
-                let texts = vbox(2);
-                let title = label(&track.title, "track-title");
-                let link_track = track.clone();
-                self.link_track_title(&title, move || Some(link_track.clone()));
-                title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                title.set_max_width_chars(18);
-                texts.append(&title);
-                let artist = label(&track.artist, "small muted");
-                artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                artist.set_max_width_chars(32);
-                let metadata = track.clone();
-                self.link_track_field(&artist, move || Some(metadata.clone()), true);
-                texts.append(&artist);
-                content.append(&texts);
-                b.set_child(Some(&content));
-                let u = self.clone();
-                let seed = track.clone();
-                b.connect_clicked(move |_| {
-                    u.preview_wave_from(&seed);
-                });
-                grid.insert(&b, -1);
-            }
-            self.shelves.append(&grid);
-        }
-        for (field, heading) in [
-            ("recent", "Недавно слушали"),
-            ("frequent", "Часто слушаете"),
-            ("starred", "В медиатеке"),
-        ] {
-            let values = value[field].as_array();
-            if values.is_none_or(|v| v.is_empty()) {
-                continue;
-            }
-            self.shelves.append(&label(heading, "section-title"));
+        });
+
+        let recent = gtk::Grid::builder().column_homogeneous(true).row_homogeneous(true)
+            .column_spacing(8).row_spacing(8).build();
+        recent.set_widget_name("home-recent-grid");
+        self.fill_home_recent(&recent, &shelves.recent);
+        self.shelves.append(&home_art::opening(&wave, &recent));
+
+        if shelves.show_mixes {
+            let shelf = vbox(12);
+            shelf.add_css_class("home-shelf");
+            shelf.append(&label("Мои миксы дня", "home-shelf-title"));
             let row = hbox(12);
-            for album in values.unwrap().iter().take(8) {
-                let path = format!("/api/nd/albums/{}", text(album, "id"));
-                row.append(&self.media_card(
-                    &text(album, "title"),
-                    &text(album, "artist"),
-                    &path,
-                    &text(album, "cover_url"),
-                ));
+            row.set_widget_name("home-mix-grid");
+            let mut groups: Vec<_> = shelves.groups.as_array().into_iter().flatten()
+                .filter(|group| !matches!(group["kind"].as_str(), Some("mood" | "new_releases"))).collect();
+            groups.sort_by_key(|group| {
+                if group["id"] == "supermix" || group["kind"] == "supermix" {
+                    0
+                } else {
+                    group["series_number"].as_u64().unwrap_or(7)
+                }
+            });
+            let daily = groups.iter().filter(|group| group["id"] != "supermix" && group["kind"] != "supermix").count();
+            for (index, group) in groups.into_iter().enumerate() {
+                row.append(&self.home_mix_card(group, index, false));
             }
-            let scroll = gtk::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk::PolicyType::Automatic)
-                .vscrollbar_policy(gtk::PolicyType::Never)
-                .child(&row)
-                .build();
-            self.shelves.append(&scroll);
+            shelf.append(&home_shelf_scroll(&row));
+            if daily < 6 {
+                let caption = if shelves.building {
+                    "Собираем миксы дня".into()
+                } else if daily == 0 {
+                    "Пока нет достаточно музыки для миксов дня".into()
+                } else {
+                    format!("Подобрано {daily} из 6 миксов")
+                };
+                shelf.append(&label(&caption, "muted"));
+            }
+            self.shelves.append(&shelf);
         }
+
+        let shelf = vbox(12);
+        shelf.add_css_class("home-shelf");
+        shelf.append(&label("По настроению", "home-shelf-title"));
+        let moods = hbox(10);
+        moods.set_widget_name("home-mood-grid");
+        moods.set_valign(gtk::Align::Start);
+        for (index, group) in shelves.groups.as_array().into_iter().flatten()
+            .filter(|group| group["kind"] == "mood").enumerate()
+        {
+            moods.append(&self.home_mix_card(group, index, true));
+        }
+        if moods.first_child().is_some() {
+            let scroll = home_shelf_scroll(&moods);
+            scroll.set_widget_name("home-mood-scroll");
+            scroll.set_height_request(110);
+            scroll.set_overlay_scrolling(false);
+            scroll.hscrollbar().set_widget_name("home-mood-scrollbar");
+            shelf.append(&scroll);
+        } else {
+            shelf.append(&label(if shelves.building { "Собираем миксы по настроению" }
+                else { "Пока нет достаточно музыки для миксов по настроению" }, "muted"));
+        }
+        self.shelves.append(&shelf);
+        self.fill_artist_mix_shelf(&shelves.groups);
+        self.update_play_control();
+        self.show_timeline();
         self.rendered_shelves.replace(Some(shelves));
     }
+
+    fn fill_home_recent(self: &Rc<Self>, grid: &gtk::Grid, recent: &[Value]) {
+        while let Some(child) = grid.first_child() {
+            grid.remove(&child);
+        }
+        for index in 0..4 {
+            let card = if let Some(row) = recent.get(index) {
+                self.recent_card(&text(row, "title"), &text(row, "artist"),
+                    &text(row, "path"), &text(row, "cover_url"))
+            } else {
+                let slot = hbox(0);
+                slot.add_css_class("home-empty-slot");
+                slot.upcast()
+            };
+            grid.attach(&card, index as i32 % 2, index as i32 / 2, 1, 1);
+        }
+    }
+
+    fn fill_artist_mix_shelf(self: &Rc<Self>, groups: &Value) {
+        let mixes = artist_mix::shelf(groups);
+        if mixes.is_empty() { return; }
+        let shelf = vbox(12);
+        shelf.add_css_class("home-shelf");
+        shelf.append(&label("По артистам", "home-shelf-title"));
+        let row = hbox(12);
+        row.set_widget_name("home-artist-mix-row");
+        for mix in mixes {
+            let route = format!("{}{}", artist_mix::PREFIX, mix.reference);
+            let title = format!("Микс · {}", mix.name);
+            let collection = collection_playback::Collection::new(
+                &route, &title, "По артистам", &mix.cover,
+            );
+            let art = gtk::Picture::new();
+            art.set_content_fit(gtk::ContentFit::Cover);
+            art.set_size_request(144, 144);
+            self.load_cover(&mix.cover, &art);
+            let artwork = cover_frame(&art, 144);
+            artwork.set_widget_name("home-artist-mix-cover");
+            artwork.set_halign(gtk::Align::Center);
+            artwork.add_css_class("home-artist-cover");
+            let content = vbox(8);
+            content.append(&artwork);
+            content.append(&home_card_text(&mix.name, ""));
+            let open = button("", None, "home-card-open");
+            open.set_widget_name("home-artist-mix-open");
+            open.set_child(Some(&content));
+            set_action_label(&open, &title);
+            let card = gtk::Overlay::new();
+            card.set_hexpand(false);
+            card.add_css_class("home-artist-mix-card");
+            card.set_child(Some(&open));
+            let play = home_play(&title, "home-artist-mix-play");
+            play.set_valign(gtk::Align::Start);
+            play.set_margin_top(102);
+            reveal_home_play(&card, &play);
+            self.register_collection_control(&play, &collection);
+            let ui = Rc::downgrade(self);
+            open.connect_clicked(move |source| {
+                if let Some(ui) = ui.upgrade() { ui.navigate_from_widget(&route, source); }
+            });
+            let ui = Rc::downgrade(self);
+            play.connect_clicked(move |_| {
+                if let Some(ui) = ui.upgrade() { ui.request_collection(collection.clone()); }
+            });
+            row.append(&card);
+        }
+        shelf.append(&home_shelf_scroll(&row));
+        self.shelves.append(&shelf);
+    }
+
+    fn home_mix_card(self: &Rc<Self>, group: &Value, index: usize, mood: bool) -> gtk::Overlay {
+        let path = format!("personal:{}", text(group, "id"));
+        let heading = group["custom_title"].as_str().filter(|name| !name.is_empty())
+            .or(group["title"].as_str()).unwrap_or("Микс");
+        let caption = group["description"].as_str().unwrap_or("");
+        let tracks = api::tracks(&group["tracks"]);
+        let cover = tracks.iter().find_map(|track| {
+            track.cover_small_url.as_deref().filter(|url| !url.is_empty())
+                .or_else(|| track.cover_url.as_deref().filter(|url| !url.is_empty()))
+        }).map(str::to_owned).or_else(|| tracks.first().map(Track::cover)).unwrap_or_default();
+        let card = gtk::Overlay::new();
+        card.add_css_class(if mood { "home-mood-card" } else { "home-square-mix" });
+        if mood {
+            card.set_overflow(gtk::Overflow::Hidden);
+        }
+        card.set_hexpand(false);
+        let open = button("", None, "home-card-open");
+        open.set_widget_name(if mood { "home-mood-open" } else { "home-collection-open" });
+        open.set_tooltip_text(Some(heading));
+        let text = home_card_text(heading, caption);
+        if mood {
+            let content = gtk::Overlay::new();
+            content.set_child(Some(&home_art::mood(self, index, &cover)));
+            text.set_valign(gtk::Align::End);
+            text.add_css_class("home-mood-copy");
+            content.add_overlay(&text);
+            open.set_child(Some(&content));
+        } else {
+            let tile = gtk::Overlay::new();
+            let content = vbox(0);
+            let art = home_art::mix(self, index, &cover, 144);
+            art.set_halign(gtk::Align::Center);
+            content.append(&art);
+            let caption_space = vbox(0);
+            caption_space.set_height_request(61);
+            content.append(&caption_space);
+            tile.set_child(Some(&content));
+            text.set_valign(gtk::Align::End);
+            text.add_css_class("home-square-copy");
+            if let Some(subtitle) = text.last_child().and_downcast::<gtk::Label>() {
+                subtitle.set_wrap(true);
+                subtitle.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                subtitle.set_lines(2);
+                subtitle.set_height_request(31);
+                subtitle.set_visible(true);
+                subtitle.set_yalign(0.);
+            }
+            tile.add_overlay(&text);
+            open.set_child(Some(&tile));
+        }
+        card.set_child(Some(&open));
+        let play = home_play(heading, "home-collection-play");
+        if mood {
+            play.set_valign(gtk::Align::End);
+            play.set_margin_bottom(8);
+        } else {
+            play.set_valign(gtk::Align::Start);
+            play.set_margin_top(92);
+        }
+        reveal_home_play(&card, &play);
+        let collection = collection_playback::Collection::new(&path, heading, caption, &cover);
+        self.register_collection_control(&play, &collection);
+        let ui = Rc::downgrade(self);
+        open.connect_clicked(move |source| {
+            if let Some(ui) = ui.upgrade() { ui.navigate_from_widget(&path, source); }
+        });
+        let ui = Rc::downgrade(self);
+        play.connect_clicked(move |_| {
+            if let Some(ui) = ui.upgrade() {
+                ui.request_collection(collection.clone());
+            }
+        });
+        card
+    }
+
+    fn recent_card(
+        self: &Rc<Self>, title: &str, artist: &str, path: &str, cover: &str,
+    ) -> gtk::Widget {
+        let row = gtk::Overlay::new();
+        row.add_css_class("home-recent-card");
+        let open = button("", None, "home-card-open");
+        if path == "likes" { open.set_widget_name("home-likes"); }
+        open.set_hexpand(true);
+        open.set_tooltip_text(Some(title));
+        let content = hbox(10);
+        if cover.is_empty() {
+            if path == "likes" {
+                let icon = symbol("emblem-favorite-symbolic");
+                icon.set_size_request(56, 56);
+                content.append(&icon);
+            } else {
+                let shape = match path { "mix" => 1, "downloads" => 3, _ => 2 };
+                content.append(&home_shape(shape, 56));
+            }
+        } else {
+            let image = gtk::Picture::new();
+            image.set_content_fit(gtk::ContentFit::Cover);
+            self.load_cover(cover, &image);
+            content.append(&cover_frame(&image, 56));
+        }
+        content.append(&home_card_text(title, artist));
+        open.set_child(Some(&content));
+        row.set_child(Some(&open));
+        let play = home_play(title, if path == "likes" { "home-likes-play" } else { "home-recent-play" });
+        reveal_home_play(&row, &play);
+        let collection = collection_playback::Collection::new(path, title, artist, cover);
+        self.register_collection_control(&play, &collection);
+        let ui = Rc::downgrade(self);
+        let route = path.to_owned();
+        open.connect_clicked(move |source| {
+            if let Some(ui) = ui.upgrade() { ui.navigate_from_widget(&route, source); }
+        });
+        let ui = Rc::downgrade(self);
+        play.connect_clicked(move |_| {
+            if let Some(ui) = ui.upgrade() { ui.request_collection(collection.clone()); }
+        });
+        row.upcast()
+    }
+
     pub(super) fn shuffle_queue(self: &Rc<Self>) {
         let start = (self.index.get() + 1).max(self.user_queue_end.get() + 1);
         let mut queue = self.queue.borrow_mut();
@@ -474,6 +663,7 @@ impl Ui {
                     5,
                 ),
                 ("Скачать", 6),
+                ("Скачать метаданные", 15),
                 ("Текст песни", 7),
                 ("Убрать из плейлиста", 11),
                 ("Переместить в плейлист", 14),
@@ -495,6 +685,9 @@ impl Ui {
                 }
                 let b = gtk::Button::new();
                 b.add_css_class("menu-item");
+                if action == 12 { b.set_widget_name("track-menu-wave"); }
+                if action == 6 { b.set_widget_name("track-menu-download"); }
+                if action == 15 { b.set_widget_name("download-track-metadata"); }
                 let row = hbox(12);
                 let icon = match action {
                     0 | 1 => "view-list-symbolic",
@@ -502,7 +695,7 @@ impl Ui {
                     3 => "media-optical-symbolic",
                     4 => "avatar-default-symbolic",
                     5 => "emblem-favorite-symbolic",
-                    6 => "folder-download-symbolic",
+                    6 | 15 => "folder-download-symbolic",
                     7 => "lyrics-text-symbolic",
                     12 => "media-playlist-shuffle-symbolic",
                     13 => "audio-volume-high-symbolic",
@@ -530,6 +723,7 @@ impl Ui {
                         4 => u.open_artist(&track),
                         5 => u.favorite(&track, !track.liked),
                         6 => u.download(&track),
+                        15 => u.download_metadata(track.clone()),
                         7 => u.open_details(track.clone()),
                         8 => {
                             if position < u.queue.borrow().len() {
@@ -598,6 +792,18 @@ impl Ui {
                 });
                 actions.append(&b);
             }
+            if Ui::is_album(&path) {
+                let download = button("Скачать релиз", Some("folder-download-symbolic"), "menu-item");
+                let u = Rc::downgrade(self);
+                let title = title.clone();
+                let path = path.clone();
+                let menu = pop.clone();
+                download.connect_clicked(move |_| {
+                    menu.popdown();
+                    if let Some(u) = u.upgrade() { u.download_release(&title, vec![path.clone()]); }
+                });
+                actions.append(&download);
+            }
             if path.contains("/album") {
                 let b = button("Об альбоме", Some("text-x-generic-symbolic"), "menu-item");
                 let u = self.clone();
@@ -606,14 +812,30 @@ impl Ui {
                 });
                 actions.append(&b);
             }
+            if let Some(batch) = path.strip_prefix("download-batch:").and_then(|id| id.parse().ok()) {
+                for (caption, action) in [("Повторить сбои группы", "retry"), ("Отменить активные задачи", "cancel")] {
+                    let button = button(caption, None, "menu-item");
+                    button.set_widget_name(&format!("download-batch-{action}-action"));
+                    let ui = Rc::downgrade(self);
+                    let menu = pop.clone();
+                    button.connect_clicked(move |_| {
+                        menu.popdown();
+                        if let Some(ui) = ui.upgrade() { ui.batch_download_action(batch, action); }
+                    });
+                    actions.append(&button);
+                }
+            }
             let b = button("Открыть", None, "flat");
             let u = self.clone();
             let menu = pop.clone();
             b.connect_clicked(move |_| {
                 menu.popdown();
-                if let Some(id) = path.strip_prefix("download:").and_then(|id| id.parse().ok()) {
+                if let Some(id) = path.strip_prefix("download:").or_else(|| path.strip_prefix("download-track:"))
+                    .and_then(|id| id.parse().ok()) {
                     u.open_download(id);
-                } else {
+                } else if let Some(id) = path.strip_prefix("seed:") {
+                    u.open_seed(id);
+                } else if !path.is_empty() && !path.starts_with("download-batch:") {
                     u.navigate(&path, false);
                 }
             });
@@ -641,4 +863,88 @@ impl Ui {
     pub(super) fn add_to_playlist(self: &Rc<Self>, track: &Track) {
         self.playlist_picker(track, None);
     }
+}
+
+
+fn home_shelf_scroll(row: &gtk::Box) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never).overlay_scrolling(true)
+        .child(row).build()
+}
+
+fn home_card_text(title: &str, caption: &str) -> gtk::Box {
+    let text = vbox(4);
+    text.set_hexpand(true);
+    text.set_valign(gtk::Align::Center);
+    let name = label(title, "home-item-title");
+    name.set_max_width_chars(16);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    text.append(&name);
+    let subtitle = label(caption, "home-item-caption muted");
+    subtitle.set_max_width_chars(18);
+    subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    subtitle.set_visible(!caption.is_empty());
+    text.append(&subtitle);
+    text
+}
+
+fn home_play(title: &str, name: &str) -> gtk::Button {
+    let play = icon_button("media-playback-start-symbolic", &format!("Слушать «{title}»"), "primary home-card-play");
+    play.set_widget_name(name);
+    play.set_valign(gtk::Align::Center);
+    play
+}
+
+fn reveal_home_play(card: &gtk::Overlay, play: &gtk::Button) {
+    play.set_halign(gtk::Align::End);
+    play.set_margin_end(9);
+    play.set_opacity(0.);
+    play.set_can_target(false);
+    card.add_overlay(play);
+    let motion = gtk::EventControllerMotion::new();
+    let focus = gtk::EventControllerFocus::new();
+    let update = {
+        let (play, motion, focus) = (play.downgrade(), motion.downgrade(), focus.downgrade());
+        Rc::new(move || {
+            if let Some(play) = play.upgrade() {
+                let shown = play.has_css_class("collection-playing")
+                    || motion.upgrade().is_some_and(|motion| motion.contains_pointer())
+                    || focus.upgrade().is_some_and(|focus| focus.contains_focus());
+                play.set_opacity(if shown { 1. } else { 0. });
+                play.set_can_target(shown);
+            }
+        })
+    };
+    let pointer = update.clone();
+    motion.connect_contains_pointer_notify(move |_| pointer());
+    let keyboard = update.clone();
+    focus.connect_contains_focus_notify(move |_| keyboard());
+    play.connect_css_classes_notify(move |_| update());
+    card.add_controller(motion);
+    card.add_controller(focus);
+}
+
+fn home_shape(style: usize, size: i32) -> gtk::DrawingArea {
+    let shape = gtk::DrawingArea::new();
+    shape.set_content_width(size);
+    shape.set_content_height(size);
+    shape.set_can_target(false);
+    shape.add_css_class("home-shape");
+    shape.set_draw_func(move |widget, cr, width, height| {
+        let size = f64::from(width.min(height));
+        let radius = size * 0.46;
+        let color = widget.color();
+        cr.translate(f64::from(width) / 2., f64::from(height) / 2.);
+        cr.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(), 0.62);
+        let lobes = [4, 6, 3, 5, 8][style % 5] as f64;
+        for i in 0..=96 {
+            let angle = std::f64::consts::TAU * f64::from(i) / 96.;
+            let scallop = radius * (0.85 + 0.15 * (angle * lobes).cos());
+            let (x, y) = (angle.cos() * scallop, angle.sin() * scallop);
+            if i == 0 { cr.move_to(x, y); } else { cr.line_to(x, y); }
+        }
+        cr.close_path();
+        let _ = cr.fill();
+    });
+    shape
 }

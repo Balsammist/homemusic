@@ -34,6 +34,7 @@ import type {
   MixSettingsIn,
   MixSettingsOut,
   MixTodayOut,
+  PersonalMixesOut,
   OkOut,
   PlayEventIn,
   PlayEventsOut,
@@ -72,6 +73,7 @@ import type {
   VocalObservation,
   WaveNextIn,
   WaveOut,
+  WavePreset,
   WaveStartIn,
 } from './types';
 
@@ -311,6 +313,10 @@ export const api = {
 
   // «Микс дня» and the taste onboarding
   mixToday: (signal?: AbortSignal) => request<MixTodayOut>('GET', '/api/mixes/today', { signal }),
+  personalMixes: (signal?: AbortSignal) => request<PersonalMixesOut>('GET', '/api/mixes/personal', { signal }),
+  refreshPersonalMixes: () => request<{ queued: boolean }>('POST', '/api/mixes/personal/refresh', { json: {} }),
+  renamePersonalMix: (id: string, title: string | null) =>
+    request<{ title: string | null }>('PATCH', `/api/mixes/personal/${encodeURIComponent(id)}`, { json: { title } }),
   mix: (id: number, signal?: AbortSignal) => request<MixOut>('GET', `/api/mixes/${id}`, { signal }),
   mixSettings: (body: MixSettingsIn) => request<MixSettingsOut>('PUT', '/api/mixes/settings', { json: body }),
   rebuildMix: () => request<{ queued: boolean }>('POST', '/api/mixes/rebuild', { json: {} }),
@@ -325,8 +331,16 @@ export const api = {
     request<{ ok: boolean }>('POST', `/api/smart-shuffle/${encodeURIComponent(id)}/hide`, { json: body }),
   smartAdd: (id: string, body: { ref?: string | null; nd_song_id?: string | null }) =>
     request<SmartAddOut>('POST', `/api/smart-shuffle/${encodeURIComponent(id)}/add`, { json: body }),
+  wavePresets: () => request<WavePreset[]>('GET', '/api/wave/presets'),
+  wavePresetCreate: (body: Pick<WavePreset, 'name' | 'options'>) =>
+    request<WavePreset>('POST', '/api/wave/presets', { json: body }),
+  wavePresetUpdate: (preset: WavePreset, body: Pick<WavePreset, 'name' | 'options'>) =>
+    request<WavePreset>('PUT', `/api/wave/presets/${encodeURIComponent(preset.id)}?revision=${preset.revision}`, { json: body }),
+  wavePresetDelete: (preset: WavePreset) =>
+    request<void>('DELETE', `/api/wave/presets/${encodeURIComponent(preset.id)}?revision=${preset.revision}`),
   waveStart: (body: WaveStartIn) => request<WaveOut>('POST', '/api/wave/start', { json: body }),
   waveNext: (id: string, body: WaveNextIn) => request<WaveOut>('POST', `/api/wave/${encodeURIComponent(id)}/next`, { json: body }),
+  retireWave: (id: string) => request<void>('POST', `/api/wave/${encodeURIComponent(id)}/retire`, { json: {} }),
   vocalLanguage: (ref: string, signal?: AbortSignal) =>
     request<VocalObservation>('GET', withQuery('/api/wave/vocal-language', { ref }), { signal }),
   setVocalLanguage: (ref: string, body: VocalLabel) =>

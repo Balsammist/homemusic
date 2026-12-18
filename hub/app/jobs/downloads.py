@@ -76,6 +76,7 @@ def item_out(item: DownloadItem, *, detail: bool = False,
     return DownloadItemOut(
         id=item.id,
         batch_id=item.batch_id,
+        batch_title=(item.query_json or {}).get("rutracker_batch_title"),
         status=item.status,
         progress=item.progress or 0,
         artist=q.get("artist", ""),
@@ -84,6 +85,9 @@ def item_out(item: DownloadItem, *, detail: bool = False,
         provider=item.provider,
         error=item.error,
         warnings=item.warnings or [],
+        torrent=(item.query_json or {}).get("torrent_progress"),
+        torrent_codec=((item.query_json or {}).get("rutracker_auto") or {}).get("codec", "flac")
+        if item.provider == "rutracker" else None,
         track_id=item.track_id,
         nd_song_id=links[0],
         playlist_id=links[1],
@@ -328,6 +332,9 @@ async def handle_download_item(job: Job) -> None:
     all_cands: list[Candidate] = []
     last_reason = ""
     providers = svc.provider_order(pq, for_download=True)
+    preferred = meta.get("preferred_provider")
+    if preferred:
+        providers = sorted(providers, key=lambda provider: provider.name != preferred)
     mcfg = get_settings().cfg.matching
     guard = bool(meta) and not chosen and needs_uncensored(pq)
     held: list[Candidate] = []
@@ -342,7 +349,7 @@ async def handle_download_item(job: Job) -> None:
 
             # the file the user has just listened to (GET /api/listen) goes first: they get what they heard
             heard = await listened_candidate(meta.get("track_ref"))
-            if (heard and meta and rank_candidates(pq, [heard], mcfg, automatic=True)
+            if (heard and (not preferred or heard.provider == preferred) and meta and rank_candidates(pq, [heard], mcfg, automatic=True)
                     and (not guard or trusted_original(heard, mcfg))):
                 ok, last_reason = await try_candidates(item_id, user_id, q, meta, [heard], stage, force)
                 if ok:

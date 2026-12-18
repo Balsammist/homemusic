@@ -903,3 +903,49 @@ async def test_listen_needs_login(env):
     async with app_client(env["app"], login=None) as anon:
         assert (await anon.get("/api/listen", params={"ref": "dz:100"})).status_code == 401
         assert (await anon.get("/api/listen/stream", params={"ref": "dz:100"})).status_code == 401
+
+
+async def test_comparison_stream_does_not_count_as_heard_or_trigger_import(env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app import listen
+    from app.imports import core
+
+    imported = AsyncMock()
+    monkeypatch.setattr(core, "listened", imported)
+    env["hm"].cands = [cand("1", "https://cdn.test/good.mp3")]
+    client = env["client"]
+    await search_files(client)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://cdn.test/good.mp3").mock(return_value=httpx.Response(200, content=AUDIO))
+        result = await client.get("/api/listen/stream", params={"ref": "file:hitmoz:1", "compare": "1"},
+                                  headers={"Range": "bytes=0-9"})
+    assert result.status_code == 206 and result.content == AUDIO[:10]
+    imported.assert_not_awaited()
+    assert await listen.listened_candidate("file:hitmoz:1") is None
+
+
+async def test_library_auto_prefers_flac_and_falls_back_to_available_mp3(env):
+    from app import listen
+    from app.db import session_scope
+    from app.matching.normalize import fingerprint
+    from app.models import Track
+
+    def track(uid, file, song, isrc):
+        path = env["music"] / "library" / file
+        path.write_bytes(AUDIO)
+        return Track(uid=uid, path=file, nd_song_id=song, artist="Кино", title="Группа крови",
+                     duration_s=245, isrc=isrc, fingerprint=fingerprint("Кино", "Группа крови"))
+
+    flac = track("flac", "album.flac", "nd-flac", "RUA1D8800001")
+    mp3 = track("mp3", "album.mp3", "nd-mp3", "RUA1D8800001")
+    other = track("remix", "remix.flac", "nd-other", "RUA1D8800002")
+    async with session_scope() as session:
+        session.add_all((flac, mp3, other))
+    client = env["client"]
+    result = await client.get("/api/listen", params={"ref": "dz:100"})
+    assert result.status_code == 200 and result.json()["source_ref"] == "nd:nd-flac"
+    (env["music"] / "library" / "album.flac").unlink()
+    await listen.forget("dz:100")
+    result = await client.get("/api/listen", params={"ref": "dz:100"})
+    assert result.status_code == 200 and result.json()["source_ref"] == "nd:nd-mp3"

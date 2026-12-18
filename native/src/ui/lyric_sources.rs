@@ -13,7 +13,7 @@ pub(super) const PROVIDERS: &[(&str, &str, &str)] = &[
     ("Unison", "https://unison.boidu.dev", "lyrics_unison"),
 ];
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Match {
     pub(super) lyrics: Lyrics,
     pub(super) source: Option<Source>,
@@ -21,7 +21,7 @@ pub(super) struct Match {
     pub(super) raw_ttml: Option<String>,
 }
 
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(super) struct Source {
     pub(super) provider: usize,
     track_url: Option<String>,

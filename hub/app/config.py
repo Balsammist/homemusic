@@ -105,6 +105,7 @@ class MixesCfg(BaseModel):
     max_duration_s: int = 600
     taste_model: Literal["v1", "v2"] = "v1"
     taste_shadow: bool = False
+    listenbrainz_radio: bool = False
     # generator weights in the score (`app.mixes.build`)
     weights: dict[str, float] = {
         "favorites": 1.0, "stash": 0.8, "ytm_radio": 1.0, "lastfm_similar": 0.8, "deezer_radio": 0.7,
@@ -195,6 +196,7 @@ class Settings(BaseSettings):
 
     outbound_proxy: str = ""
     outbound_proxy_hosts: str = ""
+    rutracker_worker: Path | None = None
 
     # set by tests to skip background workers / scheduled tasks
     disable_background: bool = False

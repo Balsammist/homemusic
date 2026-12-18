@@ -74,7 +74,7 @@ impl Picker {
         suggestions.set_max_children_per_line(8);
         let results = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_height(0)
+            .min_content_height(155)
             .max_content_height(248)
             .propagate_natural_height(true)
             .overlay_scrolling(false)

@@ -31,7 +31,7 @@ class User(Base):
     # the confirmed email the account registered with (lower case): sign-in by it, too
     email: Mapped[str | None] = mapped_column(String(320), unique=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime)
-    recommendations_since: Mapped[datetime | None] = mapped_column(DateTime)
+    torrent_preferences: Mapped[dict[str, bool] | None] = mapped_column(JSON)
 
 
 class VocalLanguageOverride(Base):
@@ -514,6 +514,28 @@ class MixSettings(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class PersonalMixSeries(Base):
+    __tablename__ = "personal_mix_series"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    custom_title: Mapped[str | None] = mapped_column(String(256))
+    anchors: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class PersonalMixSnapshot(Base):
+    __tablename__ = "personal_mix_snapshots"
+    __table_args__ = (Index("ix_personal_mix_snapshot_user_period", "user_id", "period", "id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    period: Mapped[date] = mapped_column(Date)
+    job_id: Mapped[int] = mapped_column(Integer, unique=True)
+    basis: Mapped[str] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class Mix(Base):
     """One «Микс дня» of a user: lives until the next one (MIXES.md 6)."""
 
@@ -530,6 +552,9 @@ class Mix(Base):
     batch_id: Mapped[int | None] = mapped_column(ForeignKey("download_batches.id", ondelete="SET NULL"))
     stats_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # generators, timings (the report)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    personal_snapshot_id: Mapped[int | None] = mapped_column(
+        ForeignKey("personal_mix_snapshots.id", ondelete="CASCADE"), index=True)
+    personal_series_id: Mapped[str | None] = mapped_column(ForeignKey("personal_mix_series.id"))
 
 
 class MixItem(Base):
@@ -553,6 +578,16 @@ class MixItem(Base):
     downloaded_for_mix: Mapped[bool] = mapped_column(Boolean, default=False)
     download_item_id: Mapped[int | None] = mapped_column(ForeignKey("download_items.id", ondelete="SET NULL"),
                                                          index=True)
+
+
+class WavePreset(Base):
+    __tablename__ = "wave_presets"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(80))
+    options: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
 class WaveSession(Base):

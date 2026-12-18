@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import String, cast, delete, func, literal, or_, select, update
@@ -139,13 +140,22 @@ async def create_batch(
             meta["track_ref"] = it.catalog_ref
             if src == "dz":
                 meta["deezer_track_id"] = id_
+        if it.preferred_provider:
+            if it.preferred_provider not in svc.providers:
+                raise HTTPException(400, "Источник загрузки недоступен.")
+            meta["preferred_provider"] = it.preferred_provider
+        candidate = it.candidate
+        if it.source_ref:
+            candidate = await listen.file_candidate(it.source_ref)
+            if candidate is None:
+                raise HTTPException(404, "Выбранный файл устарел. Повторите поиск источников.")
         have = None if body.force else await find_existing(
             s, artist=q.artist, title=q.title, duration_s=q.duration_s, isrc=q.isrc,
             deezer_track_id=meta.get("deezer_track_id"))
         # a picked file the library has not got is downloaded next to the song's older version (`jobs.downloads`)
-        if have and (it.candidate is None or have.source_url == it.candidate.page_url):
+        if have and (candidate is None or have.source_url == candidate.page_url):
             owned += 1
-        entries.append((q, meta, it.candidate))
+        entries.append((q, meta, candidate))
     queued = await create_items(s, batch, entries, force=body.force, star=body.star, favorite_events=favorite_events)
 
     expanding = bool(track_refs or body.album_ref or body.artist_ref)
@@ -186,10 +196,16 @@ async def create(body: DownloadIn, user: User = Depends(current_user), s: AsyncS
 
 @router.get("", response_model=list[DownloadItemOut])
 async def list_items(status: str | None = None, limit: int = Query(100, le=500), user: User = Depends(current_user),
-                     s: AsyncSession = Depends(get_session, scope="function"), track_ref: str | None = None):
+                     s: AsyncSession = Depends(get_session, scope="function"), track_ref: str | None = None,
+                     provider: str | None = None, torrent_codec: Literal["flac", "mp3"] | None = None):
     stmt = select(DownloadItem).where(DownloadItem.user_id == user.id)
     if status:
         stmt = stmt.where(DownloadItem.status.in_([x.strip() for x in status.split(",") if x.strip()]))
+    if provider:
+        stmt = stmt.where(DownloadItem.provider == provider)
+    if torrent_codec:
+        codec = func.coalesce(func.json_extract(DownloadItem.query_json, "$.rutracker_auto.codec"), "flac")
+        stmt = stmt.where(DownloadItem.provider == "rutracker", codec == torrent_codec)
     if track_ref:
         metadata_ref = func.json_extract(DownloadItem.query_json, "$.meta.track_ref")
         provider = func.json_extract(DownloadItem.chosen_candidate_json, "$.provider")
@@ -267,6 +283,19 @@ async def retry(item_id: int, body: RetryIn, user: User = Depends(current_user),
     item = await _own_item(s, user, item_id)
     if item.status in ("searching", "downloading", "tagging", "importing"):
         raise HTTPException(409, "Загрузка ещё идёт")
+    if (item.query_json or {}).get("rutracker") or (item.query_json or {}).get("rutracker_auto"):
+        from app.api.rutracker import JOB_KIND, ensure_available
+
+        ensure_available(user, ((item.query_json or {}).get("rutracker_auto") or {}).get("codec", "flac"))
+        if item.status not in ("failed", "needs_review", "cancelled") or body.candidate_index is not None or body.url:
+            raise HTTPException(409, "Для другого файла повторите поиск RuTracker.")
+        item.status, item.error, item.progress = "queued", None, 0
+        await enqueue(s, JOB_KIND, {"item_id": item.id}, max_attempts=1, priority=-1)
+        await s.commit()
+        notify()
+        out = item_out(item)
+        bus.publish(user.id, "download", out.model_dump(mode="json"))
+        return out
     if body.candidate_index is not None:
         cands = item.candidates_json or []
         if not 0 <= body.candidate_index < len(cands):

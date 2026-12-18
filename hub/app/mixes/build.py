@@ -48,6 +48,7 @@ GENERATOR_TITLES = {
     "lastfm_similar": "Похожее: Last.fm", "deezer_radio": "Похожее: радио Deezer",
     "yandex_similar": "Незнакомое: похожие Яндекса", "similar_artists": "Незнакомое: похожие исполнители",
     "new_releases": "Новинки", "yandex_wave": "Моя волна Яндекса",
+    "listenbrainz": "Похожие исполнители по ListenBrainz",
 }
 BANNED_VERSIONS = {"karaoke", "instrumental", "cover", "slowed", "sped up", "8d", "bass boosted", "remix", "live"}
 REJECT_REASONS = ("disliked", "version", "duration", "recent", "negative_score")  # `keep_reason`
@@ -306,7 +307,7 @@ def generators(p: Profile, seeds: list[TasteTrack]) -> dict[str, Gen]:
     async def const(x: list[CatalogTrack]) -> list[CatalogTrack]:
         return x
 
-    return {
+    result = {
         "favorites": lambda: const(favorites(p)),
         "stash": lambda: const(stash(p)),
         "ytm_radio": lambda: _by_seeds(seeds, lambda t: sources.ytm_radio(t.artist, t.title), "ytm"),
@@ -318,6 +319,10 @@ def generators(p: Profile, seeds: list[TasteTrack]) -> dict[str, Gen]:
         "new_releases": lambda: new_releases(p),
         "yandex_wave": lambda: yandex_wave(p),
     }
+    if get_settings().cfg.mixes.listenbrainz_radio:
+        from app.mixes.listenbrainz import radio
+        result["listenbrainz"] = lambda: radio(seeds)
+    return result
 
 
 async def run_generators(gens: dict[str, Gen]) -> list[GenResult]:
@@ -385,7 +390,7 @@ async def link_library(cands: dict[str, Cand]) -> None:
                 nd[song].nd_song_id, nd[song].library_track_id = song, tid
 
 
-def keep_reason(c: Cand, p: Profile, cfg) -> str | None:
+def keep_reason(c: Cand, p: Profile, cfg, *, repeat_days: int = RECENT_DAYS) -> str | None:
     """Return the first rejection reason, or None when kept; sets `familiar`."""
     t = c.track
     ref = t.ref if t.source == "dz" else None
@@ -398,13 +403,13 @@ def keep_reason(c: Cand, p: Profile, cfg) -> str | None:
     known = p.find(ref=ref, nd_song_id=c.nd_song_id, fp=fingerprint(t.artist, t.title))
     if isinstance(p, V2Profile):
         c.familiar = bool(known and known.familiar) or p.artist_listens.get(c.artist, 0) > UNFAMILIAR_MAX_LISTENS
-        if known and known.familiar and known.last_heard and known.last_heard >= p.now - timedelta(days=RECENT_DAYS):
+        if repeat_days and known and known.familiar and known.last_heard and known.last_heard >= p.now - timedelta(days=repeat_days):
             return "recent"
         return None
     if known is not None:
         if known.score < 0:
             return "negative_score"
-        if known.last_played and known.last_played >= p.now - timedelta(days=RECENT_DAYS):
+        if repeat_days and known.last_played and known.last_played >= p.now - timedelta(days=repeat_days):
             return "recent"
         c.familiar = True
         return None
@@ -412,9 +417,9 @@ def keep_reason(c: Cand, p: Profile, cfg) -> str | None:
     return None
 
 
-def keep(c: Cand, p: Profile, cfg) -> bool:
+def keep(c: Cand, p: Profile, cfg, *, repeat_days: int = RECENT_DAYS) -> bool:
     """Filters (MIXES.md 6.1.2); sets `familiar`."""
-    return keep_reason(c, p, cfg) is None
+    return keep_reason(c, p, cfg, repeat_days=repeat_days) is None
 
 
 def popularity(rank: int | None) -> float:

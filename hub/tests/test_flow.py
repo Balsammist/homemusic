@@ -214,6 +214,225 @@ async def test_download_import_scan_playlist_dedupe(env):
     assert r.json()["owned_status"] == "full"
 
 
+async def test_rutracker_imports_only_confirmed_flac(env, tmp_path, monkeypatch):
+    from app.api import rutracker
+    from app.config import get_settings
+
+    sample = tmp_path / "sample.flac"
+    subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", sample],
+                   check=True)
+    worker = tmp_path / "fixture_worker.py"
+    worker.write_text(r'''
+import hashlib, json, pathlib, shutil, sys
+operation = sys.argv[1]
+body = json.loads(sys.stdin.readline())
+recording = dict(title="Fixture song", artist="Fixture artist", album="Fixture album",
+                 catalog_id="123", source="iTunes", seconds=4, disc=1, track=1)
+if operation == "catalog":
+    recording["catalog_id"] = "321" if body["query"] == "ambiguous" else "123"
+    result = {"recordings": [{"label": recording["title"], "recording": recording}]}
+elif operation in ("preview", "release_preview"):
+    candidate = dict(source="https://rutracker.org/forum/viewtopic.php?t=12", release="Fixture discography",
+                     format="FLAC", size_bytes=8720001, reported_seeds=14, cue_image=False)
+    release = dict(topic="12", url=candidate["source"], title=candidate["release"], seeders=14)
+    def choice(track, i):
+        return dict(codec="flac", release=release, infohash="a"*40, torrent_path=f"album/{i}.flac",
+                    size=8720001, cue_image=False, recording=dict(recording, title=track["title"]))
+    if operation == "preview":
+        result = {"candidate": candidate, "selection": choice(body, 0)}
+    else:
+        matches = [dict(id=track["id"], candidate=candidate, selection=choice(track, i))
+                   for i, track in enumerate(body["tracks"][:-1])]
+        result = {"release": release, "size_bytes": 17440002, "tracks": matches,
+                  "missing": [body["tracks"][-1]]}
+elif operation == "release_download":
+    directory = pathlib.Path(sys.argv[2])
+    directory.mkdir()
+    outputs = []
+    print(json.dumps(dict(event="progress", phase="transfer", total_bytes=1000, received_bytes=800)), flush=True)
+    for track in body["tracks"]:
+        choice = track["selection"]
+        assert choice["infohash"] == "a"*40
+        file = directory / f"{track['id']}.flac"
+        shutil.copyfile(pathlib.Path(__file__).with_name("sample.flac"), file)
+        outputs.append(dict(id=track["id"], file=str(file), report=dict(status="confirmed",
+            sha256=hashlib.sha256(file.read_bytes()).hexdigest(), recording=choice["recording"],
+            release=choice["release"], torrent_path=choice["torrent_path"], checks=["selected release"])))
+    result = {"tracks": outputs}
+elif operation == "releases":
+    result = {"candidates": [dict(label="Fixture release",
+        recording=body["recording"], release={"url":"https://rutracker.org/forum/viewtopic.php?t=12"},
+        infohash="fixturehash", size=50, torrent_path="album/song.flac", cue_image=False, auto=True)]}
+else:
+    directory = pathlib.Path(sys.argv[2])
+    directory.mkdir()
+    file = directory / "track.flac"
+    shutil.copyfile(pathlib.Path(__file__).with_name("sample.flac"), file)
+    print(json.dumps({"event":"progress", "progress":0.5}), flush=True)
+    if operation == "automatic":
+        candidate = dict(source="https://rutracker.org/forum/viewtopic.php?t=12", release="Fixture discography",
+                         format="FLAC", size_bytes=8720001, reported_seeds=14, cue_image=False)
+        print(json.dumps(dict(event="progress", phase="connecting", candidate=candidate)), flush=True)
+        print(json.dumps(dict(event="progress", phase="transfer", total_bytes=1000, received_bytes=500,
+                              peers=3, seeds=2, download_rate=128)), flush=True)
+        result = {"file": str(file), "report": {"status": "confirmed",
+                  "sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
+                  "recording": dict(recording, title=body["title"]),
+                  "release": {"url":"https://rutracker.org/forum/viewtopic.php?t=12"},
+                  "torrent_path":"album/auto.flac", "checks":["fixture verification"]}}
+    else:
+        result = {"file": str(file), "report": {"status":
+                  "confirmed" if body["recording"]["catalog_id"] == "123" else "needs_review",
+                  "checks":["fixture verification"]}}
+print(json.dumps({"event":"done", "result":result}), flush=True)
+''')
+    monkeypatch.setattr(get_settings(), "rutracker_worker", worker)
+    client = env["client"]
+    assert (await client.get("/api/downloads/rutracker/status")).json() == {"enabled": True}
+
+    async def selections(query):
+        found = await client.post("/api/downloads/rutracker/catalog", json={"query": query})
+        assert found.status_code == 200, found.text
+        selection = found.json()[0]["selection"]
+        assert (await client.post("/api/downloads/rutracker/releases", json={"selection": selection + "x"})).status_code == 400
+        picked = await client.post("/api/downloads/rutracker/releases", json={"selection": selection})
+        assert picked.status_code == 200, picked.text
+        return {"selection": picked.json()[0]["selection"]}
+
+    ready = await selections("ready")
+    item = (await client.post("/api/downloads/rutracker", json=ready)).json()["item_id"]
+    assert (await client.post("/api/downloads/rutracker", json=ready)).json()["item_id"] == item
+    await run_one_job()
+    outcome = (await client.get(f"/api/downloads/{item}")).json()
+    assert outcome["status"] == "importing" and outcome["track_id"]
+    assert outcome["warnings"] == ["RuTracker · fixture verification"]
+    assert len(list((env["music"] / "library").rglob("*.flac"))) == 1
+
+    waiting = await selections("ambiguous")
+    rejected = (await client.post("/api/downloads/rutracker", json=waiting)).json()["item_id"]
+    await rutracker.execute(type("FixtureJob", (), {"payload_json": {"item_id": rejected}})())
+    assert (await client.get(f"/api/downloads/{rejected}")).json()["status"] == "needs_review"
+    assert len(list((env["music"] / "library").rglob("*.flac"))) == 1
+
+    automatic = {"reference": "mb:fixture", "title": "Second song", "artist": "Fixture artist",
+                 "album": "Fixture album", "duration_s": 4.0}
+    preview = await client.post("/api/downloads/rutracker/preview", json=automatic)
+    assert preview.status_code == 200 and preview.json()["reported_seeds"] == 14
+    settings = await client.get("/api/downloads/rutracker/settings")
+    assert settings.json()["configured"] and not settings.json()["seeding"]
+    settings = await client.post("/api/downloads/rutracker/settings", json={"flac": False, "seeding": True})
+    assert settings.status_code == 200 and not settings.json()["flac"]
+    assert (await client.post("/api/downloads/rutracker/auto", json=automatic)).status_code == 403
+    assert (await client.post("/api/downloads/rutracker/preview", json=automatic)).status_code == 403
+    seeding = (await client.get("/api/downloads/rutracker/seeding")).json()
+    assert seeding["enabled"] and not seeding["torrents"] and seeding["limit_bytes"] == 4 * 1024**3
+    await client.post("/api/downloads/rutracker/settings", json={"flac": True, "seeding": False})
+    queued = await client.post("/api/downloads/rutracker/auto", json=automatic)
+    assert queued.status_code == 200, queued.text
+    auto_id = queued.json()["item_id"]
+    assert (await client.post("/api/downloads/rutracker/auto", json=automatic)).json()["item_id"] == auto_id
+    await rutracker.execute(type("FixtureJob", (), {"payload_json": {"item_id": auto_id}})())
+    auto = (await client.get(f"/api/downloads/{auto_id}")).json()
+    assert auto["status"] == "importing" and auto["track_ref"] == automatic["reference"]
+    assert auto["torrent"]["candidate"]["size_bytes"] == 8720001
+    assert auto["torrent"]["phase"] == "verified" and auto["torrent"]["peers"] == 3
+    assert auto["torrent_codec"] == "flac"
+    found = await client.get("/api/downloads", params={"provider": "rutracker", "track_ref": automatic["reference"]})
+    assert [row["id"] for row in found.json()] == [auto_id]
+    second = {**automatic, "reference": "mb:other", "title": "Another song", "codec": "mp3"}
+    group = {"title": "Fixture record", "tracks": [second, second, {**second, "title": "Different song"}]}
+    batch = await client.post("/api/downloads/rutracker/auto/batch", json=group)
+    assert batch.status_code == 200 and len(batch.json()["item_ids"]) == 2
+    repeated = await client.post("/api/downloads/rutracker/auto/batch", json=group)
+    assert repeated.json() == batch.json()
+    mp3 = await client.get("/api/downloads", params={"torrent_codec": "mp3"})
+    assert {row["id"] for row in mp3.json()} == set(batch.json()["item_ids"])
+    assert len({row["batch_id"] for row in mp3.json()}) == 1
+    await client.post("/api/downloads/rutracker/settings", json={"mp3": False})
+    mp3_id = batch.json()["item_ids"][0]
+    await rutracker.execute(type("FixtureJob", (), {"payload_json": {"item_id": mp3_id}})())
+    cancelled = await client.get(f"/api/downloads/{mp3_id}")
+    assert cancelled.json()["status"] == "cancelled"
+
+    assert auto["chosen"]["extra"]["torrent_path"] == "album/auto.flac"
+    assert len(list((env["music"] / "library").rglob("*.flac"))) == 2
+
+    planned = [
+        {**automatic, "reference": f"mb:release-track-{i}", "title": f"Release song {i}"}
+        for i in range(3)
+    ]
+    preview = await client.post("/api/downloads/rutracker/plan", json={"title": "Fixture record", "tracks": planned})
+    assert preview.status_code == 200, preview.text
+    plan = preview.json()
+    assert plan["groups"][0]["release"] == "Fixture discography"
+    assert plan["groups"][0]["size_bytes"] == 17440002
+    assert [row["title"] for row in plan["groups"][0]["missing"]] == ["Release song 2"]
+    assert (await client.post("/api/downloads/rutracker/confirm", json={"selection": plan["selection"] + "x"})).status_code == 400
+    confirmed = await client.post("/api/downloads/rutracker/confirm", json={"selection": plan["selection"]})
+    assert confirmed.status_code == 200, confirmed.text
+    ids = confirmed.json()["item_ids"]
+    assert len(ids) == 2
+    from types import SimpleNamespace
+    await rutracker.execute_release(SimpleNamespace(id=913, payload_json={"item_ids": ids}))
+    rows = [(await client.get(f"/api/downloads/{id}")).json() for id in ids]
+    assert all(row["status"] == "importing" and row["batch_title"] == "Fixture record" for row in rows)
+    # A second confirmation returns the very same items, including after import.
+    assert (await client.post("/api/downloads/rutracker/confirm", json={"selection": plan["selection"]})).json() == confirmed.json()
+    assert [row["chosen"]["extra"]["torrent_path"] for row in rows] == ["album/0.flac", "album/1.flac"]
+    from app.db import session_scope
+    from app.models import DownloadItem, Job
+    from sqlalchemy import select
+    async with session_scope() as s:
+        for id in ids:
+            row = await s.get(DownloadItem, id)
+            row.status = "needs_review"
+        jobs = await s.scalars(select(Job.id).where(Job.kind == rutracker.RELEASE_JOB_KIND))
+        before = set(jobs)
+    retry = f"/api/downloads/rutracker/release-batches/{rows[0]['batch_id']}/retry"
+    assert (await client.post(retry)).json() == {"queued": 2}
+    assert (await client.post(retry)).json() == {"queued": 0}
+    async with session_scope() as s:
+        jobs = await s.scalars(select(Job).where(Job.kind == rutracker.RELEASE_JOB_KIND, Job.id.not_in(before)))
+        assert jobs.one().payload_json == {"item_ids": ids}
+
+
+async def test_rutracker_archive_management(env, tmp_path, monkeypatch):
+    from app.jobs import torrent_seeding
+    from app.config import get_settings
+
+    worker = tmp_path / "configured_worker.py"
+    worker.touch()
+    monkeypatch.setattr(get_settings(), "rutracker_worker", worker)
+    assert (await env["client"].post("/api/downloads/rutracker/seeding/restore")).status_code == 409
+    rv = await env["client"].post("/api/downloads/rutracker/settings",
+                                  json={"seeding": True, "seed_upload_kib": 512, "seed_storage_gib": 6})
+    assert rv.json()["seed_upload_kib"] == 512
+    assert (await env["client"].post("/api/downloads/rutracker/seeding/restore")).json() == {"results": []}
+    # The fixture has one account; its archive is independent of the media library.
+    from app.db import session_scope
+    from app.models import User
+    from sqlalchemy import select
+    async with session_scope() as s:
+        user_id = (await s.scalars(select(User.id))).one()
+    infohash = "a" * 40
+    folder = torrent_seeding.seed_dir(user_id) / infohash
+    (folder / "data").mkdir(parents=True)
+    (folder / "data/audio.flac").write_bytes(b"fixture")
+    (folder / "manifest.json").write_text('{"title":"Fixture seed","source":"https://rutracker.org/forum/viewtopic.php?t=12"}')
+    (folder / "uploaded").write_text("4096")
+    base = "/api/downloads/rutracker/seeding"
+    state = (await env["client"].get(base)).json()
+    assert state["size_bytes"] == 7 and state["limit_bytes"] == 6 * 1024**3
+    assert state["torrents"][0]["uploaded_bytes"] == 4096
+    for action in ("pause", "resume"):
+        assert (await env["client"].post(f"{base}/{infohash}", json={"action": action})).status_code == 200
+        state = (await env["client"].get(base)).json()
+        assert state["torrents"][0]["paused"] is (action == "pause")
+    assert (await env["client"].post(f"{base}/{infohash}", json={"action": "remove"})).status_code == 200
+    assert not folder.exists()
+    assert (await env["client"].get(base)).json()["torrents"] == []
+
+
 async def test_review_does_not_block_playlist_and_clear_keeps_delayed_insertion_order(env):
     c, state = env["client"], env["state"]
     r = await c.post("/api/downloads", json={

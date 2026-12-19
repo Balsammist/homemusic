@@ -194,10 +194,18 @@ impl Api {
             .post(format!("{}{path}", self.base))
             .config()
             .timeout_global(Some(timeout))
+            .http_status_as_error(false)
             .build()
             .header("Cookie", self.cookie())
             .send_json(body)
             .map_err(failure)?;
+        let status = r.status();
+        if !status.is_success() {
+            let detail = r.body_mut().read_json::<Value>().ok()
+                .and_then(|value| value["detail"].as_str().map(str::to_owned));
+            let code = status.as_u16();
+            return Err((Some(code), detail.unwrap_or_else(|| error(ureq::Error::StatusCode(code)))));
+        }
         if r.status().as_u16() == 204 {
             return Ok(Value::Null);
         }

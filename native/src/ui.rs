@@ -2667,7 +2667,7 @@ impl Ui {
         self.downloads_jobs.set_visible(downloaded || jobs);
         self.download_group.set_visible(jobs);
         self.downloads_jobs.set_label(if jobs { "Скачанное" } else { "Задачи загрузки" });
-        self.rutracker_find.set_visible(jobs);
+        self.rutracker_find.set_visible(jobs || downloaded);
         self.playlist_create.set_visible(index);
         self.sort.set_visible(Self::list_sort_section(route).is_some() || route.starts_with("search:"));
         self.update_collection_header(route, false);

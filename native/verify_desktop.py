@@ -758,7 +758,7 @@ def check_download_preferences(app, fixture):
 def check_download_confirmation(app, display, fixture):
     app.rpc('navigate', page='downloads')
     app.until(lambda s: s['page'] == 'downloads' and s['items'] > 0)
-    assert app.rpc(probe_widget='rutracker-open')['widget_rect'] is None
+    app.until(lambda s: app.rpc(probe_widget='rutracker-open')['widget_rect'])
     app.rpc('download_index', index=1)
     app.until(lambda s: app.rpc(probe_widget='download-confirm')['widget_rect'])
     assert not any(row['method'] == 'POST' and row['path'] == '/api/downloads'

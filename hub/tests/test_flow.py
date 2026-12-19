@@ -214,6 +214,52 @@ async def test_download_import_scan_playlist_dedupe(env):
     assert r.json()["owned_status"] == "full"
 
 
+async def test_rutracker_account_requires_admin_and_binds_captcha(env, tmp_path, monkeypatch):
+    from app.config import get_settings
+
+    worker = tmp_path / "account_worker.py"
+    worker.write_text(r'''
+import json, sys
+body = json.loads(sys.stdin.readline())
+assert sys.argv[1] == "account"
+action = body["action"]
+if action in {"login", "reauth"}:
+    if action == "login":
+        assert body["password"] == "fixture-password"
+    result = {"status": "captcha", "challenge_id": "tracker-challenge", "captcha_image": "data:image/png;base64,AA=="}
+    if action == "reauth":
+        result["credential_id"] = "existing-credential"
+elif action == "answer":
+    assert body["challenge_id"] == "tracker-challenge" and body["answer"] == "abcd"
+    if body.get("credential_id"):
+        assert body["credential_id"] == "existing-credential"
+    result = {"status": "connected", "username": "listener"}
+else:
+    result = {"status": "disconnected", "username": None}
+print(json.dumps({"event": "done", "result": result}))
+''')
+    monkeypatch.setattr(get_settings(), "rutracker_worker", worker)
+    client = env["client"]
+    path = "/api/downloads/rutracker/account"
+    login = {"action": "login", "username": "listener", "password": "fixture-password"}
+    assert (await client.post("/api/auth/login", json={"username": "listener", "password": "fixture"})).status_code == 200
+    assert (await client.post(path, json=login)).status_code == 403
+    assert (await client.post("/api/auth/login", json={"username": "admin", "password": "adminpw"})).status_code == 200
+    assert (await client.get(path)).json()["status"] == "disconnected"
+    response = await client.post(path, json=login)
+    assert response.status_code == 200
+    assert "fixture-password" not in response.text
+    captcha = response.json()
+    assert captcha["status"] == "captcha" and "challenge_id" not in captcha
+    answer = {"action": "answer", "challenge": captcha["challenge"], "answer": "abcd"}
+    assert (await client.post(path, json={**answer, "challenge": captcha["challenge"] + "x"})).status_code == 400
+    assert (await client.post(path, json=answer)).json() == {"status": "connected", "username": "listener"}
+    reauth = (await client.post(path, json={"action": "reauth"})).json()
+    assert reauth["status"] == "captcha" and "credential_id" not in reauth
+    assert (await client.post(path, json={**answer, "challenge": reauth["challenge"]})).json()["status"] == "connected"
+    assert (await client.post(path, json={"action": "disconnect"})).json()["status"] == "disconnected"
+
+
 async def test_rutracker_imports_only_confirmed_flac(env, tmp_path, monkeypatch):
     from app.api import rutracker
     from app.config import get_settings

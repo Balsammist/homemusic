@@ -1865,11 +1865,186 @@ impl Ui {
         );
     }
 
+    fn torrent_account(self: &Rc<Self>, options: &gtk::Box) -> impl Fn(&Value) + use<> {
+        const PATH: &str = "/api/downloads/rutracker/account";
+        let panel = vbox(8);
+        panel.set_visible(false);
+        let status = label("Проверяем подключение…", "muted");
+        status.set_wrap(true);
+        panel.append(&row("Учётная запись RuTracker", "Общая для загрузок на этом сервере.", &status));
+        let fields = vbox(8);
+        let username = gtk::Entry::new();
+        let password = gtk::PasswordEntry::new();
+        fields.append(&row("Логин", "", &username));
+        fields.append(&row("Пароль", "", &password));
+        let captcha = gtk::Picture::new();
+        captcha.set_can_shrink(false);
+        captcha.set_halign(gtk::Align::Start);
+        let answer = gtk::Entry::new();
+        let challenge_fields = vbox(8);
+        challenge_fields.append(&captcha);
+        challenge_fields.append(&row("Код с картинки", "", &answer));
+        panel.append(&fields);
+        panel.append(&challenge_fields);
+        let actions = hbox(8);
+        let submit = button("Войти", None, "tonal");
+        let refresh = button("Обновить статус", None, "tonal");
+        let disconnect = button("Отключить аккаунт", None, "tonal");
+        let reset = button("Начать заново", None, "tonal");
+        actions.append(&submit);
+        actions.append(&refresh);
+        actions.append(&disconnect);
+        actions.append(&reset);
+        panel.append(&actions);
+        options.append(&panel);
+        fields.set_visible(false);
+        challenge_fields.set_visible(false);
+        submit.set_visible(false);
+        disconnect.set_visible(false);
+        reset.set_visible(false);
+
+        let state = Rc::new(RefCell::new(Value::Null));
+        let render = Rc::new({
+            let status = status.downgrade();
+            let fields = fields.downgrade();
+            let challenge_fields = challenge_fields.downgrade();
+            let captcha = captcha.downgrade();
+            let answer = answer.downgrade();
+            let submit = submit.downgrade();
+            let refresh = refresh.downgrade();
+            let disconnect = disconnect.downgrade();
+            let reset = reset.downgrade();
+            move |value: &Value| {
+                let (Some(status), Some(fields), Some(challenge_fields), Some(captcha), Some(answer),
+                    Some(submit), Some(refresh), Some(disconnect), Some(reset)) = (status.upgrade(), fields.upgrade(),
+                    challenge_fields.upgrade(), captcha.upgrade(), answer.upgrade(),
+                    submit.upgrade(), refresh.upgrade(), disconnect.upgrade(), reset.upgrade()) else { return };
+                let mode = value["status"].as_str().unwrap_or_default();
+                let needs_code = mode == "captcha";
+                fields.set_visible(mode == "disconnected");
+                challenge_fields.set_visible(needs_code);
+                submit.set_visible(!mode.is_empty());
+                disconnect.set_visible(matches!(mode, "connected" | "expired"));
+                reset.set_visible(needs_code);
+                refresh.set_label(if needs_code { "Обновить картинку" } else { "Обновить статус" });
+                submit.set_label(match mode {
+                    "captcha" => "Подтвердить код",
+                    "connected" | "expired" => "Обновить вход",
+                    _ => "Войти",
+                });
+                let image = value["captcha_image"].as_str()
+                    .and_then(|image| image.split_once(";base64,"))
+                    .filter(|(mime, data)| matches!(*mime, "data:image/gif" | "data:image/png" | "data:image/jpeg")
+                        && data.len() <= 350_000)
+                    .and_then(|(_, data)| gdk::Texture::from_bytes(
+                        &glib::Bytes::from_owned(glib::base64_decode(data))).ok());
+                captcha.set_paintable(image.as_ref());
+                answer.set_text("");
+                let caption = match mode {
+                    "connected" => format!("Аккаунт сохранён · {}", text(value, "username")),
+                    "expired" => "Сессия истекла. Обновите вход.".into(),
+                    "disconnected" => "Вход не выполнен.".into(),
+                    "captcha" if image.is_some() => "Введите код с картинки RuTracker.".into(),
+                    "captcha" => "Не удалось показать картинку. Обновите её.".into(),
+                    _ => "Проверьте подключение к RuTracker.".into(),
+                };
+                status.set_text(&caption);
+            }
+        });
+        let request = Rc::new({
+            let ui = Rc::downgrade(self);
+            let panel = panel.downgrade();
+            let status = status.downgrade();
+            let state = state.clone();
+            move |payload: Option<Value>| {
+                let (Some(ui), Some(panel), Some(status)) = (ui.upgrade(), panel.upgrade(), status.upgrade()) else { return };
+                if !panel.is_sensitive() { return; }
+                let api = ui.api.clone();
+                let (send, receive) = async_channel::bounded(1);
+                if !details::reader_workers().run(move || {
+                    let timeout = Duration::from_secs(110);
+                    let result = match payload {
+                        Some(body) => api.post_with_status(PATH, body, timeout).map_err(|(_, message)| message),
+                        None => api.get_with_timeout(PATH, timeout),
+                    };
+                    let _ = send.send_blocking(result);
+                }) {
+                    status.set_text("Сеть занята. Повторите попытку.");
+                    return;
+                }
+                panel.set_sensitive(false);
+                status.set_text("Ждём ответ RuTracker…");
+                let state = state.clone();
+                let render = render.clone();
+                glib::spawn_future_local(async move {
+                    let result = receive.recv().await;
+                    panel.set_sensitive(true);
+                    match result {
+                        Ok(Ok(value)) => {
+                            render(&value);
+                            state.replace(value);
+                        }
+                        Ok(Err(message)) => status.set_text(&message),
+                        Err(_) => status.set_text("Hub не вернул статус RuTracker."),
+                    }
+                });
+            }
+        });
+        {
+            let request = request.clone();
+            let state = state.clone();
+            submit.connect_clicked(move |_| {
+                let current = state.borrow();
+                let payload = match current["status"].as_str() {
+                    Some("captcha") => json!({"action": "answer", "challenge": current["challenge"], "answer": answer.text().as_str()}),
+                    Some("connected" | "expired") => json!({"action": "reauth"}),
+                    _ => {
+                        let data = json!({"action": "login", "username": username.text().as_str(),
+                                          "password": password.text().as_str()});
+                        password.set_text("");
+                        data
+                    }
+                };
+                request(Some(payload));
+            });
+        }
+        {
+            let request = request.clone();
+            refresh.connect_clicked(move |_| {
+                let current = state.borrow();
+                request((current["status"] == "captcha")
+                    .then(|| json!({"action": "refresh", "challenge": current["challenge"]})));
+            });
+        }
+        {
+            let request = request.clone();
+            disconnect.connect_clicked(move |_| request(Some(json!({"action": "disconnect"}))));
+        }
+        {
+            let request = request.clone();
+            reset.connect_clicked(move |_| request(None));
+        }
+        let started = Cell::new(false);
+        move |value| {
+            let visible = value["manage_account"] == true;
+            let configured = value["configured"] == true;
+            panel.set_visible(visible);
+            if visible && !configured {
+                status.set_text("На Hub не настроен загрузчик RuTracker.");
+                panel.set_sensitive(false);
+            } else if visible && !started.replace(true) {
+                panel.set_sensitive(true);
+                request(None);
+            }
+        }
+    }
+
     fn torrent_settings(self: &Rc<Self>, page: &gtk::Box) {
         let options = group(page, "RuTracker");
         let status = label("Получаем настройки аккаунта…", "muted");
         status.set_wrap(true);
         options.append(&status);
+        let account = self.torrent_account(&options);
         let switches = Rc::new(RefCell::new(Vec::<(&str, gtk::Switch)>::new()));
         let loading = Rc::new(Cell::new(false));
         for (key, title, explanation) in [
@@ -1951,6 +2126,7 @@ impl Ui {
             move |value: &Value| {
                 loading.set(true);
                 let available = value["configured"] == true;
+                account(value);
                 for (key, widget) in &controls {
                     if let Some(widget) = widget.upgrade() {
                         widget.set_active(value[*key] == true);
@@ -1970,8 +2146,9 @@ impl Ui {
                 }
                 loading.set(false);
                 if let Some(status) = status.upgrade() {
-                    status.set_text(if available { "" } else { "RuTracker недоступен на сервере." });
-                    status.set_visible(!available);
+                    let show_status = !available && value["manage_account"] != true;
+                    status.set_text(if show_status { "На Hub не настроен загрузчик RuTracker." } else { "" });
+                    status.set_visible(show_status);
                 }
             }
         });

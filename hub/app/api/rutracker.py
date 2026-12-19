@@ -16,13 +16,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import TorrentProgressOut, TorrentSourceOut
-from app.auth import current_user
+from app.auth import admin_user, current_user
 from app.catalog.cache import cache_get, cache_set
 from app.config import get_settings
 from app.db import get_session, session_scope
@@ -42,6 +42,7 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/downloads/rutracker", tags=["downloads"])
 JOB_KIND = "rutracker_track"
 RELEASE_JOB_KIND = "rutracker_release"
+account_lock = asyncio.Lock()
 
 
 class CatalogIn(BaseModel):
@@ -104,6 +105,14 @@ class TorrentPreferencesPatch(BaseModel):
     seeding: bool | None = None
     seed_upload_kib: int | None = Field(default=None, ge=16, le=20480)
     seed_storage_gib: int | None = Field(default=None, ge=1, le=128)
+
+
+class AccountIn(BaseModel):
+    action: Literal["login", "reauth", "answer", "refresh", "disconnect"]
+    username: str = Field(default="", max_length=128)
+    password: SecretStr = Field(default=SecretStr(""), max_length=512)
+    challenge: str = Field(default="", max_length=2048)
+    answer: str = Field(default="", max_length=128)
 
 
 def preferences(user: User) -> TorrentPreferences:
@@ -172,7 +181,8 @@ async def run_worker(operation: str, payload: dict, stage: Path | None = None, p
         process.stdin.write(json.dumps(payload, ensure_ascii=False).encode() + b"\n")
         await process.stdin.drain()
         process.stdin.close()
-        async with asyncio.timeout(420 if operation in {"automatic", "release_download", "restore_seeds"} else 290):
+        timeout = {"account": 100, "automatic": 420, "release_download": 420, "restore_seeds": 420}
+        async with asyncio.timeout(timeout.get(operation, 290)):
             while True:
                 try:
                     line = await asyncio.wait_for(process.stdout.readline(), 2)
@@ -224,7 +234,43 @@ async def status(user: User = Depends(current_user)):
 
 @router.get("/settings")
 async def get_preferences(user: User = Depends(current_user)):
-    return {**preferences(user).model_dump(), "configured": configured() is not None}
+    return settings_out(user)
+
+
+def settings_out(user: User):
+    return {**preferences(user).model_dump(), "configured": configured() is not None,
+            "manage_account": user.is_admin}
+
+
+@router.get("/account")
+async def account_status(user: User = Depends(admin_user)):
+    return await lookup("account", {"action": "status"})
+
+
+@router.post("/account")
+async def change_account(request: Request, user: User = Depends(admin_user)):
+    try:
+        body = AccountIn.model_validate(await request.json())
+    except ValueError:
+        raise HTTPException(400, "Проверьте данные для входа в RuTracker.") from None
+    data = {"action": body.action}
+    if body.action == "login":
+        if not body.username.strip() or not body.password.get_secret_value():
+            raise HTTPException(400, "Введите логин и пароль RuTracker.")
+        data.update(username=body.username.strip(), password=body.password.get_secret_value())
+    elif body.action in {"answer", "refresh"}:
+        if body.action == "answer" and not body.answer.strip():
+            raise HTTPException(400, "Введите код с картинки.")
+        challenge = selected(user, "account", body.challenge)
+        data.update(challenge_id=challenge["id"], credential_id=challenge.get("credential_id"),
+                    answer=body.answer.strip())
+    async with account_lock:
+        result = await lookup("account", data)
+    if result["status"] == "captcha":
+        challenge = {"id": result["challenge_id"], "credential_id": result.get("credential_id")}
+        return {"status": "captcha", "challenge": signed(user, "account", challenge),
+                "captcha_image": result["captcha_image"]}
+    return result
 
 
 @router.post("/settings")
@@ -236,7 +282,7 @@ async def change_preferences(body: TorrentPreferencesPatch, user: User = Depends
     await s.commit()
     if not values["enabled"] or not values["seeding"]:
         await torrent_seeding.stop(user.id)
-    return {**values, "configured": configured() is not None}
+    return settings_out(row)
 
 
 @router.get("/seeding")

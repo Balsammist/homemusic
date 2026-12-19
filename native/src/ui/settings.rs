@@ -1889,6 +1889,8 @@ impl Ui {
         let actions = hbox(8);
         let submit = button("Войти", None, "tonal");
         let refresh = button("Обновить статус", None, "tonal");
+        refresh.set_widget_name("torrent-account-refresh");
+        status.set_widget_name("torrent-account-status");
         let disconnect = button("Отключить аккаунт", None, "tonal");
         let reset = button("Начать заново", None, "tonal");
         actions.append(&submit);
@@ -1923,7 +1925,7 @@ impl Ui {
                 let needs_code = mode == "captcha";
                 fields.set_visible(mode == "disconnected");
                 challenge_fields.set_visible(needs_code);
-                submit.set_visible(!mode.is_empty());
+                submit.set_visible(matches!(mode, "connected" | "expired" | "disconnected" | "captcha"));
                 disconnect.set_visible(matches!(mode, "connected" | "expired"));
                 reset.set_visible(needs_code);
                 refresh.set_label(if needs_code { "Обновить картинку" } else { "Обновить статус" });
@@ -1946,6 +1948,7 @@ impl Ui {
                     "disconnected" => "Вход не выполнен.".into(),
                     "captcha" if image.is_some() => "Введите код с картинки RuTracker.".into(),
                     "captcha" => "Не удалось показать картинку. Обновите её.".into(),
+                    "unavailable" | "unconfigured" => text(value, "message"),
                     _ => "Проверьте подключение к RuTracker.".into(),
                 };
                 status.set_text(&caption);
@@ -1973,7 +1976,7 @@ impl Ui {
                     return;
                 }
                 panel.set_sensitive(false);
-                status.set_text("Ждём ответ RuTracker…");
+                status.set_text("Проверяем подключение RuTracker…");
                 let state = state.clone();
                 let render = render.clone();
                 glib::spawn_future_local(async move {
@@ -2029,12 +2032,12 @@ impl Ui {
             let visible = value["manage_account"] == true;
             let configured = value["configured"] == true;
             panel.set_visible(visible);
-            if visible && !configured {
-                status.set_text("На Hub не настроен загрузчик RuTracker.");
-                panel.set_sensitive(false);
-            } else if visible && !started.replace(true) {
-                panel.set_sensitive(true);
-                request(None);
+            if visible && !started.replace(true) {
+                if configured {
+                    request(None);
+                } else {
+                    status.set_text("На этом сервере HomeMusic не настроен загрузчик RuTracker.");
+                }
             }
         }
     }
@@ -2130,7 +2133,7 @@ impl Ui {
                 for (key, widget) in &controls {
                     if let Some(widget) = widget.upgrade() {
                         widget.set_active(value[*key] == true);
-                        widget.set_sensitive(available && (*key == "enabled" || value["enabled"] == true));
+                        widget.set_sensitive(value[*key].is_boolean());
                     }
                 }
                 if let Some(restore) = restore.upgrade() {
@@ -2139,7 +2142,7 @@ impl Ui {
                 if let (Some(rate), Some(storage), Some(save)) = (limits.0.upgrade(), limits.1.upgrade(), limits.2.upgrade()) {
                     rate.set_value(value["seed_upload_kib"].as_f64().unwrap_or(256.));
                     storage.set_value(value["seed_storage_gib"].as_f64().unwrap_or(4.));
-                    let enabled = available && value["enabled"] == true;
+                    let enabled = value["enabled"].is_boolean();
                     rate.set_sensitive(enabled);
                     storage.set_sensitive(enabled);
                     save.set_sensitive(enabled);

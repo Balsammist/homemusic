@@ -244,7 +244,12 @@ def settings_out(user: User):
 
 @router.get("/account")
 async def account_status(user: User = Depends(admin_user)):
-    return await lookup("account", {"action": "status"})
+    if not configured():
+        return {"status": "unconfigured", "message": "На этом сервере HomeMusic не настроен загрузчик RuTracker."}
+    try:
+        return await run_worker("account", {"action": "status"})
+    except LookupFailed as exc:
+        return {"status": "unavailable", "message": str(exc)}
 
 
 @router.post("/account")

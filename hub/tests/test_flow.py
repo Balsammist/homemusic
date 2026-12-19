@@ -220,9 +220,13 @@ async def test_rutracker_account_requires_admin_and_binds_captcha(env, tmp_path,
     worker = tmp_path / "account_worker.py"
     worker.write_text(r'''
 import json, sys
+from pathlib import Path
 body = json.loads(sys.stdin.readline())
 assert sys.argv[1] == "account"
 action = body["action"]
+if action == "status" and Path(__file__).with_suffix(".offline").exists():
+    print(json.dumps({"event": "error", "message": "Marauder временно недоступен."}))
+    sys.exit(1)
 if action in {"login", "reauth"}:
     if action == "login":
         assert body["password"] == "fixture-password"
@@ -238,14 +242,25 @@ else:
     result = {"status": "disconnected", "username": None}
 print(json.dumps({"event": "done", "result": result}))
 ''')
-    monkeypatch.setattr(get_settings(), "rutracker_worker", worker)
+    monkeypatch.setattr(get_settings(), "rutracker_worker", None)
     client = env["client"]
     path = "/api/downloads/rutracker/account"
     login = {"action": "login", "username": "listener", "password": "fixture-password"}
     assert (await client.post("/api/auth/login", json={"username": "listener", "password": "fixture"})).status_code == 200
     assert (await client.post(path, json=login)).status_code == 403
     assert (await client.post("/api/auth/login", json={"username": "admin", "password": "adminpw"})).status_code == 200
+    assert (await client.get(path)).json()["status"] == "unconfigured"
+    prefs = "/api/downloads/rutracker/settings"
+    assert (await client.post(prefs, json={"flac": False})).json()["flac"] is False
+    monkeypatch.setattr(get_settings(), "rutracker_worker", worker)
+    marker = worker.with_suffix(".offline")
+    marker.touch()
+    assert (await client.get(path)).json() == {
+        "status": "unavailable", "message": "Marauder временно недоступен.",
+    }
+    marker.unlink()
     assert (await client.get(path)).json()["status"] == "disconnected"
+    assert (await client.get(prefs)).json()["flac"] is False
     response = await client.post(path, json=login)
     assert response.status_code == 200
     assert "fixture-password" not in response.text

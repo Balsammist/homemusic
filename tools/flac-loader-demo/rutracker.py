@@ -255,6 +255,15 @@ class Marauder:
                 if detail == "captcha_incorrect":
                     raise ValueError("Код не подошёл. Обновите картинку и попробуйте снова.") from exc
                 if isinstance(detail, str):
+                    if "tracker returned HTTP 403" in detail:
+                        raise ValueError("RuTracker заблокировал запрос сервера до проверки пароля (HTTP 403).") from exc
+                    if "tracker returned HTTP 429" in detail:
+                        raise ValueError("RuTracker ограничил частоту запросов (HTTP 429). Повторите вход позже.") from exc
+                    if re.search(r"tracker returned HTTP 5\d\d", detail):
+                        raise ValueError("RuTracker вернул ошибку сайта до проверки входа. Повторите позже.") from exc
+                    if detail.startswith(("interactive begin: parse challenge:", "interactive begin: fetch captcha:",
+                                          "interactive complete: parse challenge:", "interactive complete: fetch captcha:")):
+                        raise ValueError("Marauder не смог обработать капчу RuTracker. Пароль не подтверждён и не отклонён.") from exc
                     if detail.startswith("this account has no stored password"):
                         raise ValueError("В Marauder нет сохранённого пароля. Отключите аккаунт и войдите снова.") from exc
                     if detail.startswith("the tracker did not respond in time"):
@@ -262,7 +271,7 @@ class Marauder:
                     if detail.startswith(("the tracker could not be reached", "the Cloudflare solver did not answer",
                                           "blocked by Cloudflare", "no Cloudflare solver is configured")):
                         raise ValueError("Marauder не смог открыть RuTracker. Проверьте подключение на сервере.") from exc
-                raise ValueError("RuTracker не подтвердил вход. Проверьте данные и повторите попытку.") from exc
+                raise ValueError("Marauder не смог подтвердить вход в RuTracker. Причина отказа не определена.") from exc
             raise ValueError("Marauder не смог обновить подключение RuTracker.") from exc
         except (URLError, TimeoutError) as exc:
             raise ValueError("Marauder недоступен или не ответил вовремя.") from exc

@@ -197,6 +197,7 @@ class Settings(BaseSettings):
     outbound_proxy: str = ""
     outbound_proxy_hosts: str = ""
     rutracker_worker: Path | None = None
+    rutracker_python: Path = Path("/usr/bin/python3")
 
     # set by tests to skip background workers / scheduled tasks
     disable_background: bool = False

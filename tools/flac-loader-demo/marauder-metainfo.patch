@@ -1,0 +1,81 @@
+diff --git a/backend/internal/api/handlers/rutracker_metainfo.go b/backend/internal/api/handlers/rutracker_metainfo.go
+new file mode 100644
+index 0000000..00cc09e
+--- /dev/null
++++ b/backend/internal/api/handlers/rutracker_metainfo.go
+@@ -0,0 +1,54 @@
++package handlers
++
++import (
++	"net/http"
++	"strconv"
++	"strings"
++
++	"github.com/artyomsv/marauder/backend/internal/domain"
++	"github.com/artyomsv/marauder/backend/internal/plugins/registry"
++	"github.com/artyomsv/marauder/backend/internal/problem"
++	"github.com/go-chi/chi/v5"
++)
++
++// RutrackerMetainfo returns a topic's metadata using the caller's tracker account.
++func (h *Trackers) RutrackerMetainfo(w http.ResponseWriter, r *http.Request) {
++	uid, perr := currentUserID(r)
++	if perr != nil {
++		problem.Write(w, r, h.BaseURL, perr)
++		return
++	}
++	id, err := strconv.ParseUint(chi.URLParam(r, "id"), 10, 64)
++	if err != nil || id == 0 {
++		problem.Write(w, r, h.BaseURL, problem.ErrBadRequest("invalid RuTracker topic ID"))
++		return
++	}
++	tracker := registry.GetTracker("rutracker")
++	if tracker == nil {
++		problem.Write(w, r, h.BaseURL, problem.ErrNotFound("RuTracker plugin unavailable"))
++		return
++	}
++	ctx, cancel := slowOperation(w, r, slowOperationBudget)
++	defer cancel()
++	creds, _, _ := warmCredentials(ctx, h.Creds, h.Master, uid, tracker)
++	if creds == nil {
++		problem.Write(w, r, h.BaseURL, problem.ErrUnprocessable("RuTracker account is not connected"))
++		return
++	}
++	topic := &domain.Topic{URL: "https://rutracker.org/forum/viewtopic.php?t=" + strconv.FormatUint(id, 10)}
++	payload, err := tracker.Download(ctx, topic, nil, creds)
++	if err != nil || payload == nil {
++		problem.Write(w, r, h.BaseURL, problem.ErrBadGateway("RuTracker metainfo unavailable"))
++		return
++	}
++	if len(payload.TorrentFile) > 0 {
++		w.Header().Set("Content-Type", "application/x-bittorrent")
++		w.Write(payload.TorrentFile)
++		return
++	}
++	if strings.HasPrefix(payload.MagnetURI, "magnet:?") {
++		writeJSON(w, http.StatusOK, map[string]string{"magnet": payload.MagnetURI})
++		return
++	}
++	problem.Write(w, r, h.BaseURL, problem.ErrBadGateway("invalid RuTracker metainfo"))
++}
+diff --git a/backend/internal/api/router.go b/backend/internal/api/router.go
+index a7233b9..b8eef1b 100644
+--- a/backend/internal/api/router.go
++++ b/backend/internal/api/router.go
+@@ -191,0 +192 @@ func NewRouter(d Deps) http.Handler {
++			r.Get("/trackers/rutracker/metainfo/{id}", trackersH.RutrackerMetainfo)
+diff --git a/backend/internal/db/migrations/0001_initial_schema.sql b/backend/internal/db/migrations/0001_initial_schema.sql
+index 98e408a..36bac5f 100644
+--- a/backend/internal/db/migrations/0001_initial_schema.sql
++++ b/backend/internal/db/migrations/0001_initial_schema.sql
+@@ -5 +5 @@
+-CREATE EXTENSION IF NOT EXISTS "pgcrypto";
++-- gen_random_uuid() is built in on the PostgreSQL 18 runtime used by HomeMusic.
+diff --git a/backend/internal/plugins/captchalogin/engine.go b/backend/internal/plugins/captchalogin/engine.go
+index e797e8e..0c5d861 100644
+--- a/backend/internal/plugins/captchalogin/engine.go
++++ b/backend/internal/plugins/captchalogin/engine.go
+@@ -82,0 +83,3 @@ func (e *Engine) post(ctx context.Context, sess *forumcommon.Session, form url.V
++	if resp.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("tracker returned HTTP %d", resp.StatusCode)
++	}

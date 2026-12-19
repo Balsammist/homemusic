@@ -84,7 +84,7 @@ async def supervise(user_id: int, worker: Path):
         process = None
         try:
             process = await asyncio.create_subprocess_exec(
-                "/usr/bin/python3", "-B", str(worker), str(seed_dir(user_id)),
+                str(get_settings().rutracker_python), "-B", str(worker), str(seed_dir(user_id)),
                 str(get_settings().db_path), str(user_id),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             )

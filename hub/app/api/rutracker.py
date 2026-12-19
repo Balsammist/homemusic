@@ -139,7 +139,7 @@ class Cancelled(Exception):
 def configured() -> Path | None:
     settings = get_settings()
     path = settings.rutracker_worker
-    return path if path and path.is_file() and settings.hub_secret_key else None
+    return path if path and path.is_file() and settings.rutracker_python.is_file() and settings.hub_secret_key else None
 
 
 def signed(user: User, kind: str, payload: dict) -> str:
@@ -169,7 +169,7 @@ async def run_worker(operation: str, payload: dict, stage: Path | None = None, p
     worker = configured()
     if not worker:
         raise LookupFailed("Загрузка с RuTracker не настроена в Hub.")
-    args = ["/usr/bin/python3", "-B", str(worker), operation]
+    args = [str(get_settings().rutracker_python), "-B", str(worker), operation]
     if stage is not None:
         args.append(str(stage / "results"))
     process = await asyncio.create_subprocess_exec(

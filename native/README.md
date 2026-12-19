@@ -18,12 +18,22 @@ Build requirements include Rust, a C linker, `pkg-config`, GTK 4.16+, Pango 1.56
 On the machine running the native Hub, set `RUTRACKER_WORKER` to the absolute path to
 `tools/flac-loader-demo/hub_worker.py` and keep `HUB_SECRET_KEY` set. The worker uses
 `/usr/bin/python3` with libtorrent, plus ffmpeg, curl and iproute2. It expects a running
-Marauder service. Set `MARAUDER_URL` and `MARAUDER_AUTH_FILE` in the Hub environment
-if the desktop defaults do not apply. See the options in `.env.example`.
+Marauder service. Both can run on the same machine using loopback. Set `MARAUDER_URL`
+and `MARAUDER_AUTH_FILE` in the Hub environment. If libtorrent is installed in a
+virtual environment, set `RUTRACKER_PYTHON` to that environment's Python executable.
+See the options in `.env.example`.
 The Compose Hub image also includes the worker at
 `/opt/homemusic/rutracker/hub_worker.py` and its runtime libraries. Enable it by setting
 `RUTRACKER_WORKER` in the Hub's environment and configuring access to your Marauder
 service. For transfers, the worker's network must support the direct IPv4 route.
+
+For a local build of Marauder, use upstream revision
+`9815a28345dbb80e81c7979675f7d11f3b013024` and apply
+`tools/flac-loader-demo/marauder-metainfo.patch` from that checkout's root with
+`git apply --unidiff-zero /path/to/homemusic/tools/flac-loader-demo/marauder-metainfo.patch`.
+Build `./cmd/server` from Marauder's `backend` directory and run it on
+`127.0.0.1:34081` with its own PostgreSQL 18 database. The patch adds the authenticated
+metainfo route used by HomeMusic. HomeMusic's own SQLite database stays separate.
 
 In HomeMusic, open **Settings → Downloads → RuTracker** as an administrator. Sign in
 with the RuTracker login and password and enter the code if the tracker asks for one.

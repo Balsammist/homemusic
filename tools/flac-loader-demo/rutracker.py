@@ -280,6 +280,8 @@ class Marauder:
         body = json.loads(self.get("trackers/search", q=query, trackers="rutracker")[0])
         if body.get("errors"):
             code = body["errors"][0]["code"]
+            if code == "no_credentials":
+                raise ValueError("Войдите в RuTracker в настройках загрузок HomeMusic.")
             if code in {"login_failed", "session_expired"}:
                 raise ValueError("RuTracker отклонил вход. Обновите сессию в настройках RuTracker.")
             raise ValueError(f"RuTracker не ответил на поиск ({code}).")

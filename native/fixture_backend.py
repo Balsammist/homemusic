@@ -115,7 +115,8 @@ class Fixture:
                     self.torrent_settings.update(body)
                 return 200, dict(self.torrent_settings)
         if path == '/api/downloads/rutracker/status':
-            return 200, {'enabled': self.torrent_settings['enabled'] and self.torrent_settings['flac']}
+            ready = self.torrent_settings['configured'] and self.torrent_settings['enabled']
+            return 200, {'enabled': ready and self.torrent_settings['flac'], 'mp3': ready and self.torrent_settings['mp3']}
         if path == '/api/downloads/rutracker/seeding':
             enabled = self.torrent_settings['seeding']
             return 200, {'enabled': enabled, 'size_bytes': 9850000, 'limit_bytes': 4*1024**3, 'torrents': [

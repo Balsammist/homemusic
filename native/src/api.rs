@@ -147,6 +147,9 @@ impl Api {
     pub fn get(&self, path: &str) -> Result<Value, String> {
         self.get_with_timeout(path, Duration::from_secs(100))
     }
+    pub fn rutracker_availability(&self) -> Result<Value, String> {
+        self.get_with_timeout("/api/downloads/rutracker/status", Duration::from_secs(24))
+    }
     pub fn get_with_timeout(&self, path: &str, timeout: Duration) -> Result<Value, String> {
         let mut r = self
             .agent

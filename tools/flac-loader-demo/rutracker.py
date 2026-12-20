@@ -185,7 +185,7 @@ class Marauder:
                 self.token = self.refresh = None
 
     def account(self, action, body):
-        def mutate(endpoint, data=None, method="POST"):
+        def mutate(endpoint, data=None, method="POST", timeout=80):
             if not self.token:
                 self.authenticate()
             headers = {"Authorization": "Bearer " + self.token}
@@ -193,7 +193,7 @@ class Marauder:
                 headers["Content-Type"] = "application/json"
                 data = json.dumps(data).encode()
             with self.http.open(Request(API + endpoint, data=data, headers=headers,
-                                        method=method), timeout=80) as response:
+                                        method=method), timeout=timeout) as response:
                 if method != "DELETE":
                     raw = response.read(MAX_HTTP + 1)
                     if len(raw) > MAX_HTTP:
@@ -212,6 +212,12 @@ class Marauder:
             credential_id = body.get("credential_id")
             if action == "status":
                 return view(credential())
+            if action == "verify":
+                row = credential()
+                if not row or row["session_expired"]:
+                    return {"available": False}
+                result = mutate(f"credentials/{row['id']}/test", {}, timeout=10)
+                return {"available": result.get("verified") is True}
             if action == "disconnect":
                 row = credential()
                 if row:

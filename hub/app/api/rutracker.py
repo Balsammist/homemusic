@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import TorrentProgressOut, TorrentSourceOut
 from app.auth import admin_user, current_user
-from app.catalog.cache import cache_get, cache_set
+from app.catalog.cache import cache_delete, cache_get, cache_set
 from app.config import get_settings
 from app.db import get_session, session_scope
 from app.jobs.downloads import after_import, import_downloaded, meta_from_catalog, update_item
@@ -43,6 +43,7 @@ router = APIRouter(prefix="/api/downloads/rutracker", tags=["downloads"])
 JOB_KIND = "rutracker_track"
 RELEASE_JOB_KIND = "rutracker_release"
 account_lock = asyncio.Lock()
+AVAILABILITY_KEY = "rutracker:availability"
 
 
 class CatalogIn(BaseModel):
@@ -181,7 +182,7 @@ async def run_worker(operation: str, payload: dict, stage: Path | None = None, p
         process.stdin.write(json.dumps(payload, ensure_ascii=False).encode() + b"\n")
         await process.stdin.drain()
         process.stdin.close()
-        timeout = {"account": 100, "automatic": 420, "release_download": 420, "restore_seeds": 420}
+        timeout = {"account": 100, "availability": 19, "automatic": 420, "release_download": 420, "restore_seeds": 420}
         async with asyncio.timeout(timeout.get(operation, 290)):
             while True:
                 try:
@@ -229,7 +230,21 @@ async def lookup(operation, payload):
 @router.get("/status")
 async def status(user: User = Depends(current_user)):
     options = preferences(user)
-    return {"enabled": configured() is not None and options.enabled and options.flac}
+    available = False
+    if configured() and options.enabled and (options.flac or options.mp3):
+        # All Hub users share the same tracker account and transfer route.
+        # Probe once for overlapping UI requests and invalidate on account changes.
+        async with account_lock:
+            cached = await cache_get(AVAILABILITY_KEY)
+            if cached is None:
+                try:
+                    available = (await run_worker("availability", {})).get("available") is True
+                except (LookupFailed, OSError, ValueError):
+                    available = False
+                await cache_set(AVAILABILITY_KEY, available, 180 if available else 30)
+            else:
+                available = cached is True
+    return {"enabled": available and options.flac, "mp3": available and options.mp3}
 
 
 @router.get("/settings")
@@ -271,6 +286,8 @@ async def change_account(request: Request, user: User = Depends(admin_user)):
                     answer=body.answer.strip())
     async with account_lock:
         result = await lookup("account", data)
+        if result["status"] in {"connected", "disconnected"}:
+            await cache_delete(AVAILABILITY_KEY)
     if result["status"] == "captcha":
         challenge = {"id": result["challenge_id"], "credential_id": result.get("credential_id")}
         return {"status": "captcha", "challenge": signed(user, "account", challenge),

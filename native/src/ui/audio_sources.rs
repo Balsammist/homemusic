@@ -560,6 +560,7 @@ impl Ui {
         );
 
         let flac_row = hbox(4);
+        flac_row.set_visible(false);
         let download_flac = gtk::Button::new();
         download_flac.set_hexpand(true);
         flac_row.append(&download_flac);
@@ -756,17 +757,21 @@ impl Ui {
         let u = Rc::downgrade(self);
         let action = flac_row.downgrade();
         page.connect_map(move |_| {
-            on_map(None);
             let Some(u) = u.upgrade() else { return };
+            if let Some(action) = action.upgrade() { action.set_visible(false); }
             let api = u.api.clone();
             let (send, receive) = async_channel::bounded(1);
-            if u.net.run(move || {
-                let _ = send.send_blocking(api.get_with_timeout("/api/downloads/rutracker/status", Duration::from_secs(5)));
+            if details::reader_workers().run(move || {
+                let _ = send.send_blocking(api.rutracker_availability());
             }) {
                 let action = action.clone();
+                let on_map = on_map.clone();
                 glib::spawn_future_local(async move {
-                    if let (Ok(Ok(value)), Some(action)) = (receive.recv().await, action.upgrade()) {
-                        action.set_visible(value["enabled"] != false);
+                    if let (Ok(Ok(value)), Some(action)) = (receive.recv().await, action.upgrade())
+                        && value["enabled"] == true
+                    {
+                        action.set_visible(true);
+                        on_map(None);
                     }
                 });
             }

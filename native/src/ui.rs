@@ -718,6 +718,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     tools.append(&album_download);
     let rutracker_find = button("FLAC с RuTracker", Some("system-search-symbolic"), "tonal");
     rutracker_find.set_widget_name("rutracker-open");
+    rutracker_find.set_visible(false);
     tools.append(&rutracker_find);
     tools.append(&create);
     let tools_scroll = gtk::ScrolledWindow::builder()
@@ -2639,7 +2640,7 @@ impl Ui {
         route.starts_with("/api/nd/albums/") || route.starts_with("/api/catalog/album/")
     }
 
-    fn configure_collection_actions(&self, route: &str) {
+    fn configure_collection_actions(self: &Rc<Self>, route: &str) {
         self.wave_options.set_visible(matches!(route, "wave" | "wave_preview"));
         let playlist = route.starts_with("/api/playlists/");
         let album = Self::is_album(route);
@@ -2667,7 +2668,26 @@ impl Ui {
         self.downloads_jobs.set_visible(downloaded || jobs);
         self.download_group.set_visible(jobs);
         self.downloads_jobs.set_label(if jobs { "Скачанное" } else { "Задачи загрузки" });
-        self.rutracker_find.set_visible(jobs || downloaded);
+        self.rutracker_find.set_visible(false);
+        if jobs || downloaded {
+            let api = self.api.clone();
+            let (send, receive) = async_channel::bounded(1);
+            if details::reader_workers().run(move || {
+                let _ = send.send_blocking(api.rutracker_availability());
+            }) {
+                let ui = Rc::downgrade(self);
+                let page = if jobs { "download_jobs" } else { "downloads" };
+                glib::spawn_future_local(async move {
+                    if let Ok(Ok(value)) = receive.recv().await
+                        && value["enabled"] == true
+                        && let Some(ui) = ui.upgrade()
+                        && ui.page.borrow().as_str() == page
+                    {
+                        ui.rutracker_find.set_visible(true);
+                    }
+                });
+            }
+        }
         self.playlist_create.set_visible(index);
         self.sort.set_visible(Self::list_sort_section(route).is_some() || route.starts_with("search:"));
         self.update_collection_header(route, false);

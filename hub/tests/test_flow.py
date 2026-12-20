@@ -289,7 +289,9 @@ operation = sys.argv[1]
 body = json.loads(sys.stdin.readline())
 recording = dict(title="Fixture song", artist="Fixture artist", album="Fixture album",
                  catalog_id="123", source="iTunes", seconds=4, disc=1, track=1)
-if operation == "catalog":
+if operation == "availability":
+    result = {"available": True}
+elif operation == "catalog":
     recording["catalog_id"] = "321" if body["query"] == "ambiguous" else "123"
     result = {"recordings": [{"label": recording["title"], "recording": recording}]}
 elif operation in ("preview", "release_preview"):
@@ -349,7 +351,7 @@ print(json.dumps({"event":"done", "result":result}), flush=True)
 ''')
     monkeypatch.setattr(get_settings(), "rutracker_worker", worker)
     client = env["client"]
-    assert (await client.get("/api/downloads/rutracker/status")).json() == {"enabled": True}
+    assert (await client.get("/api/downloads/rutracker/status")).json() == {"enabled": True, "mp3": True}
 
     async def selections(query):
         found = await client.post("/api/downloads/rutracker/catalog", json={"query": query})

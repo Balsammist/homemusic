@@ -1340,23 +1340,28 @@ impl Ui {
             }
         }
         let kind_box = kind.clone();
+        let api = self.api.clone();
+        let (send, receive) = async_channel::bounded(1);
+        if details::reader_workers().run(move || {
+            let _ = send.send_blocking(api.rutracker_availability());
+        }) {
+            glib::spawn_future_local(async move {
+                if let Ok(Ok(value)) = receive.recv().await {
+                    if value["enabled"] == true { kind_box.widget.append(&kind_box.flac); }
+                    if value["mp3"] == true { kind_box.widget.append(&kind_box.mp3); }
+                }
+            });
+        }
         let preferred = default_provider.clone();
         let provider_radios = (providers_box.downgrade(), provider_group.downgrade());
         let api = self.api.clone();
         let (send, receive) = async_channel::bounded(1);
         if self.net.run(move || {
-            let options = api.get_with_timeout("/api/downloads/rutracker/settings", Duration::from_secs(5));
             let providers = api.get_with_timeout("/api/search/download-providers", Duration::from_secs(5));
-            let _ = send.send_blocking((options, providers));
+            let _ = send.send_blocking(providers);
         }) {
             glib::spawn_future_local(async move {
-                let Ok((options, providers)) = receive.recv().await else { return };
-                if let Ok(options) = options
-                    && options["configured"] == true && options["enabled"] == true {
-                    if options["flac"] == true { kind_box.widget.append(&kind_box.flac); }
-                    if options["mp3"] == true { kind_box.widget.append(&kind_box.mp3); }
-                }
-                if let Ok(providers) = providers {
+                if let Ok(Ok(providers)) = receive.recv().await {
                     for provider in providers.as_array().into_iter().flatten().filter_map(Value::as_str) {
                         preferred.append(provider, provider);
                         if !single && let (Some(list), Some(group)) = (provider_radios.0.upgrade(), provider_radios.1.upgrade()) {

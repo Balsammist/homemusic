@@ -18,7 +18,7 @@ from rutracker import (FlacSearch, Query, Recording, Release, album_title, audit
                        identity_receipt, matching_cue, norm, read_cue, release_candidates, title_parts,
                        version_detail)
 from torrent_transport import (MAX_AUDIO_BYTES, TransferStopped, boundary_bytes, fetch, fetch_files,
-                               selected_files)
+                               selected_files, torrent_library)
 
 
 MAX_RELEASE_TRACKS = 300
@@ -540,6 +540,12 @@ def keep_seed_if_enabled(folder, database, user_id, root, candidate, sidecar):
 
 
 def run(job, operation, body):
+    if operation == "availability":
+        if not job.api.account("verify", {})["available"]:
+            return {"available": False}
+        torrent_library()
+        job.route().verify()
+        return {"available": True}
     if operation == "account":
         return job.api.account(body["action"], body)
     if operation == "catalog":

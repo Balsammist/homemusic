@@ -199,22 +199,3 @@ async def library_candidates(user_id: int, policy: LanguagePolicy) -> list[Catal
             # This observation belongs to the exact library file. A catalog ref can resolve to another edition.
             tracks.append(track.model_copy(update={"ref": f"nd:{row.nd_song_id}", "source": "nd", "id": row.nd_song_id}))
     return tracks
-
-
-async def has_matching_catalog_evidence(user_id: int, policy: LanguagePolicy) -> bool:
-    async with session_scope() as s:
-        rows = await s.stream_scalars(select(VocalLanguageOverride).where(
-            VocalLanguageOverride.user_id == user_id,
-            VocalLanguageOverride.status != "unknown",
-        ))
-        async for row in rows:
-            if policy.accepts(manual_observation(VocalLabel(status=row.status, vocal_languages=row.languages))):
-                return True
-        candidates = await s.stream_scalars(select(CatalogCache).where(
-            CatalogCache.key.like(LYRICS_PREFIX + "dz:%"),
-        ))
-        async for row in candidates:
-            label = _cached_lyrics(row)
-            if label.status != "unknown" and policy.accepts(label):
-                return True
-    return False

@@ -1,3 +1,4 @@
+import { playSearchTrack } from '../lib/wave';
 import { useEffect, useRef, type ReactNode } from 'react';
 import type { Candidate } from '../api/types';
 import { fmtDate, fmtDuration, providerLabel } from '../lib/format';
@@ -48,7 +49,7 @@ function censorship(c: Candidate): { text: string; tone: 'good' | 'bad' } | null
  * search's files it is among) it can be listened to: ▷ plays the list from it on, and while the row is on screen
  * the Hub opens the file in the background (`watchOnScreen`), so the tap starts at once. ♥ downloads that very file
  * and stars it after the import, like ♥ on a catalog track. */
-export function CandidateRow({ c, action, queue }: { c: Candidate; action?: ReactNode; queue?: readonly Candidate[] }) {
+export function CandidateRow({ c, action, queue, fromSearch }: { c: Candidate; action?: ReactNode; queue?: readonly Candidate[]; fromSearch?: boolean }) {
   const ref = fileRef(c);
   const listenable = !!queue;
   const rowRef = useRef<HTMLDivElement>(null);
@@ -98,7 +99,7 @@ export function CandidateRow({ c, action, queue }: { c: Candidate; action?: Reac
         <div className="flex shrink-0 items-center self-center">
           <LikeButton refId={ref} title={c.title} className="w-10" />
           <span onPointerDown={() => touchTrack(ref)}>
-            <ListenButton track={{ ref, title: c.title }} onListen={() => listenFiles(queue, c)} />
+            <ListenButton track={{ ref, title: c.title }} onListen={() => fromSearch ? void playSearchTrack(fileTrack(c)) : listenFiles(queue, c)} />
           </span>
           <TrackMenuButton track={{ ...fileTrack(c), listen: fileTrack(c) }} className="w-8" />
         </div>

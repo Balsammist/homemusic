@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, errorMessage, isAbort, peekCache, withQuery } from '../api/client';
 import type { Candidate, LibTrackOut, ProviderSearchOut, SearchOut, SearchTracksOut, TrackOut } from '../api/types';
-import { ArtistBubble, ReleaseCard, TrackRow, listenTrack } from '../components/catalog';
+import { ArtistBubble, ReleaseCard, TrackRow } from '../components/catalog';
 import { TrackMenuButton } from '../components/TrackMenu';
 import { CandidateRow, fileRef } from '../components/candidate';
 import { Icon } from '../components/Icon';
@@ -12,8 +12,8 @@ import { startDownload } from '../lib/actions';
 import { useHubEvent } from '../lib/events';
 import { fmtDuration } from '../lib/format';
 import { useAsync, useDebounced, useRememberScrollX, type AsyncState } from '../lib/hooks';
-import { extendQueue, markQueued, useListen } from '../lib/listen';
-import { canPlay, canPlayAll, playList } from '../lib/player';
+import { markQueued, useListen } from '../lib/listen';
+import { playSearchTrack } from '../lib/wave';
 import { Link, navigate } from '../lib/router';
 import { MixCard } from './Mix';
 
@@ -272,11 +272,6 @@ function useMoreTracks(q: string, first: SearchOut | undefined) {
     return () => o.disconnect();
   }, [trigger, tracks]);
 
-  // the page's own player plays on through the tracks loaded after it started (the app's player keeps its queue)
-  useEffect(() => {
-    if (!canPlayAll()) extendQueue(tracks.map(listenTrack));
-  }, [tracks]);
-
   return { tracks, trigger, sentinel, loading: cur.loading, failed: cur.failed, loadMore };
 }
 
@@ -304,8 +299,11 @@ function CatalogResults({ q }: { q: string }) {
       {data.library.length > 0 && (
         <section aria-label="В библиотеке">
           <SectionTitle>В библиотеке</SectionTitle>
-          {data.library.slice(0, 5).map((t, _, shown) => (
-            <LibraryTrackRow key={t.id} t={t} onPlay={canPlay() && t.nd_song_id ? () => playList(shown, (x) => x.nd_song_id, t) : undefined} />
+          {data.library.slice(0, 5).map((t) => (
+            <LibraryTrackRow key={t.id} t={t} onPlay={t.nd_song_id ? () => void playSearchTrack({
+              ref: `nd:${t.nd_song_id}`, nd_song_id: t.nd_song_id, title: t.title, artist: t.artist,
+              album: t.album ?? undefined, duration_s: t.duration_s,
+            }) : undefined} />
           ))}
         </section>
       )}
@@ -340,7 +338,7 @@ function CatalogResults({ q }: { q: string }) {
           {more.tracks.map((t, i) => (
             <div key={t.ref}>
               {i === more.trigger && <div ref={more.sentinel} aria-hidden />}
-              <TrackRow track={t} showAlbum queue={more.tracks} />
+              <TrackRow track={t} showAlbum fromSearch />
             </div>
           ))}
           {more.loading && (
@@ -449,7 +447,7 @@ function FileResults({ res, skeleton, empty }: { res: AsyncState<ProviderSearchO
           const key = `${c.provider}:${c.provider_id}`;
           return (
             <li key={key}>
-              <CandidateRow c={c} queue={data.candidates} action={<FileAction c={c} st={queued[key]} onDownload={() => download(c)} />} />
+              <CandidateRow c={c} queue={data.candidates} fromSearch action={<FileAction c={c} st={queued[key]} onDownload={() => download(c)} />} />
             </li>
           );
         })}

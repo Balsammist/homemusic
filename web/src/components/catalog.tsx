@@ -1,3 +1,4 @@
+import { playSearchTrack } from '../lib/wave';
 import { useEffect, useRef, useState } from 'react';
 import type { AlbumOut, CatalogArtist, TrackOut } from '../api/types';
 import { fmtDuration, recordTypeLabel, yearOf } from '../lib/format';
@@ -98,6 +99,7 @@ export function TrackRow({
   showAlbum = false,
   link = true,
   onPlay,
+  fromSearch = false,
   queue,
   menuExtra,
 }: {
@@ -108,6 +110,7 @@ export function TrackRow({
   link?: boolean;
   /** Plays with context in the app's player (the rest of the album or list); by default the track alone. */
   onPlay?: () => void;
+  fromSearch?: boolean;
   /** The list this row is in: the page player plays on through it. */
   queue?: readonly TrackOut[];
   /** More actions of the row's ⋯ menu (a playlist's «Убрать из плейлиста»). */
@@ -128,12 +131,12 @@ export function TrackRow({
     setBusy(false);
   };
   const all = canPlayAll();
-  const listenHere = all
+  const listenHere = fromSearch ? () => void playSearchTrack(listenTrack(track)) : all
     ? () => playTracks(queue?.includes(track) ? queue : [track], track)
     : () => listen(listenTrack(track), queue?.map(listenTrack));
   const songId = track.owned && canPlay() ? track.nd_song_id : null;
   // owned: the app's player; in a browser there is none, so the page plays the library file
-  const play = all ? listenHere : songId ? (onPlay ?? (() => playSongs([songId]))) : track.owned && !canPlay() ? listenHere : undefined;
+  const play = fromSearch || all ? listenHere : songId ? (onPlay ?? (() => playSongs([songId]))) : track.owned && !canPlay() ? listenHere : undefined;
   const rowPlays = STANDALONE && (!track.owned || (!(link && track.album_ref) && !!play));
   const playLabel = playing ? `Пауза «${track.title}»` : `Слушать «${track.title}»`;
   const sub = [track.artists?.length ? track.artists.join(', ') : track.artist, showAlbum ? track.album_title : null].filter(Boolean).join(' · ');

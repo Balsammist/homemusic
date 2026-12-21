@@ -59,7 +59,7 @@ export function WavePresetControls({ language, disabled, exhausted, origin }: {
   const [values, setValues] = useState<WaveTuning>({});
   const [genres, setGenres] = useState('');
   const [languages, setLanguages] = useState('');
-  const [languageFlags, setLanguageFlags] = useState({ allow_mixed: false, allow_instrumental: false, allow_unknown: false });
+  const [languageFlags, setLanguageFlags] = useState({ allow_mixed: false, allow_instrumental: false });
   const [busy, setBusy] = useState(false);
   const current = useListen((s) => s.track);
   const selected = presets.find((p) => p.id === selectedId);
@@ -129,8 +129,7 @@ export function WavePresetControls({ language, disabled, exhausted, origin }: {
               setGenres(next?.options.tuning?.genres?.join(', ') ?? '');
               const policy = next?.options.language_policy;
               setLanguages(policy?.mode === 'strict' ? policy.languages?.join(', ') ?? '' : '');
-              setLanguageFlags({ allow_mixed: !!policy?.allow_mixed, allow_instrumental: !!policy?.allow_instrumental,
-                allow_unknown: !!policy?.allow_unknown });
+              setLanguageFlags({ allow_mixed: !!policy?.allow_mixed, allow_instrumental: !!policy?.allow_instrumental });
               language.setLanguage(languageChoice(next?.options.language_policy ?? null));
             }}>
             <option value="">Выбрать пресет</option>
@@ -167,8 +166,7 @@ export function WavePresetControls({ language, disabled, exhausted, origin }: {
             <label className="grid gap-1">Коды языков вокала
               <input className="input" placeholder="ru, en" value={languages} onChange={(e) => setLanguages(e.target.value)} />
             </label>
-            {([['allow_mixed', 'Смешанный вокал'], ['allow_instrumental', 'Инструментальные'],
-              ['allow_unknown', 'Язык неизвестен']] as const).map(([field, caption]) =>
+            {([['allow_mixed', 'Смешанный вокал'], ['allow_instrumental', 'Инструментальные']] as const).map(([field, caption]) =>
               <label key={field}><input type="checkbox" checked={languageFlags[field]}
                 onChange={(e) => setLanguageFlags((old) => ({ ...old, [field]: e.target.checked }))} /> {caption}</label>)}
           </div>
@@ -201,11 +199,11 @@ function splitTags(value: string) {
 
 /** «Моя волна» in the catalog, next to «Микс дня»: a tap starts the user's own endless stream. */
 export function WaveCard() {
-  const { title, starting, languagePolicy, deficit } = useWave();
+  const { title, starting, languagePolicy, personalLanguage, deficit } = useWave();
   const playing = useListen((s) => !!s.track && s.context.startsWith('wave:'));
   const { path } = useRoute();
   const on = playing && title === 'Моя волна';
-  const language = useWaveLanguage(on ? languagePolicy : null);
+  const language = useWaveLanguage(on ? languagePolicy : personalLanguage);
   if (!canWave()) return null;
   const busy = starting === '';
 

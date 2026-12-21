@@ -34,7 +34,11 @@ BUILTINS = {
 
 
 def from_row(row: WavePreset) -> WavePresetOut:
-    return WavePresetOut(id=row.id, name=row.name, revision=row.revision, options=WaveOptions.model_validate(row.options))
+    options = WaveOptions.model_validate(row.options)
+    policy = options.language_policy
+    if policy and policy.languages:
+        options.language_policy = policy.model_copy(update={"mode": "strict", "allow_unknown": False})
+    return WavePresetOut(id=row.id, name=row.name, revision=row.revision, options=options)
 
 
 async def get(s: AsyncSession, user_id: int, id_: str) -> WavePresetOut | None:

@@ -6,7 +6,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,7 +14,7 @@ from app.api.schemas import (
     PlayEventsOut, WaveNextIn, WaveOffer, WaveOut, WavePresetId, WavePresetIn, WavePresetOut, WaveStartIn, WaveTrackOut,
 )
 from app.auth import current_user
-from app.db import get_session
+from app.db import get_session, session_scope
 from app.library.owned import annotate_tracks
 from app.mixes import offer_store, presets, vocal, wave
 from app.models import User, VocalLanguageOverride, WavePreset, utcnow
@@ -146,8 +146,11 @@ async def wave_out(s: AsyncSession, b: wave.Batch, user_id: int) -> WaveOut:
                                 model_version=b.taste_model, buffer_revision=b.buffer_revision, explanation=reasons)
     if tracks and b.taste_model == "v2":
         try:
-            async with s.begin_nested():
-                await offer_store.remember(s, user_id=user_id, offer_id=offer_id, session_id=b.session_id,
+            # Write from a fresh SQLite snapshot after the catalog reads. Background
+            # language evidence can commit while this response is being assembled.
+            async with session_scope() as offers:
+                await offers.execute(text("BEGIN IMMEDIATE"))
+                await offer_store.remember(offers, user_id=user_id, offer_id=offer_id, session_id=b.session_id,
                                            request_id=tracks[0].offer.request_id, policy_version=b.ranker_version,
                                            strict_filter=b.strict_genre or bool(
                                                b.language_policy and b.language_policy.mode == "strict"),
@@ -180,7 +183,7 @@ async def start(body: WaveStartIn | None = None, user: User = Depends(current_us
         request.pop("seed_as_anchor")
     options = body
     preset = None
-    if body.preset_id is not None:
+    if body.preset_id is not None and body.origin != "search":
         preset = await presets.get(s, user.id, body.preset_id)
         if preset is None:
             raise HTTPException(404, "wave_preset_not_found")

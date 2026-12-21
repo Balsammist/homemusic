@@ -1691,21 +1691,21 @@ impl Ui {
         self.choice(
             &queue,
             "Язык новой волны",
-            "В строгом режиме нужны треки с известным языком вокала.",
-            "wave_language",
+            "При выборе языка волна подбирает только треки с этим языком вокала.",
+            "wave_language_choice",
             WAVE_LANGUAGES,
             self.wave_tuning.selected().language_index(),
             |index| json!(index),
             |ui| {
                 let mut choice = ui.wave_tuning.selected();
                 choice.preset = None;
-                let index = wave_language_index();
-                if index == 6 { return; }
+                let index = pref_index("wave_language_choice", 0, WAVE_LANGUAGES.len() as u64);
+                if index == 4 { return; }
                 let saved = wave_payload("home_card", None, index, 0);
                 choice.options["language_policy"] = saved["language_policy"].clone();
                 ui.change_wave_settings(choice);
             },
-        );
+        ).set_widget_name("pref-wave_language");
         let sound = group(page, "Звук");
         let volume = gtk::Scale::new(
             gtk::Orientation::Horizontal,
@@ -3111,24 +3111,23 @@ fn in_player_preview(widget: &gtk::Widget) -> bool {
 
 
 pub(super) const WAVE_LANGUAGES: &[&str] = &[
-    "Любой", "Только русский", "Только английский", "Предпочитать русский", "Предпочитать английский",
-    "Без вокала", "Свой фильтр",
+    "Любой", "Только русский", "Только английский", "Без вокала", "Свой фильтр",
 ];
 
 pub(super) fn wave_language_index() -> u32 {
-    pref_index("wave_language", 0, WAVE_LANGUAGES.len() as u64)
+    if let Some(index) = read_pref("wave_language_choice").as_u64().filter(|index| *index < 4) {
+        return index as u32;
+    }
+    match read_pref("wave_language").as_u64() {
+        Some(1 | 3) => 1,
+        Some(2 | 4) => 2,
+        Some(5) => 3,
+        _ => 0,
+    }
 }
 
 pub(super) fn wave_mood_index() -> u32 {
     pref_index("wave_mood", 0, 3)
-}
-
-pub(super) fn wave_language() -> Option<&'static str> {
-    match wave_language_index() {
-        1 => Some("ru"),
-        2 => Some("en"),
-        _ => None,
-    }
 }
 
 fn normalize(key: gdk::Key, mods: gdk::ModifierType) -> Binding {

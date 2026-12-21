@@ -4,7 +4,7 @@ import pytest
 
 from app.mixes import vocal, wave
 from app.models import PlayEvent, utcnow
-from tests.test_wave import cand, env, fake_sources, tr  # noqa: F401 - shared isolated HTTP fixture
+from tests.test_wave import cand, env, ev, fake_sources, history, tr  # noqa: F401 - shared isolated HTTP fixture
 
 
 @pytest.mark.parametrize(
@@ -182,24 +182,154 @@ async def test_strict_wave_finds_matching_local_tracks_outside_the_radios(env, m
     assert tracks.keys() == {"nd:tag-0", "nd:tag-2", "nd:tag-3"}
     assert all(t["vocal_language_ref"] == ref and t["nd_song_id"] == ref[3:] for ref, t in tracks.items())
     assert tracks["nd:tag-3"]["vocal_language"]["language_source"] == "manual"
+    if data["pending"]:
+        await wave.settle(data["session_id"])
+        data = (await c.post(f"/api/wave/{data['session_id']}/next", json={
+            "append": True, "queued": list(tracks),
+        })).json()
+        assert data["tracks"] == []
     assert data["deficit"] == "language_candidates_exhausted"
 
 
-async def test_strict_wave_without_matching_evidence_returns_before_profile_or_radios(env, monkeypatch):
-    async def slow_unneeded_work(*args, **kwargs):
-        pytest.fail("no provider or profile work can produce a verified language label")
+async def test_strict_wave_verifies_new_radio_tracks_in_background(env, monkeypatch):
+    from app.catalog import lyrics_language
+    from app.catalog.cache import cache_set
+    from app.config import get_settings
 
     c = env["client"]
-    await label(c, "dz:100", "vocal", "ru")
-    monkeypatch.setattr(wave, "build_profile", slow_unneeded_work)
-    monkeypatch.setattr(wave, "_gather", slow_unneeded_work)
+    await history(env["admin"])
+    fake_sources(monkeypatch, [tr(5000), tr(5001)])
+    monkeypatch.setattr(get_settings(), "disable_background", False)
+    calls = []
+
+    async def verify(tracks, user_id, *, local_refs):
+        calls.extend(track.ref for track in tracks)
+        label = vocal.manual_observation(vocal.VocalLabel(status="vocal", vocal_languages=["ru"]))
+        await cache_set(vocal.lyrics_key("dz:5000"), label.model_dump(), 3600)
+        return 1
+
+    monkeypatch.setattr(lyrics_language, "verify_candidates", verify)
     result = await c.post("/api/wave/start", json={
-        "language_policy": {"mode": "strict", "languages": ["en"]}, "mood": "calm",
+        "language_policy": {"mode": "strict", "languages": ["ru"]}, "mood": "sad",
     })
     assert result.status_code == 200, result.text
     data = result.json()
-    assert data["tracks"] == [] and not data["pending"]
-    assert data["deficit"] == "language_candidates_exhausted" and data["mood"] == "calm"
+    assert data["tracks"] == [] and data["pending"]
+    sid = data["session_id"]
+    await wave.settle(sid)
+    next_ = (await c.post(f"/api/wave/{sid}/next", json={"append": True})).json()
+    assert calls[:2] == ["dz:5000", "dz:5001"]
+    assert [track["vocal_language_ref"] for track in next_["tracks"]] == ["dz:5000"]
+
+
+@pytest.mark.parametrize("append", [False, True])
+async def test_strict_wave_exhaustion_preserves_uniqueness_and_recent_history(env, monkeypatch, append):
+    c = env["client"]
+    await history(env["admin"])
+    pool = [tr(i) for i in range(5000, 5005)]
+    pool[3] = pool[3].model_copy(update={"title": pool[0].title + " (Remastered 2020)",
+                                         "artist": pool[0].artist})
+    fake_sources(monkeypatch, pool)
+    from app.services import svc
+
+    original = svc.deezer.get_track
+    by_id = {track.id: track for track in pool}
+
+    async def get_track(track_id):
+        return by_id[str(track_id)] if str(track_id) in by_id else await original(track_id)
+
+    monkeypatch.setattr(svc.deezer, "get_track", get_track)
+    for i in range(5000, 5005):
+        await label(c, f"dz:{i}", "vocal", "en" if i == 5004 else "ru")
+    options = {"mood": "sad", "language_policy": {"mode": "strict", "languages": ["ru"]},
+               "tuning": {"repeat_days": 3}}
+    initial = (await c.post("/api/wave/start", json=options)).json()
+    refs = {track["ref"] for track in initial["tracks"]}
+    assert {"dz:5001", "dz:5002"} <= refs and len(refs) == 3
+    assert len(refs & {"dz:5000", "dz:5003"}) == 1
+    sid = initial["session_id"]
+    body = {"append": append, "buffer_revision": initial["buffer_revision"], "request_id": "strict-exhausted",
+            "played": [event for ref in refs for event in (ev("start", ref), ev("finish", ref, 200))]}
+    follow = (await c.post(f"/api/wave/{sid}/next", json=body)).json()
+    assert follow["tracks"] == []
+    await wave.reset()
+    retry = (await c.post(f"/api/wave/{sid}/next", json=body)).json()
+    assert retry["tracks"] == []
+    fresh = (await c.post("/api/wave/start", json=options)).json()
+    assert fresh["tracks"] == []
+
+
+async def test_related_artist_refill_continues_strict_wave_after_three_tracks(env, monkeypatch):
+    from app.catalog import lyrics_language
+    from app.catalog.cache import cache_set
+    from app.catalog.models import CatalogArtist
+    from app.config import get_settings
+    from app.services import svc
+
+    c = env["client"]
+    await history(env["admin"])
+    start = [tr(i).model_copy(update={"artist_ref": "dz:50"}) for i in range(5000, 5003)]
+    distant = tr(6000).model_copy(update={"artist": "Смежный", "artist_ref": "dz:60"})
+    fake_sources(monkeypatch, start)
+    for t in start:
+        await label(c, t.ref, "vocal", "ru")
+    monkeypatch.setattr(get_settings(), "disable_background", False)
+    roots = []
+
+    async def related(id_):
+        roots.append(id_)
+        return [CatalogArtist(ref="dz:60", source="dz", id="60", name="Смежный")] if id_ == "50" else []
+
+    async def tops(id_, limit):
+        return [distant] if id_ == "60" else start
+
+    async def verify(tracks, user_id, *, local_refs):
+        if distant.ref not in {track.ref for track in tracks}:
+            return 0
+        observation = vocal.manual_observation(vocal.VocalLabel(status="vocal", vocal_languages=["ru"]))
+        await cache_set(vocal.lyrics_key(distant.ref), observation.model_dump(), 3600)
+        return 1
+
+    monkeypatch.setattr(svc.deezer, "get_artist_related", related, raising=False)
+    monkeypatch.setattr(svc.deezer, "get_artist_top", tops)
+    monkeypatch.setattr(lyrics_language, "verify_candidates", verify)
+    initial = (await c.post("/api/wave/start", json={
+        "mood": "sad", "language_policy": {"mode": "strict", "languages": ["ru"]},
+    })).json()
+    assert len(initial["tracks"]) == 3
+    sid = initial["session_id"]
+    path = f"/api/wave/{sid}/next"
+    await wave.settle(sid)
+    pending = (await c.post(path, json={"append": True})).json()
+    assert pending["pending"]
+    await wave.settle(sid)
+    received = set()
+    for _ in range(3):
+        part = (await c.post(path, json={"append": True})).json()
+        received.update(track["ref"] for track in part["tracks"] if track["vocal_language"]["vocal_languages"] == ["ru"])
+        if received:
+            break
+        await wave.settle(sid)
+    assert received == {distant.ref}
+    assert roots == ["50", "60"]
+
+
+async def test_search_continuation_ignores_old_personal_wave_options(env, monkeypatch):
+    c = env["client"]
+    sources = fake_sources(monkeypatch, [tr(100), tr(5000), tr(5001)])
+    await label(c, "dz:5000", "vocal", "en")
+    response = await c.post("/api/wave/start", json={
+        "origin": "search", "seed": {"ref": "dz:100"}, "seed_as_anchor": True,
+        "mode": "favorites", "mood": "sad", "language_policy": {"mode": "strict", "languages": ["ru"]},
+        "tuning": {"genres": ["metal"], "strict_genre": True},
+    })
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert sources["seed"] == ["dz:100"]
+    assert data["mode"] == "normal" and data["language_policy"] is None and data["mood"] is None
+    assert {track["ref"] for track in data["tracks"]} == {"dz:5000", "dz:5001"}
+    state = wave._rt[data["session_id"]].state
+    assert state.search_continuation and state.tuning is None and state.seeds_used == []
 
 
 async def test_track_anchor_composes_with_strict_language_and_mood_across_refills(env, monkeypatch):

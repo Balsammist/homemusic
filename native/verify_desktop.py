@@ -2033,7 +2033,8 @@ def run(output):
             loading = second.until(lambda s: s['page'] == 'likes' and s['wave_tuning_pending'])
             assert loading['items'] == 6 and loading['progress-status'] is None, loading
             checks.append('empty_play_keeps_current_collection_and_reports_wave_pending')
-            wave = second.until(lambda s:s['wave_id'] and s['queue'] >= 20 and s['playing'])
+            wave = second.until(lambda s: s['wave_id'] and s['queue'] - s['index'] - 1 >= 15
+                                and s['playing'])
             fixture.delays.pop('/api/wave/start', None)
             assert len(wave['queue_refs']) == len(set(wave['queue_refs'])), wave
             second.rpc('pause')

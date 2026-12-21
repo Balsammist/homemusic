@@ -6,18 +6,19 @@ import asyncio
 import logging
 import re
 import unicodedata
+from datetime import timedelta
 
 import httpx
 from langdetect import DetectorFactory, LangDetectException, detect_langs
 from sqlalchemy import func, or_, select
 
-from app.catalog.cache import cache_set_many
+from app.catalog.cache import cache_set, cache_set_many
 from app.catalog.deezer import CatalogNotFound, DeezerClient, DeezerError
 from app.catalog.models import CatalogTrack
 from app.catalog.musicbrainz import normalize_isrc
 from app.config import get_settings
 from app.db import session_scope
-from app.mixes.vocal import LYRICS_PREFIX, UNKNOWN, VocalObservation, language_codes, lyrics_key
+from app.mixes.vocal import LYRICS_PREFIX, MIN_CONFIDENCE, UNKNOWN, VocalObservation, language_codes, lyrics_key, observations
 from app.models import CatalogCache, Track, utcnow
 from app.net import RateLimiter, make_client
 
@@ -26,6 +27,8 @@ BASE_URL = "https://lrclib.net/api"
 UA = "HomeMusic/0.1 (vocal language lookup)"
 LYRICS_FEATURE_VERSION = 3
 DetectorFactory.seed = 0
+_limiter = RateLimiter(0.75)
+_wave_lookup = asyncio.Lock()
 
 
 def _text_key(value: str) -> str:
@@ -209,14 +212,70 @@ async def backfill_batch(client: httpx.AsyncClient, catalog: DeezerClient, limit
     return results
 
 
+async def verify_candidates(tracks: list[CatalogTrack], user_id: int, limit: int = 6, *,
+                            local_refs: dict[str, str] | None = None) -> int:
+    """Verify public candidates. Copy lyric evidence to a library file only on an exact match."""
+    local_refs = local_refs or {}
+    known = await observations(user_id, {local_refs.get(track.ref, track.ref) for track in tracks})
+    by_ref = {}
+    aliases = {}
+    for track in tracks:
+        target = local_refs.get(track.ref, track.ref)
+        label = known.get(target, UNKNOWN)
+        if track.duration_s and label.language_confidence < MIN_CONFIDENCE and label.language_source != "manual":
+            by_ref[track.ref] = track
+            if target != track.ref and track.isrc:
+                aliases[track.ref] = target
+    if not by_ref:
+        return 0
+    async with _wave_lookup:
+        now = utcnow()
+        cached = {}
+        local = {}
+        async with session_scope() as db:
+            keys = [lyrics_key(ref) for ref in by_ref]
+            songs = [ref[3:] for ref in aliases.values()]
+            for offset in range(0, len(keys), 500):
+                rows = await db.scalars(select(CatalogCache).where(CatalogCache.key.in_(keys[offset:offset + 500])))
+                cached.update((row.key.removeprefix(LYRICS_PREFIX), row) for row in rows
+                              if row.fetched_at + timedelta(seconds=row.ttl_s) > now)
+            for offset in range(0, len(songs), 500):
+                rows = await db.scalars(select(Track).where(Track.nd_song_id.in_(songs[offset:offset + 500])))
+                local.update((f"nd:{row.nd_song_id}", row) for row in rows)
+        batch = []
+        for ref, track in by_ref.items():
+            target = local_refs.get(ref, ref)
+            if target != ref and (target not in local or not same_public_recording(local[target], track)):
+                continue
+            if ref in cached:
+                if target != ref and (label := cached[ref].payload_json.get("v")) and label.get("status") != "unknown":
+                    ttl = int((cached[ref].fetched_at + timedelta(seconds=cached[ref].ttl_s) - now).total_seconds())
+                    await cache_set(lyrics_key(target), label, ttl)
+                continue
+            batch.append((track, target))
+            if len(batch) == limit:
+                break
+        if batch:
+            async with make_client(headers={"User-Agent": UA}, timeout=6) as client:
+                for track, target in batch:
+                    keys = {lyrics_key(track.ref), lyrics_key(target)}
+                    try:
+                        observation = await lookup(client, _limiter, track)
+                    except (httpx.HTTPError, ValueError):
+                        await cache_set_many(dict.fromkeys(keys), 300)
+                    else:
+                        ttl = 90 * 86400 if observation.status != "unknown" else 86400
+                        await cache_set_many(dict.fromkeys(keys, observation.model_dump()), ttl)
+        return len(batch)
+
+
 async def enrichment_loop() -> None:
-    limiter = RateLimiter(0.75)
     async with make_client(headers={"User-Agent": UA}, timeout=6) as client:
         catalog = DeezerClient(get_settings().cfg.catalog, client=client)
         while True:
             counts: dict[str, int] = {}
             try:
-                counts = await backfill_batch(client, catalog, limiter)
+                counts = await backfill_batch(client, catalog, _limiter)
                 if counts:
                     log.info("lyric language backfill %s", counts)
             except Exception as exc:

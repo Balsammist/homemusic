@@ -1089,7 +1089,8 @@ export interface WaveStartIn extends WaveOptions {
   preset_id?: string;
   preset_revision?: number;
   /** analytics only: where it was started (`home_card`, `catalog_card`, `track_menu`, `artist_menu`, `player`,
-   * `artist_page`, `radio`, `search_file`; the app's `restart`), the client (`pwa`, `pwa-app`) */
+   * `artist_page`, `radio`, `search_file`; the app's `restart`). `search` starts a track-based continuation
+   * with its own defaults. The client is `pwa` or `pwa-app`. */
   origin?: WaveOrigin | null;
   client?: string | null;
   restart_of?: string | null;
@@ -1115,7 +1116,7 @@ export interface VocalObservation extends VocalLabel {
 }
 
 export type WaveOrigin = 'home_card' | 'catalog_card' | 'track_menu' | 'artist_menu' | 'player' | 'artist_page' | 'radio'
-  | 'search_file' | 'restart';
+  | 'search' | 'search_file' | 'restart';
 
 export interface WaveNextIn {
   buffer_revision?: number;

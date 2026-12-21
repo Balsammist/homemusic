@@ -17,7 +17,6 @@ struct Advanced {
     gap: gtk::Scale,
     repeat: gtk::Scale,
     genres: gtk::Entry,
-    strict_language: gtk::CheckButton,
     strict_genre: gtk::CheckButton,
 }
 
@@ -51,14 +50,12 @@ impl Advanced {
         let audio = scale(&relevance, "Звуковое сходство", 0., 2., 0.1, 1.);
         let session = scale(&relevance, "Влияние текущей сессии", 0., 2., 0.1, 1.);
 
-        let filters = settings_group(&panel, "Язык и жанры");
+        let filters = settings_group(&panel, "Жанры");
         let genres = gtk::Entry::builder().placeholder_text("Жанры через запятую").build();
         genres.update_property(&[gtk::accessible::Property::Label("Жанры через запятую")]);
         let strict_genre = gtk::CheckButton::with_label("Только эти жанры");
-        let strict_language = gtk::CheckButton::with_label("Строго соблюдать язык вокала");
         filters.append(&genres);
         filters.append(&strict_genre);
-        filters.append(&strict_language);
         let apply = button("Применить", None, "tonal");
         apply.set_halign(gtk::Align::End);
         apply.set_widget_name("wave-apply");
@@ -66,7 +63,7 @@ impl Advanced {
         panel.set_margin_top(8);
         let expander = gtk::Expander::builder().label("Дополнительные настройки").child(&panel).build();
         expander.add_css_class("wave-advanced");
-        (Self { novelty, new_artists, audio, session, gap, repeat, genres, strict_genre, strict_language }, expander, apply)
+        (Self { novelty, new_artists, audio, session, gap, repeat, genres, strict_genre }, expander, apply)
     }
 
     fn load(&self, options: &Value) {
@@ -81,10 +78,6 @@ impl Advanced {
         self.repeat.set_value(tuning["repeat_days"].as_f64().unwrap_or(3.));
         self.genres.set_text(&list(&tuning["genres"]));
         self.strict_genre.set_active(tuning["strict_genre"] == true);
-        let policy = &options["language_policy"];
-        self.strict_language.set_sensitive(matches!(policy["mode"].as_str(), Some("strict" | "auto"))
-            && policy["languages"].as_array().is_some_and(|codes| codes.len() == 1));
-        self.strict_language.set_active(policy["mode"] == "strict");
     }
 
     fn apply(&self, options: &mut Value) {
@@ -98,9 +91,6 @@ impl Advanced {
             "repeat_days":self.repeat.value() as u32,
             "strict_genre":!genres.is_empty() && self.strict_genre.is_active(),"genres":genres
         });
-        if self.strict_language.is_sensitive() {
-            options["language_policy"]["mode"] = json!(if self.strict_language.is_active() { "strict" } else { "auto" });
-        }
     }
 
     fn set_draft(&self, before: &Choice, next: &Choice, reset: bool) {
@@ -114,9 +104,6 @@ impl Advanced {
                         visible["tuning"][key] = value.clone();
                     }
                 }
-            }
-            if before.options["language_policy"] == next.options["language_policy"] {
-                visible["language_policy"] = edited["language_policy"].clone();
             }
         }
         self.load(&visible);
@@ -230,7 +217,6 @@ pub(super) fn open(ui: &Rc<Ui>) {
     expander.set_widget_name("wave-advanced");
     advanced.novelty.set_widget_name("wave-novelty");
     advanced.new_artists.set_widget_name("wave-new-artists");
-    advanced.strict_language.set_widget_name("wave-language-strict");
     body.append(&expander);
 
     let names = gtk::StringList::new(&["Нет сохранённых пресетов"]);
@@ -325,9 +311,8 @@ pub(super) fn open(ui: &Rc<Ui>) {
         let change = change.clone();
         fill_chips(&language_chips, &LANGUAGES, move |index| {
             let mut choice = applied.borrow().clone();
-            let strict = choice.options["language_policy"]["mode"] == "strict" && choice.language() != Some(3);
             choice.options["language_policy"] = match index {
-                1 | 2 => json!({"mode":if strict { "strict" } else { "auto" },"languages":[(["ru","en"][index-1])]}),
+                1 | 2 => json!({"mode":"strict","languages":[(["ru","en"][index-1])]}),
                 3 => json!({"mode":"strict","languages":[],"allow_instrumental":true}),
                 _ => json!({"mode":"any","languages":[]}),
             };

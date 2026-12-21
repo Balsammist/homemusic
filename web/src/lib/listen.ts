@@ -789,15 +789,6 @@ export function playQueueAt(index: number) {
   }
 }
 
-/** More tracks of a list were loaded (search results): if it is the list playing, it plays on through them too. */
-export function extendQueue(list: readonly ListenTrack[]) {
-  const q = state.queue;
-  // the playing queue is the list as it was: the same refs in the same order
-  if (!state.track || list.length <= q.length || q.some((t, i) => t.ref !== list[i].ref)) return;
-  set({ queue: [...q, ...list.slice(q.length)] });
-  if (state.phase !== 'error' && state.phase !== 'ended') prefetchNext();
-}
-
 /** The tracks after the current one are replaced (the Hub picked «Моя волна» anew, `lib/wave.ts`). A queue that ran
  * out meanwhile plays on. */
 export function replaceUpcoming(list: readonly ListenTrack[], waveContext?: string) {

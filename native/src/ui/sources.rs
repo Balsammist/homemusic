@@ -1,4 +1,6 @@
 use super::*;
+pub(super) const SEARCH_WAVE_SOURCE: &str = "Далее из волны по треку";
+
 impl Ui {
     pub(super) fn accept_wave_session(&self, value: &Value) {
         let Some(id) = value["session_id"].as_str() else { return };
@@ -115,7 +117,7 @@ impl Ui {
     pub(super) fn wave_from(self: &Rc<Self>, track: Option<&Track>, continuation: bool) {
         if continuation {
             self.wave_waiting.set(true);
-            self.continue_from_track(track);
+            self.restart_continuation(track);
             return;
         }
         let mut choice = self.wave_tuning.selected();
@@ -179,15 +181,29 @@ impl Ui {
         self.wave_waiting.set(false);
         self.refill_after.set(Instant::now());
     }
-    fn continue_from_track(self: &Rc<Self>, track: Option<&Track>) {
+    fn restart_continuation(self: &Rc<Self>, track: Option<&Track>) {
+        if self.queue_source.borrow().as_deref() == Some(SEARCH_WAVE_SOURCE) {
+            let first = self.queue.borrow().first().cloned();
+            self.continue_from_track(first.as_ref().or(track), "search");
+        } else {
+            self.continue_from_track(track, "queue_end");
+        }
+    }
+
+    pub(super) fn continue_from_track(self: &Rc<Self>, track: Option<&Track>, origin: &str) {
         self.autoplay_pending.set(true);
         let generation = self.continuation_generation.get();
         let api = self.api.clone();
         let tx = self.tx.clone();
-        let mut body = self.wave_tuning.confirmed().body("queue_end", false);
-        let seed = wave_payload("queue_end", track, 0, 0);
-        body["seed"] = seed["seed"].clone();
-        body["seed_as_anchor"] = json!(seed["seed_as_anchor"] == true);
+        let seed = wave_payload(origin, track, 0, 0);
+        let body = if origin == "search" {
+            seed
+        } else {
+            let mut body = self.wave_tuning.confirmed().body(origin, false);
+            body["seed"] = seed["seed"].clone();
+            body["seed_as_anchor"] = json!(seed["seed_as_anchor"] == true);
+            body
+        };
         if !self.net.run(move || {
             let policy = body["language_policy"].clone();
             let _ = tx.send_blocking(Event::Continuation(
@@ -231,6 +247,7 @@ impl Ui {
             .queue
             .borrow()
             .iter()
+            .skip(self.index.get() + 1)
             .rev()
             .take(50)
             .map(|t| t.reference.clone())
@@ -266,7 +283,7 @@ impl Ui {
                 self.refill_after
                     .set(Instant::now() + Duration::from_secs(15));
                 if e.contains("404") && !self.continuation_restarted.replace(true) {
-                    if settings::wave_language().is_some()
+                    if !self.wave_strict_policy.borrow().is_null()
                         || self.queue.borrow().iter().any(|t| t.vocal_language_ref.is_some())
                     {
                         self.notice("Сессия волны истекла. Запустите новую волну с выбранным языком", false);
@@ -275,22 +292,17 @@ impl Ui {
                     *self.wave.borrow_mut() = None;
                     self.notice("Сессия волны истекла; подбираем новое продолжение", false);
                     let seed = self.current.borrow().clone();
-                    self.continue_from_track(seed.as_ref());
+                    self.restart_continuation(seed.as_ref());
                 } else {
                     self.notice(&e, true);
                 }
             }
             Ok(v) => {
-                let current = self.current.borrow().as_ref().map(|t| t.reference.clone());
                 let fresh: Vec<_> = api::tracks(&v["tracks"])
                     .into_iter()
                     .filter(|t| {
-                        Some(&t.reference) != current.as_ref()
-                            && !self
-                                .queue
-                                .borrow()
-                                .iter()
-                                .any(|q| q.reference == t.reference)
+                        !self.queue.borrow().iter()
+                            .any(|q| q.reference == t.reference)
                     })
                     .collect();
                 if v["session_id"].is_string() {
@@ -298,8 +310,11 @@ impl Ui {
                 }
                 if fresh.is_empty() {
                     self.save_playback();
-                    self.refill_after
-                        .set(Instant::now() + Duration::from_secs(15));
+                    if v["pending"] == true {
+                        self.refill_after.set(Instant::now() + Duration::from_secs(1));
+                        return;
+                    }
+                    self.refill_after.set(Instant::now() + Duration::from_secs(15));
                     let message = if v["deficit"].as_str() == Some("language_candidates_exhausted") {
                         "Не хватает треков с выбранным языком вокала"
                     } else {

@@ -35,6 +35,8 @@ struct Source {
     bitrate: Option<u64>,
     size: Option<f64>,
     size_estimated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_bytes: Option<u64>,
     format: Option<String>,
     device_local: bool,
     downloaded: bool,
@@ -50,6 +52,7 @@ impl Source {
             .or_else(|| Some(format!("file:{provider}:{}", v["provider_id"].as_str()?)))?
             .to_string();
         Some(Self {
+            local_bytes: if reference.starts_with(LOCAL_PREFIX) { v["size_bytes"].as_u64() } else { None },
             reference,
             provider,
             title: text(v, "title"),
@@ -109,17 +112,23 @@ impl Source {
         if let Some(format) = &self.format {
             parts.push(format.clone());
         }
-        let derived = self
-            .size
-            .zip(self.duration)
-            .map(|(mb, seconds)| (mb * 8000. / seconds).round() as u64);
         if let Some(bitrate) = self.bitrate {
             parts.push(format!("{bitrate} кбит/с"));
-        } else if let Some(bitrate) = derived {
+        } else if !self.reference.starts_with(LOCAL_PREFIX)
+            && let Some((mb, seconds)) = self.size.zip(self.duration)
+        {
+            let bitrate = (mb * 8000. / seconds).round() as u64;
             parts.push(format!("≈ {bitrate} кбит/с"));
         }
         let estimate = self.bitrate.zip(self.duration).map(|(rate, seconds)| rate as f64 * seconds / 8000.);
-        if let Some(size) = self.size.or(estimate) {
+        if let Some(bytes) = self.local_bytes {
+            let size = match bytes {
+                0..1024 => format!("{bytes} Б"),
+                1024..1_048_576 => format!("{:.1} КиБ", bytes as f64 / 1024.),
+                _ => format!("{:.1} МиБ", bytes as f64 / 1_048_576.),
+            };
+            parts.push(size);
+        } else if let Some(size) = self.size.or(estimate) {
             let prefix = if self.size_estimated || self.size.is_none() { "≈ " } else { "" };
             parts.push(format!("{prefix}{size:.1} МБ"));
         }
@@ -129,8 +138,8 @@ impl Source {
         parts.join(" · ")
     }
 
-    fn tooltip(&self) -> String {
-        [
+    fn tooltip(&self) -> Option<String> {
+        let unknown = [
             self.format.is_none().then_some("формат"),
             self.bitrate.is_none().then_some("точный битрейт"),
             self.size.is_none().then_some("размер"),
@@ -139,7 +148,35 @@ impl Source {
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+        let size = self.local_bytes.map(|bytes| {
+            format!("Размер файла: {bytes} байт ({:.1} МБ)", bytes as f64 / 1_000_000.)
+        });
+        let unknown = (!unknown.is_empty()).then(|| format!("Источник не сообщил: {unknown}"));
+        let lines: Vec<_> = size.into_iter().chain(unknown).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_file_facts_show_size_without_inferring_audio_bitrate_from_it() {
+        let mut value = json!({
+            "kind": "local", "source_ref": "local-file:test.mp3", "format": "mp3",
+            "duration_s": 255.233741, "size_bytes": 10_352_399, "bitrate_kbps": 320.0,
+        });
+        let measured = Source::from_value(&value).unwrap();
+        assert_eq!(measured.facts(), "MP3 · 320 кбит/с · 9.9 МиБ");
+        assert_eq!(measured.tooltip().as_deref(), Some("Размер файла: 10352399 байт (10.4 МБ)"));
+
+        value["bitrate_kbps"] = Value::Null;
+        let refreshed = Source::from_value(&value).unwrap();
+        let mut entries = vec![measured];
+        merge_sources(&mut entries, vec![refreshed]);
+        assert_eq!(entries[0].facts(), "MP3 · 9.9 МиБ");
     }
 }
 
@@ -162,6 +199,10 @@ fn candidates(value: &Value) -> Vec<Source> {
 fn merge_sources(entries: &mut Vec<Source>, sources: Vec<Source>) {
     for source in sources {
         if let Some(existing) = entries.iter_mut().find(|r| r.reference == source.reference) {
+            if source.reference.starts_with(LOCAL_PREFIX) {
+                *existing = source;
+                continue;
+            }
             existing.bitrate = source.bitrate.or(existing.bitrate);
             existing.duration = source.duration.or(existing.duration);
             existing.format = source.format.or_else(|| existing.format.take());
@@ -169,13 +210,13 @@ fn merge_sources(entries: &mut Vec<Source>, sources: Vec<Source>) {
                 existing.size = source.size;
                 existing.size_estimated = source.size_estimated;
             }
-        } else if entries.len() < 96 {
+        } else if entries.len() < 96 || source.reference.starts_with(LOCAL_PREFIX) {
             entries.push(source);
         }
     }
 }
 
-fn local_sources(api: &Api, track_ref: &str, prefix: &str, library_ref: Option<String>, pinned_ref: Option<String>) -> Vec<Source> {
+fn device_sources(prefix: &str) -> Vec<Source> {
     let mut sources = Vec::new();
     if let Ok(files) = std::fs::read_dir(local_directory()) {
         for file in files.flatten() {
@@ -189,6 +230,11 @@ fn local_sources(api: &Api, track_ref: &str, prefix: &str, library_ref: Option<S
             }
         }
     }
+    sources
+}
+
+fn library_sources(api: &Api, track_ref: &str, library_ref: Option<String>, pinned_ref: Option<String>) -> Vec<Source> {
+    let mut sources = Vec::new();
     for reference in library_ref.iter().chain(pinned_ref.iter().filter(|r| {
         !r.starts_with(LOCAL_PREFIX) && Some(*r) != library_ref.as_ref()
     })) {
@@ -225,7 +271,8 @@ fn local_sources(api: &Api, track_ref: &str, prefix: &str, library_ref: Option<S
 
 pub(super) fn warm_sources(store: &super::metadata_disk::Store, api: &Api, track: &Track) -> bool {
     let key = super::metadata_disk::track_key(track, "sources");
-    let old = store.read::<Vec<Source>>(&key).unwrap_or_default();
+    let mut old = store.read::<Vec<Source>>(&key).unwrap_or_default();
+    old.retain(|source| !source.reference.starts_with(LOCAL_PREFIX));
     let mut entries = vec![];
     let mut refresh_complete = true;
     for hitmoz in [true, false] {
@@ -236,7 +283,7 @@ pub(super) fn warm_sources(store: &super::metadata_disk::Store, api: &Api, track
     }
     let library_ref = track.nd_song_id.as_deref().map(|id| format!("nd:{id}"))
         .or_else(|| track.reference.starts_with("nd:").then(|| track.reference.clone()));
-    let local = local_sources(api, &track.reference, &track_file_prefix(track), library_ref, track.playback_ref.clone());
+    let local = library_sources(api, &track.reference, library_ref, track.playback_ref.clone());
     merge_sources(&mut entries, local);
     let mut available = old;
     if refresh_complete && !entries.is_empty() {
@@ -263,6 +310,51 @@ fn duration_matches(candidate: Option<f64>, canonical: Option<f64>) -> bool {
         .is_some_and(|(a, b)| (a - b).abs() <= 2.0_f64.max(b * 0.01))
 }
 
+fn probe_audio_packets(path: &Path) -> Option<(u64, Option<f64>)> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("ffprobe")
+        .args([
+            "-v", "error", "-select_streams", "a:0", "-show_entries",
+            "packet=size,duration_time", "-of", "compact=p=0", "-i",
+        ])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut bytes = 0u64;
+    let mut seconds = 0.;
+    let mut missing_duration = false;
+    let stdout = child.stdout.take().expect("ffprobe stdout is piped");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    while let Ok(1..) = reader.read_line(&mut line) {
+        let mut size = None;
+        let mut duration = None;
+        for field in line.trim_end().split('|') {
+            if let Some(value) = field.strip_prefix("size=") {
+                size = value.parse::<u64>().ok();
+            } else if let Some(value) = field.strip_prefix("duration_time=") {
+                duration = value.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.);
+            }
+        }
+        if let Some(size) = size {
+            bytes = bytes.saturating_add(size);
+            if let Some(duration) = duration {
+                seconds += duration;
+            } else {
+                missing_duration = true;
+            }
+        }
+        line.clear();
+    }
+    drop(reader);
+    (child.wait().ok()?.success() && bytes > 0)
+        .then_some((bytes, (!missing_duration && seconds > 0.).then_some(seconds)))
+}
+
 fn probe_local(path: &Path) -> Result<Value, String> {
     let output = std::process::Command::new("ffprobe")
         .args([
@@ -271,7 +363,7 @@ fn probe_local(path: &Path) -> Result<Value, String> {
             "-select_streams",
             "a:0",
             "-show_entries",
-            "format=format_name,duration,size,bit_rate:stream=codec_name,bit_rate",
+            "format=format_name,duration:stream=codec_name,duration,bit_rate",
             "-of",
             "json",
             "-i",
@@ -281,29 +373,38 @@ fn probe_local(path: &Path) -> Result<Value, String> {
         .map_err(|error| format!("Не удалось проверить аудио через ffprobe: {error}"))?;
     let result: Value = serde_json::from_slice(&output.stdout)
         .map_err(|_| "Не удалось прочитать параметры аудиофайла".to_string())?;
-    let codec = result["streams"][0]["codec_name"].as_str();
+    let stream = &result["streams"][0];
+    let codec = stream["codec_name"].as_str();
     if !output.status.success() || codec.is_none() {
         return Err("В выбранном файле нет доступной звуковой дорожки".into());
     }
     let file = std::fs::metadata(path).map_err(|error| error.to_string())?;
     let format = result["format"]["format_name"].as_str().and_then(|names| {
-        if names.starts_with("mov,")
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("m4a"))
-        {
+        let extension = path.extension();
+        if names.starts_with("mov,") && extension.is_some_and(|ext| ext.eq_ignore_ascii_case("m4a")) {
             Some("m4a")
+        } else if names == "matroska,webm" && extension.is_some_and(|ext| ext.eq_ignore_ascii_case("webm")) {
+            Some("webm")
         } else {
             names.split(',').next()
         }
     });
-    let bitrate = positive_number(&result["streams"][0]["bit_rate"])
-        .or_else(|| positive_number(&result["format"]["bit_rate"]))
-        .map(|n| (n / 1000.).round());
+    let audio_duration = duration(&stream["duration"]);
+    let audio_bitrate = positive_number(&stream["bit_rate"]);
+    let packets = if audio_duration.is_none() || audio_bitrate.is_none() {
+        probe_audio_packets(path)
+    } else {
+        None
+    };
+    let packet_duration = packets.and_then(|(_, seconds)| seconds);
+    let bitrate = audio_bitrate.or_else(|| {
+        let (bytes, _) = packets?;
+        Some(bytes as f64 * 8. / packet_duration.or(audio_duration)?)
+    });
     Ok(json!({
-        "kind": "local", "provider": "local", "local_path": path,
-        "duration_s": duration(&result["format"]["duration"]),
-        "codec": codec, "format": format, "bitrate_kbps": bitrate,
+        "kind": "local", "provider": "local",
+        "duration_s": audio_duration.or(packet_duration).or_else(|| duration(&result["format"]["duration"])),
+        "codec": codec, "format": format, "bitrate_kbps": bitrate.map(|bits| bits / 1000.),
         "size_bytes": file.len()
     }))
 }
@@ -312,6 +413,7 @@ pub(super) fn resolve_local(reference: &str) -> Result<Value, String> {
     let path = local_path(reference).ok_or("Недопустимый идентификатор аудиофайла")?;
     let mut source = probe_local(&path)?;
     source["source_ref"] = json!(reference);
+    source["local_path"] = json!(path.to_str().ok_or("Не удалось прочитать путь к аудиофайлу")?);
     Ok(source)
 }
 
@@ -335,7 +437,6 @@ fn import_local(path: &Path, prefix: &str) -> Result<Source, String> {
     if !AUDIO_EXTENSIONS.contains(&ext.as_str()) {
         return Err("Выберите аудиофайл поддерживаемого формата".into());
     }
-    let mut source = probe_local(path)?;
     let reference = format!("{LOCAL_PREFIX}{prefix}{}.{ext}", unique());
     let managed = local_path(&reference).ok_or("Не удалось создать имя для аудиофайла")?;
     let directory = local_directory();
@@ -343,21 +444,25 @@ fn import_local(path: &Path, prefix: &str) -> Result<Source, String> {
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         crate::config::record_change("CREATE", &directory, "HomeMusic local audio sources");
     }
-    let partial = managed.with_extension("partial");
-    let result = (|| -> std::io::Result<()> {
-        std::fs::copy(path, &partial)?;
+    let partial = managed.with_extension(format!("partial.{ext}"));
+    let result = (|| -> Result<Value, String> {
+        std::fs::copy(path, &partial).map_err(|error| error.to_string())?;
         crate::config::record_change("CREATE", &partial, "HomeMusic local audio import");
-        std::fs::rename(&partial, &managed)?;
+        let source = probe_local(&partial)?;
+        std::fs::rename(&partial, &managed).map_err(|error| error.to_string())?;
         crate::config::record_change("MOVE", &partial, "HomeMusic local audio import committed");
         crate::config::record_change("CREATE", &managed, "HomeMusic local audio source");
-        Ok(())
+        Ok(source)
     })();
-    if let Err(error) = result {
-        if std::fs::remove_file(&partial).is_ok() {
-            crate::config::record_change("DELETE", &partial, "Failed local audio import");
+    let mut source = match result {
+        Ok(source) => source,
+        Err(error) => {
+            if std::fs::remove_file(&partial).is_ok() {
+                crate::config::record_change("DELETE", &partial, "Failed local audio import");
+            }
+            return Err(format!("Не удалось сохранить аудиофайл: {error}"));
         }
-        return Err(format!("Не удалось сохранить аудиофайл: {error}"));
-    }
+    };
     source["source_ref"] = json!(reference);
     Source::from_value(&source).ok_or_else(|| "Не удалось сохранить параметры аудиофайла".into())
 }
@@ -901,9 +1006,10 @@ impl Ui {
             let pinned_ref = u.pins.borrow().get(&original.reference).map(|p| p.reference.clone());
             let prefix = track_file_prefix(&original);
             details::reader_workers().run(move || {
-                if tx.is_closed() { return; }
-                let sources = local_sources(&api, &track_ref, &prefix, library_ref, pinned_ref);
-                let _ = tx.send_blocking(Ok(sources));
+                if !tx.is_closed() && tx.send_blocking(Ok(device_sources(&prefix))).is_ok() {
+                    let sources = library_sources(&api, &track_ref, library_ref, pinned_ref);
+                    let _ = tx.send_blocking(Ok(sources));
+                }
             });
 
             let status = change_status.clone();
@@ -919,9 +1025,10 @@ impl Ui {
             });
             glib::spawn_future_local(async move {
                 let mut error = None;
-                if let Ok(Some(entries)) = cached_rx.recv().await
+                if let Ok(Some(mut entries)) = cached_rx.recv().await
                     && status.upgrade().is_some()
                 {
+                    entries.retain(|source: &Source| !source.reference.starts_with(LOCAL_PREFIX));
                     merge_sources(&mut cache.borrow_mut(), entries);
                     updates();
                     if let Some(status) = status.upgrade() {
@@ -942,11 +1049,14 @@ impl Ui {
                     }
                 }
                 if !fresh.is_empty() {
+                    fresh.retain(|source| !source.reference.starts_with(LOCAL_PREFIX));
                     if error.is_none() && status.upgrade().is_some() {
-                        *cache.borrow_mut() = fresh.clone();
+                        cache.borrow_mut().retain(|source| source.reference.starts_with(LOCAL_PREFIX));
+                        merge_sources(&mut cache.borrow_mut(), fresh.clone());
                         updates();
                     } else {
                         fresh = cache.borrow().clone();
+                        fresh.retain(|source| !source.reference.starts_with(LOCAL_PREFIX));
                     }
                     if let Some(store) = store {
                         super::metadata_disk::disk().run(move || { store.write(&key, &fresh); });
@@ -1133,10 +1243,7 @@ impl Ui {
                 layout.append(&body);
                 let stats = label(&entry.facts(), "muted");
                 stats.set_widget_name(&format!("source-facts-{}", entry.reference));
-                let unknown = entry.tooltip();
-                if !unknown.is_empty() {
-                    stats.set_tooltip_text(Some(&format!("Источник не сообщил: {unknown}")));
-                }
+                stats.set_tooltip_text(entry.tooltip().as_deref());
                 layout.append(&stats);
                 let length = hbox(6);
                 let duration = entry.duration.map_or_else(|| "—".into(), time_text);

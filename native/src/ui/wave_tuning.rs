@@ -36,6 +36,12 @@ impl Choice {
             matches!(key.as_str(), "seed" | "seed_as_anchor" | "mode" | "mood" | "language_policy")
                 && !value.is_null() && (key != "seed_as_anchor" || *value == true)
         });
+        if let Some(policy) = options.get_mut("language_policy")
+            && policy["languages"].as_array().is_some_and(|codes| !codes.is_empty())
+        {
+            policy["mode"] = json!("strict");
+            policy.as_object_mut().unwrap().remove("allow_unknown");
+        }
         options["tuning"] = defaults;
         Self { options, preset: None }
     }
@@ -66,15 +72,7 @@ impl Choice {
     }
 
     pub(super) fn language_index(&self) -> u32 {
-        match (self.language(), self.options["language_policy"]["mode"].as_str()) {
-            (Some(1), Some("strict")) => 1,
-            (Some(2), Some("strict")) => 2,
-            (Some(1), _) => 3,
-            (Some(2), _) => 4,
-            (Some(3), _) => 5,
-            (None, _) => 6,
-            _ => 0,
-        }
+        self.language().map_or(4, |index| index as u32)
     }
 
     pub(super) fn caption(&self) -> String {
@@ -369,13 +367,11 @@ impl Ui {
                             return Err("Подходящих новых треков пока нет".into());
                         }
                         let Some(id) = value["session_id"].as_str() else { return Err("Сервер не открыл сессию волны".into()); };
-                        if remaining(deadline) <= Duration::from_millis(600) {
-                            return Err("Волна не ответила вовремя".into());
-                        }
                         std::thread::sleep(Duration::from_millis(500));
+                        if !current() { return Err(String::new()); }
                         value = api.post_with_status(&format!("/api/wave/{id}/next"), json!({
                             "append":true,"queued":queued,"played":[],"buffer_revision":value["buffer_revision"]
-                        }), remaining(deadline)).map_err(|(_, message)| message)?;
+                        }), Duration::from_secs(15)).map_err(|(_, message)| message)?;
                     }
                 })();
                 if result.is_err() { retire(&api, &initial); }
@@ -437,15 +433,15 @@ impl Ui {
                 if !latest(&ui) || Instant::now() >= deadline { break; }
                 let Some(track) = candidates.pop_front() else { break };
                 let selected = ui.pinned(track);
-                let reference = selected.wave_playback_ref.as_ref().or(selected.vocal_language_ref.as_ref())
-                    .or(selected.playback_ref.as_ref()).unwrap_or(&selected.reference).clone();
+                let (reference, _) = ui.playback_source(&selected);
+                let requested = reference.clone();
                 let api = ui.api.clone();
                 let (send, receive) = async_channel::bounded(1);
                 if !ui.net.run(move || {
-                    let result = if reference.starts_with("local-file:") {
-                        audio_sources::resolve_local(&reference)
+                    let result = if requested.starts_with("local-file:") {
+                        audio_sources::resolve_local(&requested)
                     } else {
-                        api.query_with_timeout("/api/listen", &[("ref", &reference)],
+                        api.query_with_timeout("/api/listen", &[("ref", &requested)],
                             remaining(deadline).min(Duration::from_secs(5)))
                     };
                     let _ = send.send_blocking(result);
@@ -454,13 +450,17 @@ impl Ui {
                     break;
                 }
                 drop(ui);
-                let resolved = match receive.recv().await {
-                    Ok(Ok(value)) => value,
-                    Ok(Err(message)) => { last_error = message; continue; }
-                    Err(_) => break,
-                };
+                let Ok(result) = receive.recv().await else { break };
                 let Some(ui) = weak.upgrade() else { return };
                 if !latest(&ui) { break; }
+                if ui.playback_source(&selected).0 != reference {
+                    candidates.push_front(selected);
+                    continue;
+                }
+                let resolved = match result {
+                    Ok(value) => value,
+                    Err(message) => { last_error = message; continue; }
+                };
                 let player = Player::new().ok().filter(|player| {
                     let buffer = read_pref("audio_buffer").as_u64().unwrap_or(0);
                     if let Some(path) = resolved["local_path"].as_str() {
@@ -481,6 +481,10 @@ impl Ui {
                 loop {
                     let Some(ui) = weak.upgrade() else { return };
                     if !latest(&ui) { break; }
+                    if ui.playback_source(&selected).0 != reference {
+                        candidates.push_front(selected);
+                        break;
+                    }
                     if player.ready() {
                         ui.commit_wave(choice, value, selected, candidates.into_iter().collect(),
                             (player, resolved), collection, keep_paused);

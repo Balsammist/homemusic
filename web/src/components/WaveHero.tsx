@@ -10,12 +10,12 @@ import { WaveGlow } from './WaveGlow';
  * button sit on top of it. The blob's colors come from the current track's cover; it is bigger while the wave plays and
  * shrinks (slowly) on pause. Everywhere else `WaveCard` is used instead. */
 export function WaveHero() {
-  const { title, starting, languagePolicy, deficit } = useWave();
+  const { title, starting, languagePolicy, personalLanguage, deficit } = useWave();
   const wave = useListen((s) => !!s.track && s.context.startsWith('wave:'));
   const phase = useListen((s) => s.phase);
   const cover = useListen((s) => s.track?.cover_small_url ?? s.track?.cover_url ?? null);
   const on = wave && title === 'Моя волна';
-  const language = useWaveLanguage(on ? languagePolicy : null);
+  const language = useWaveLanguage(on ? languagePolicy : personalLanguage);
   if (!canWave()) return null;
   const busy = starting === '';
   const playing = on && phase === 'playing';

@@ -13,6 +13,16 @@ pub(super) fn load() -> HashMap<String, Pin> {
         .unwrap_or_default()
 }
 impl Ui {
+    pub(super) fn playback_source(&self, track: &Track) -> (String, bool) {
+        if let Some(pin) = self.pins.borrow().get(&track.reference) {
+            return (pin.reference.clone(), false);
+        }
+        if let Some(checked) = track.wave_playback_ref.as_ref().or(track.vocal_language_ref.as_ref()) {
+            return (checked.clone(), true);
+        }
+        (track.playback_ref.as_ref().unwrap_or(&track.reference).clone(), false)
+    }
+
     pub(super) fn pinned(&self, mut t: Track) -> Track {
         if self.stars_loaded.get() {
             t.liked = self.stars.borrow().contains(&t.reference)
@@ -67,7 +77,7 @@ impl Ui {
         let index = self.index.get();
         let selected = self.current.borrow().as_ref().is_some_and(|t| t.reference == track.reference);
         if selected && index < self.queue.borrow().len() {
-            let position = self.player.position();
+            let position = self.restore_position.get().or_else(|| self.player.position());
             let paused = self.resolving_pause.get().unwrap_or_else(|| self.player.flag("pause"));
             self.open_queue_entry(index, position, paused);
         } else {

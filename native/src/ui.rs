@@ -2914,8 +2914,20 @@ impl Ui {
                     self.navigate(&path, false);
                 }
             }
-            Some(Item::Track(_t)) => {
+            Some(Item::Track(track)) => {
                 self.invalidate_continuation();
+                if self.page.borrow().starts_with("search") {
+                    self.wave_tuning.cancel_launch();
+                    self.wave.borrow_mut().take();
+                    self.set_wave_buffer(&Value::Null);
+                    self.set_queue_source(sources::SEARCH_WAVE_SOURCE);
+                    self.user_queue_end.set(0);
+                    self.queue_original.replace(vec![track.clone()]);
+                    self.queue.replace(vec![track.clone()]);
+                    self.play_index(0);
+                    self.continue_from_track(Some(&track), "search");
+                    return;
+                }
                 if self.page.borrow().as_str() == "wave_preview" {
                     self.accept_wave_session(&self.preview_wave.borrow());
                 }
@@ -3062,16 +3074,15 @@ impl Ui {
         }
         let api = self.api.clone();
         let tx = self.tx.clone();
+        let (source, checked) = self.playback_source(&track);
         if !self.net.run(move || {
-            let checked = track.wave_playback_ref.as_deref().or(track.vocal_language_ref.as_deref());
-            let selected = checked.or(track.playback_ref.as_deref())
-                .unwrap_or(&track.reference);
+            let selected = source.as_str();
             let mut r = if selected.starts_with("local-file:") {
                 audio_sources::resolve_local(selected)
             } else {
                 api.query("/api/listen", &[("ref", selected)])
             };
-            if r.is_err() && checked.is_none() && track.playback_ref.is_some() && selected.starts_with("file:") {
+            if r.is_err() && !checked && track.playback_ref.is_some() && selected.starts_with("file:") {
                 if let Some(provider) = selected.split(':').nth(1) {
                     let query = format!("{} - {}", track.artist, track.title);
                     if let Ok(found) = api.query(
@@ -3119,12 +3130,14 @@ impl Ui {
         let next = self.index.get() + 1;
         if next < self.queue.borrow().len() {
             self.advance_to(next, finished);
-        } else if self.repeat.get() != 0 {
-            self.advance_to(0, finished);
         } else if let Some(sid) = self.wave.borrow().clone() {
             self.wave_waiting.set(true);
             self.continue_session(&sid);
-        } else if self.autoplay.get() && !self.autoplay_pending.replace(true) {
+        } else if self.autoplay_pending.get() {
+            self.wave_waiting.set(true);
+        } else if self.repeat.get() != 0 {
+            self.advance_to(0, finished);
+        } else if self.autoplay.get() {
             self.wave_waiting.set(true);
             let seed = self.current.borrow().clone();
             self.wave_from(seed.as_ref(), true);
@@ -4955,16 +4968,14 @@ fn wave_payload(origin: &str, track: Option<&Track>, language: u32, mood: u32) -
         );
         body["seed_as_anchor"] = json!(true);
     }
-    if let Some((mode, code)) = match language {
-        1 => Some(("strict", "ru")),
-        2 => Some(("strict", "en")),
-        3 => Some(("auto", "ru")),
-        4 => Some(("auto", "en")),
+    if let Some(code) = match language {
+        1 => Some("ru"),
+        2 => Some("en"),
         _ => None,
     } {
-        body["language_policy"] = json!({"mode":mode,"languages":[code]});
+        body["language_policy"] = json!({"mode":"strict","languages":[code]});
     }
-    if language == 5 {
+    if language == 3 {
         body["language_policy"] = json!({"mode":"strict","languages":[],"allow_instrumental":true});
     }
     match mood {

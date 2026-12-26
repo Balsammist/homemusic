@@ -23,7 +23,7 @@ from typing import Any, TypeVar
 import httpx
 from pydantic import BaseModel
 
-from app.catalog.cache import cached
+from app.catalog.cache import cache_get, cache_set, cached
 from app.catalog.models import (
     ArtistPage,
     CatalogAlbum,
@@ -194,12 +194,13 @@ class DeezerClient:
 
     # --- transport -------------------------------------------------------------------------------------------
 
-    async def _get(self, path_or_url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def _get(self, path_or_url: str, params: dict[str, Any] | None = None, *,
+                   background_playlist: bool = False) -> dict[str, Any]:
         """GET a Deezer endpoint (path or absolute `next` URL); handle in-body errors."""
         url = path_or_url if path_or_url.startswith("http") else f"{BASE_URL}/{path_or_url.lstrip('/')}"
         for attempt in range(self.quota_retries + 1):
             resp = await request_with_backoff(self._client, "GET", url, limiter=self._limiter, params=params,
-                                              direct_fallback=self._direct)
+                                              direct_fallback=None if background_playlist else self._direct)
             if resp.status_code == 404:
                 raise CatalogNotFound(url)
             if resp.status_code != 200:
@@ -261,7 +262,8 @@ class DeezerClient:
     async def playlist_candidates(self, theme: str) -> list[CatalogTrack]:
         """Use matching public playlist metadata as a discovery source for one theme."""
         async def produce():
-            hits = await self._search_raw("playlist", theme, 20)
+            data = await self._get("search/playlist", {"q": theme, "limit": 20}, background_playlist=True)
+            hits = data.get("data") or []
             playlists = list(dict.fromkeys(
                 item["id"] for item in hits
                 if _norm(item.get("title") or "") == _norm(theme)
@@ -270,7 +272,8 @@ class DeezerClient:
             tracks = {}
             for playlist in playlists:
                 try:
-                    page = await self._get(f"playlist/{playlist}/tracks", {"limit": PAGE_LIMIT})
+                    page = await self._get(f"playlist/{playlist}/tracks", {"limit": PAGE_LIMIT},
+                                           background_playlist=True)
                 except (CatalogNotFound, DeezerError, httpx.HTTPError):
                     continue
                 for row in page.get("data") or []:
@@ -279,7 +282,19 @@ class DeezerClient:
                         tracks[row["id"]] = map_track(row).model_dump(mode="json")
             return list(tracks.values()) or None
 
-        rows = await cached(_key("dz:playlist_candidates", theme), self.cfg.ttl_search_s, produce)
+        key = _key("dz:playlist_candidates", theme)
+        rows = await cache_get(key, max_age_s=self.cfg.ttl_search_s)
+        if not rows:
+            # Leave time inside the generator's 35 s budget to recover a previous edition.
+            try:
+                async with asyncio.timeout(28):
+                    rows = await produce()
+            except (TimeoutError, CatalogNotFound, DeezerError, httpx.HTTPError):
+                rows = None
+            if rows:
+                await cache_set(key, rows, 14 * 86400)
+            else:
+                rows = await cache_get(key)
         return [CatalogTrack.model_validate(row) for row in rows or []]
 
     async def search(

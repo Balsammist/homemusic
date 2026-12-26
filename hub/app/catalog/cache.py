@@ -13,12 +13,13 @@ from app.db import session_scope
 from app.models import CatalogCache, utcnow
 
 
-async def cache_get(key: str) -> Any | None:
+async def cache_get(key: str, *, max_age_s: int | None = None) -> Any | None:
     async with session_scope() as s:
         row = await s.get(CatalogCache, key)
         if row is None:
             return None
-        if row.fetched_at + timedelta(seconds=row.ttl_s) < utcnow():
+        ttl = row.ttl_s if max_age_s is None else min(max_age_s, row.ttl_s)
+        if row.fetched_at + timedelta(seconds=ttl) < utcnow():
             return None
         return row.payload_json.get("v")
 

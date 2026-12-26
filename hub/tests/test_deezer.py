@@ -77,6 +77,10 @@ async def test_playlist_candidates_skip_wrong_theme_private_and_unreadable_track
     for _ in range(2):
         assert [track.ref for track in await dz.playlist_candidates("Sad Songs")] == ["dz:4"]
     assert search.call_count == 1
+    dz.cfg.ttl_search_s = 0
+    search.respond(404)
+    assert [track.ref for track in await dz.playlist_candidates("Sad Songs")] == ["dz:4"]
+    assert search.call_count == 2
 
 
 async def test_search_maps_all_kinds(dz: DeezerClient, respx_mock: respx.Router):

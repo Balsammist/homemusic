@@ -261,8 +261,11 @@ class Marauder:
                 if detail == "captcha_incorrect":
                     raise ValueError("Код не подошёл. Обновите картинку и попробуйте снова.") from exc
                 if isinstance(detail, str):
-                    if "tracker returned HTTP 403" in detail:
-                        raise ValueError("RuTracker заблокировал запрос сервера до проверки пароля (HTTP 403).") from exc
+                    if "tracker returned HTTP 403" in detail or detail.startswith("blocked by Cloudflare"):
+                        raise ValueError(
+                            "RuTracker отклонил запрос сервера на этапе проверки сайта (HTTP 403). "
+                            "Проверьте доступ к странице входа через сеть Hub. Повторный ввод пароля не поможет."
+                        ) from exc
                     if "tracker returned HTTP 429" in detail:
                         raise ValueError("RuTracker ограничил частоту запросов (HTTP 429). Повторите вход позже.") from exc
                     if re.search(r"tracker returned HTTP 5\d\d", detail):
@@ -275,7 +278,7 @@ class Marauder:
                     if detail.startswith("the tracker did not respond in time"):
                         raise ValueError("RuTracker не ответил вовремя. Повторите вход позже.") from exc
                     if detail.startswith(("the tracker could not be reached", "the Cloudflare solver did not answer",
-                                          "blocked by Cloudflare", "no Cloudflare solver is configured")):
+                                          "no Cloudflare solver is configured")):
                         raise ValueError("Marauder не смог открыть RuTracker. Проверьте подключение на сервере.") from exc
                 raise ValueError("Marauder не смог подтвердить вход в RuTracker. Причина отказа не определена.") from exc
             raise ValueError("Marauder не смог обновить подключение RuTracker.") from exc

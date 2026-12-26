@@ -363,7 +363,16 @@ impl Ui {
                         let tracks: Vec<_> = api::tracks(&value["tracks"]).into_iter()
                             .filter(|track| !excluded.contains(&track.reference)).collect();
                         if !tracks.is_empty() { return Ok((value, tracks)); }
-                        if value["pending"] != true {
+                        if value["pending"] != true || Instant::now() >= deadline {
+                            if value["deficit"] == "genre_candidates_exhausted" {
+                                return Err("Нет новых треков с подтверждённым жанром. Измените фильтр жанра.".into());
+                            }
+                            if value["deficit"] == "language_candidates_exhausted" {
+                                return Err("Нет новых треков с подтверждённым языком вокала. Измените фильтр языка.".into());
+                            }
+                            if value["pending"] == true {
+                                return Err("Подбор занял больше 20 секунд. Повторите запуск волны.".into());
+                            }
                             return Err("Подходящих новых треков пока нет".into());
                         }
                         let Some(id) = value["session_id"].as_str() else { return Err("Сервер не открыл сессию волны".into()); };
@@ -371,7 +380,7 @@ impl Ui {
                         if !current() { return Err(String::new()); }
                         value = api.post_with_status(&format!("/api/wave/{id}/next"), json!({
                             "append":true,"queued":queued,"played":[],"buffer_revision":value["buffer_revision"]
-                        }), Duration::from_secs(15)).map_err(|(_, message)| message)?;
+                        }), remaining(deadline).min(Duration::from_secs(15))).map_err(|(_, message)| message)?;
                     }
                 })();
                 if result.is_err() { retire(&api, &initial); }

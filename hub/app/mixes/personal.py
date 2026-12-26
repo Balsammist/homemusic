@@ -197,8 +197,12 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
 
     for index, group in enumerate(groups):
         sources[f"direction_{index}"] = lambda member=group["members"][0]: direction_radio(member)
+    if requested in (None, "mood") and svc.deezer is not None:
+        for mood, theme in genres.MOOD_PLAYLISTS.items():
+            if not refresh or refresh.anchors["mood"] == mood:
+                sources[f"mood_{mood}"] = lambda theme=theme: svc.deezer.playlist_candidates(theme)
     results = await build.run_generators({name: bounded(generator) for name, generator in sources.items()})
-    candidates = build.merge(results, exact_refs=True)
+    candidates = build.merge([r for r in results if not r.name.startswith("mood_")], exact_refs=True)
     member_tracks = {t.key: t for group in groups for t in group["members"]}
     for key, track in hydrated.items():
         member = member_tracks[key]
@@ -215,6 +219,14 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
     if refresh:
         for c in refresh.previous:
             candidates.setdefault(c.track.ref, c)
+    # Keep supplemental picks out of the main ranking and its 600-track budget.
+    primary_refs = set(candidates)
+    themes = defaultdict(set)
+    for result in results:
+        if result.name.startswith("mood_"):
+            for pos, track in enumerate(result.tracks):
+                themes[track.ref].add(result.name.removeprefix("mood_"))
+                candidates.setdefault(track.ref, build.Cand(track, {"mood_playlist": pos}))
     await build.link_library(candidates)
     anchor_refs = {t.ref for t in hydrated.values()} | prior_refs
     kept = []
@@ -235,7 +247,8 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
                     candidate.score -= .20
             kept.append(candidate)
     kept.sort(key=lambda c: (-c.score, c.track.ref))
-    kept = kept[:600]
+    supplements = [c for c in kept if c.track.ref not in primary_refs]
+    kept = [c for c in kept if c.track.ref in primary_refs][:600]
 
     vectors = {}
     if profile.geometry is not None and embedder.configured():
@@ -244,7 +257,7 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
                 vectors = (await client.vectors_v2([c.key for c in kept], profile.geometry)).vectors
         except embedder.EmbedderDown:
             pass
-    refs = set().union(*(personal_select.refs(c) for c in kept))
+    refs = set().union(*(personal_select.refs(c) for c in [*kept, *supplements]))
     occupied = refresh.occupied if refresh else []
     occupied_refs = set().union(*(personal_select.refs(c) for c in occupied))
     async with session_scope() as s:
@@ -255,7 +268,7 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
             rows = await s.execute(select(Track.nd_song_id, Track.album, Track.album_artist, Track.isrc).where(
                 Track.nd_song_id.in_(local_ids[offset:offset + 500])).order_by(Track.id))
             local_metadata.update((song, (album, artist, isrc)) for song, album, artist, isrc in rows)
-    for candidate in [*kept, *occupied]:
+    for candidate in [*kept, *supplements, *occupied]:
         song_id = candidate.nd_song_id or (candidate.track.id if candidate.track.source == "nd" else None)
         if song_id:
             candidate.nd_song_id = song_id
@@ -322,10 +335,15 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
             desired = genres.MOOD_GENRES[mood]
             opposing = genres.MOOD_GENRES[genres.MOOD_OPPOSITES[mood]]
             ranked = []
-            for candidate in kept:
+            for candidate in [*kept, *supplements]:
                 evidence = genres.expand(set().union(*(tagged.get(ref, set()) for ref in personal_select.refs(candidate))))
-                if evidence & desired and not evidence & opposing:
-                    ranked.append(candidate)
+                matches = themes.get(candidate.track.ref, set())
+                if evidence & opposing or genres.MOOD_OPPOSITES[mood] in matches:
+                    continue
+                if evidence & desired or mood in matches:
+                    affinity = min(1., max(0., profile.artists.get(candidate.artist, 0)))
+                    bonus = affinity + float(bool(evidence & desired))
+                    ranked.append(replace(candidate, score=candidate.score + bonus))
             drafts.append(personal_select.Draft(title, {"tracks": [], "artists": [], "mood": mood},
                                                ranked, min(size, 30), mode))
     if requested in (None, "supermix"):

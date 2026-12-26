@@ -257,7 +257,7 @@ async def verify_candidates(tracks: list[CatalogTrack], user_id: int, limit: int
                 break
         if batch:
             async with make_client(headers={"User-Agent": UA}, timeout=6) as client:
-                for track, target in batch:
+                async def verify(track, target):
                     keys = {lyrics_key(track.ref), lyrics_key(target)}
                     try:
                         observation = await lookup(client, _limiter, track)
@@ -266,6 +266,11 @@ async def verify_candidates(tracks: list[CatalogTrack], user_id: int, limit: int
                     else:
                         ttl = 90 * 86400 if observation.status != "unknown" else 86400
                         await cache_set_many(dict.fromkeys(keys, observation.model_dump()), ttl)
+
+                # lookup() spaces starts via the shared limiter. A slow reply needn't stall the next lookup.
+                async with asyncio.TaskGroup() as group:
+                    for track, target in batch:
+                        group.create_task(verify(track, target))
         return len(batch)
 
 

@@ -63,6 +63,22 @@ def mock_album(router: respx.Router) -> dict[str, respx.Route]:
     }
 
 
+async def test_playlist_candidates_skip_wrong_theme_private_and_unreadable_tracks(dz, respx_mock):
+    search = respx_mock.get(f"{BASE_URL}/search/playlist").respond(json={"data": [
+        {"id": 1, "title": "Sad Songs Remix", "nb_tracks": 70},
+        {"id": 2, "title": "Sad Songs", "nb_tracks": 60},
+        {"id": 3, "title": "sad songs", "nb_tracks": 70},
+    ]})
+    respx_mock.get(f"{BASE_URL}/playlist/2/tracks").respond(404)
+    row = {"id": 4, "title": "Song", "artist": {"name": "Singer"}}
+    respx_mock.get(f"{BASE_URL}/playlist/3/tracks").respond(json={"data": [
+        row, row, {**row, "id": 5, "readable": False},
+    ]})
+    for _ in range(2):
+        assert [track.ref for track in await dz.playlist_candidates("Sad Songs")] == ["dz:4"]
+    assert search.call_count == 1
+
+
 async def test_search_maps_all_kinds(dz: DeezerClient, respx_mock: respx.Router):
     respx_mock.get(f"{BASE_URL}/search/artist").respond(json=load("search_artist"))
     respx_mock.get(f"{BASE_URL}/search/album").respond(json=load("search_album"))

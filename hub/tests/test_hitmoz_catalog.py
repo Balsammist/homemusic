@@ -34,7 +34,6 @@ async def catalog(db_file):
 
 @respx.mock
 async def test_search_artists(catalog):
-    respx.get(f"{BASE}/").mock(return_value=httpx.Response(200, text=""))
     route = respx.get(f"{BASE}/search").mock(return_value=httpx.Response(200, text=fx("search_artist_kino.html")))
     artists = await catalog.search_artists("Кино")
     assert artists[0].ref == "hm:1286" and artists[0].source == "hm" and artists[0].name == "Кино"
@@ -46,14 +45,12 @@ async def test_search_artists(catalog):
 
 @respx.mock
 async def test_search_artists_none(catalog):
-    respx.get(f"{BASE}/").mock(return_value=httpx.Response(200, text=""))
     respx.get(f"{BASE}/search").mock(return_value=httpx.Response(200, text=fx("search_empty.html")))
     assert await catalog.search_artists("zzz") == []
 
 
 @respx.mock
 async def test_get_artist(catalog):
-    respx.get(f"{BASE}/").mock(return_value=httpx.Response(200, text=""))
     page1 = respx.get(f"{BASE}/artist/1286").mock(return_value=httpx.Response(200, text=fx("artist_kino.html")))
     more = respx.get(url__regex=rf"{BASE}/artist/1286/start/\d+").mock(
         return_value=httpx.Response(200, text=fx("artist_kino.html"))
@@ -75,7 +72,6 @@ async def test_get_artist(catalog):
 
 @respx.mock
 async def test_get_album(catalog):
-    respx.get(f"{BASE}/").mock(return_value=httpx.Response(200, text=""))
     route = respx.get(f"{BASE}/album/488389").mock(return_value=httpx.Response(200, text=fx("album.html")))
     album = await catalog.get_album("488389")
     assert (album.ref, album.title, album.year, album.artist) == (
@@ -98,7 +94,6 @@ async def test_get_exact_track_metadata_and_cache(catalog):
     html = fx("track_kino.html")
     ident = parse_track_page(html, BASE)["id"]
     assert ident
-    respx.get(f"{BASE}/").mock(return_value=httpx.Response(200, text=""))
     route = respx.get(f"{BASE}/song/{ident}").mock(return_value=httpx.Response(200, text=html))
     track = await catalog.get_track(ident)
     assert track.ref == f"hm:{ident}" and track.title and track.artist
@@ -111,7 +106,6 @@ async def test_get_exact_track_metadata_and_cache(catalog):
 @respx.mock
 async def test_get_track_rejects_redirect_to_different_identity(catalog):
     from app.providers.base import ProviderError
-    respx.get(f"{BASE}/").mock(return_value=httpx.Response(200, text=""))
     respx.get(f"{BASE}/song/999999999").mock(return_value=httpx.Response(200, text=fx("track_kino.html")))
     with pytest.raises(ProviderError):
         await catalog.get_track("999999999")

@@ -288,6 +288,26 @@ async def test_nothing_to_start_from(env) -> None:
     assert r.status_code == 409, r.text
 
 
+async def test_empty_radios_fall_back_to_positive_library_recordings(env, monkeypatch):
+    from app.db import session_scope
+    from app.mixes.taste import TasteTrack
+    from app.models import Track
+
+    async with session_scope() as session:
+        session.add(Track(uid="local", path="local.flac", nd_song_id="local", artist="Artist",
+                          title="Title", fingerprint="local", duration_s=200))
+    song = TasteTrack(key="nd:local", nd_song_id="local", artist="Artist", title="Title", score=1)
+
+    async def local_profile(*args, **kwargs):
+        return Profile(user_id=env["admin"], now=NOW, tracks={song.key: song}, by_id={song.key: song.key})
+
+    monkeypatch.setattr(wave, "build_profile", local_profile)
+    fake_sources(monkeypatch, [])
+    response = await env["client"].post("/api/wave/start", json={})
+    assert response.status_code == 200
+    assert [t["nd_song_id"] for t in response.json()["tracks"]] == ["local"]
+
+
 async def test_a_wave_hands_out_five_and_learns_from_what_was_played(env, monkeypatch) -> None:
     from app.db import session_scope
     from app.library.owned import quiet

@@ -949,3 +949,29 @@ async def test_library_auto_prefers_flac_and_falls_back_to_available_mp3(env):
     await listen.forget("dz:100")
     result = await client.get("/api/listen", params={"ref": "dz:100"})
     assert result.status_code == 200 and result.json()["source_ref"] == "nd:nd-mp3"
+
+
+async def test_hitmoz_open_stream_retries_same_range_on_another_mirror(monkeypatch):
+    from app import listen
+    from app.config import HitmozCfg
+    from app.providers.hitmoz import HitmozProvider
+    from app.services import svc
+
+    path = "/get/music/20250814/song_1.mp3"
+    file = cand("1", "https://first.test" + path)
+    choice = listen.Choice("file:hitmoz:1", "full", file.artist, file.title, candidate=file)
+    async with httpx.AsyncClient() as client:
+        provider = HitmozProvider(HitmozCfg(domains=["first.test", "second.test"]), client=client)
+        monkeypatch.setitem(svc.providers, "hitmoz", provider)
+        monkeypatch.setattr(listen, "_media_client", lambda: client)
+        with respx.mock:
+            bad = respx.get("https://first.test" + path).respond(503)
+            good = respx.get("https://second.test" + path).mock(side_effect=ranged)
+            resp, src = await listen.open_stream(choice, "bytes=40-79")
+            try:
+                assert src.url == "https://second.test" + path
+                assert await resp.aread() == AUDIO[40:80]
+                assert bad.call_count == good.call_count == 1
+                assert good.calls.last.request.headers["accept-language"].startswith("ru")
+            finally:
+                await resp.aclose()

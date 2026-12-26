@@ -73,6 +73,7 @@ QUEUED_BONUS = 0.3  # a track the client has queued already is not swapped for a
 SESSION_RADIO = "session_radio"
 ARTIST_SONGS = "artist_songs"
 LANGUAGE_LIBRARY = "language_library"
+GENRE_LIBRARY = "genre_library"
 RELATED_ARTISTS = "wave_related_artists"
 WAVE_AHEAD = 15
 ARTIST_SONGS_MAX = 60  # the seed artist's library songs put in the pool
@@ -80,7 +81,7 @@ ARTIST_ALBUMS_MAX = 30  # ... read from this many of their albums
 SESSION_WEIGHTS = {"seed": 10.0, SESSION_RADIO: 1.2, ARTIST_SONGS: 1.2}
 TITLES = {"seed": "С чего началась волна", SESSION_RADIO: "Похоже на понравившееся",
           ARTIST_SONGS: "Песни исполнителя", LANGUAGE_LIBRARY: "Подходит по языку вокала",
-          RELATED_ARTISTS: "Похожие исполнители"}
+          GENRE_LIBRARY: "Подходит по жанру", RELATED_ARTISTS: "Похожие исполнители"}
 IDLE = timedelta(hours=24)  # a session not asked for this long is over
 KEEP = timedelta(days=7)  # ... and this long: its state is cleared to a summary (`CLEARED_KEYS`), the row stays
 CLEARED_KEYS = ("version", "taste_model", "gens", "started", "started_familiar", "skips", "seeds_used", "downloads")
@@ -243,6 +244,10 @@ class State:
     @property
     def strict_language(self) -> bool:
         return self.language_policy is not None and self.language_policy.mode == "strict"
+
+    @property
+    def strict_filters(self) -> bool:
+        return self.strict_language or bool(self.tuning and self.tuning.strict_genre)
 
     @property
     def repeat_days(self) -> int:
@@ -460,7 +465,7 @@ def refill_generators(p: Profile, st: State) -> dict[str, build.Gen]:
     """More of the pool: the radios of the next profile seeds the session has not used (round and round)."""
     cfg = get_settings().cfg.mixes
     pool = [t for t in p.seeds(cfg.seeds * 4) if t.key not in st.seeds_used]
-    if not pool and not st.strict_language:
+    if not pool and not st.strict_filters:
         st.seeds_used.clear()
         pool = p.seeds(cfg.seeds * 4)
     seeds = pool[:REFILL_SEEDS]
@@ -700,7 +705,7 @@ def _refill(sid: str, rt: Runtime) -> None:
     chosen = []
     if v2:
         pool = [t for t in profile.seeds(get_settings().cfg.mixes.seeds * 4) if t.key not in rt.state.seeds_used]
-        if not pool and not rt.state.strict_language:
+        if not pool and not rt.state.strict_filters:
             rt.state.seeds_used.clear()
             pool = profile.seeds(get_settings().cfg.mixes.seeds * 4)
         chosen = pool[:REFILL_SEEDS]
@@ -933,7 +938,7 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
         best = (best or next((c for c in ok if familiar(c) == want_fam), None) or (ok[0] if ok else None)
                 or next((c for c in ranked if not seq or c.artist != seq[-1]), None))
         if best is None:
-            if not (st.strict_language or st.search_continuation):
+            if not (st.strict_filters or st.search_continuation):
                 break
             best = ranked[0]
         ranked.remove(best)
@@ -958,7 +963,7 @@ def _mood_preferences(mood: WaveMood, candidates: list[build.Cand], tags: dict[s
     opposing = genres.MOOD_GENRES[genres.MOOD_OPPOSITES[mood]]
     preferences = {}
     for c in candidates:
-        evidence = tags.get(playback_ref(c), set())
+        evidence = genres.expand(tags.get(playback_ref(c), set()))
         direction = bool(evidence & desired) - bool(evidence & opposing)
         if direction:
             preferences[c.track.ref] = MOOD_BONUS * direction
@@ -1437,6 +1442,13 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
                  if seed_artist else None)
     strict = language_policy is not None and language_policy.mode == "strict"
     local = await vocal.library_candidates(user.id, language_policy) if strict else []
+    if tuning and tuning.strict_genre and not seed:
+        wanted = {genres.normalize(tag) for tag in tuning.genres}
+        if strict:
+            tags = await genres.evidence({track.ref for track in local})
+            local = [track for track in local if genres.expand(tags.get(track.ref, set())) & wanted]
+        else:
+            local = await genres.library_candidates(wanted)
     state = State(taste_model=taste_model, language_policy=language_policy, mood=mood,
                   preset_id=preset_id, preset_revision=preset_revision, tuning=tuning,
                   unique_recordings=True, search_continuation=search,
@@ -1452,7 +1464,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
     rt = Runtime(user_id=user.id, mode=mode, state=state)
     profile = await _profile(rt, user)
     seeds: list[TasteTrack] = []
-    local_first = strict and preset_id is not None and seed is None and len(local) >= BATCH
+    local_first = seed is None and bool(local)
     if seed_track is None and seed_artist is None:
         if local_first and isinstance(profile, V2Profile):
             from app.mixes.taste_select import select_profile_seeds
@@ -1463,7 +1475,10 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
             seeds = await select_seeds(profile, cfg.seeds)
         else:
             seeds = profile.seeds(cfg.seeds) or await build.cold_seeds(profile, cfg.seeds)
-        if (profile.empty or not seeds) and not strict:
+        if not seeds and not strict and not local_first and not profile.empty:
+            seeds = [t for t in profile.tracks.values()
+                     if t.nd_song_id and t.score > 0 and t.artist and t.title][:cfg.seeds]
+        if (profile.empty or not seeds) and not strict and not local_first:
             raise WaveError(409, "Волне не от чего оттолкнуться: послушайте что-нибудь или выберите исполнителей")
     sid = uuid.uuid4().hex[:16]
     rt.state.seeds_used = [t.key for t in seeds]
@@ -1515,13 +1530,19 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         _rt[sid] = rt
         started = time.perf_counter()
         if local_first:
-            await absorb(rt, [build.GenResult(LANGUAGE_LIBRARY, local)])
+            await absorb(rt, [build.GenResult(LANGUAGE_LIBRARY if strict else GENRE_LIBRARY, local)])
         if seeds or seed_track is not None or seed_artist is not None:
             await _gather(sid, rt, list(generators(profile, seed_track, seed_artist, seeds).items()),
                           lambda: (not strict or local_first) and len(rt.state.pool) >= BATCH,
-                          defer=local_first and len(rt.state.pool) >= BATCH)
+                          defer=local_first and bool(rt.state.pool))
         if strict and not local_first:
             await absorb(rt, [build.GenResult(LANGUAGE_LIBRARY, local)])
+        if not rt.state.pool and not seed and not state.strict_filters:
+            liked = sorted((t for t in profile.tracks.values() if t.nd_song_id and t.score > 0),
+                           key=lambda t: -t.score)
+            fallback = [track.model_copy(update={"ref": f"nd:{t.nd_song_id}", "source": "nd", "id": t.nd_song_id})
+                        for t in liked[:200] if (track := build.taste_track(t)) is not None]
+            await absorb(rt, [build.GenResult("favorites", fallback)])
         log.debug("wave retrieval model=%s pool=%d pending=%d elapsed_ms=%.2f",
                   taste_model, len(rt.state.pool), len(rt.tasks), (time.perf_counter() - started) * 1000)
         tracks = await _hand_out(sid, rt, set(), first)

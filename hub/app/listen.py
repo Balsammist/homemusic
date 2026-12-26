@@ -65,6 +65,7 @@ from app.models import Track
 from app.matching.select import rank_candidates
 from app.net import Priority, in_background, make_client, priority_context
 from app.providers.base import FILE_REF, Candidate, StreamSource, TrackQuery, file_ref
+from app.providers.hitmoz import HitmozProvider
 from app.services import svc
 
 log = logging.getLogger(__name__)
@@ -451,12 +452,14 @@ async def open_stream(choice: Choice, range_header: str | None) -> tuple[httpx.R
     last = ""
     while True:
         cand = choice.candidate
+        failed_url = None
         for _ in range(2):
             try:
-                src = choice.source or await _upstream(choice)
+                src = choice.source or await _upstream(choice, failed_url)
             except ListenError as e:
                 last = str(e)
                 break
+            failed_url = src.url
             headers = httpx.Headers(src.client.headers)  # the provider's own (hitmoz: Accept-Language)
             headers.update(src.headers)
             headers["Accept-Encoding"] = "identity"
@@ -834,7 +837,7 @@ async def _opens(choice: Choice) -> bool:
     return resp.status_code in (200, 206)
 
 
-async def _upstream(choice: Choice) -> StreamSource:
+async def _upstream(choice: Choice, failed_url: str | None = None) -> StreamSource:
     global _http
     if choice.kind == "full":
         assert choice.candidate is not None
@@ -842,6 +845,8 @@ async def _upstream(choice: Choice) -> StreamSource:
         if provider is None:
             raise ListenError(404, "Источник отключён")
         try:
+            if failed_url and isinstance(provider, HitmozProvider):
+                return await provider.stream(choice.candidate, failed_url=failed_url)
             return await provider.stream(choice.candidate)
         except Exception as e:
             raise ListenError(502, str(e)) from e

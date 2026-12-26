@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date
 from pathlib import Path
 
@@ -165,11 +166,10 @@ async def provider(cfg):
 
 @respx.mock
 async def test_search_sends_accept_language(provider):
-    home = respx.get(f"{BASE}/").mock(side_effect=_lang_guard(fx("search_empty.html")))
     search = respx.get(f"{BASE}/search").mock(side_effect=_lang_guard(fx("search_kino.html")))
     res = await provider.search(TrackQuery(artist="Кино", title="Группа крови"), limit=5)
     assert len(res) == 5 and res[0].provider_id == "79436285"
-    assert home.called and search.call_count == 1
+    assert search.call_count == 1  # no preliminary home-page request
     assert search.calls.last.request.url.params["q"] == "Кино Группа крови"
     async with httpx.AsyncClient() as bare:  # without the header the (mocked) site refuses
         assert (await bare.get(f"{BASE}/search")).status_code == 403
@@ -177,7 +177,6 @@ async def test_search_sends_accept_language(provider):
 
 @respx.mock
 async def test_search_reads_second_page_only_when_needed(provider):
-    respx.get(f"{BASE}/").mock(return_value=httpx.Response(200, text=fx("search_empty.html")))
     p1 = respx.get(f"{BASE}/search").mock(return_value=httpx.Response(200, text=fx("search_kino.html")))
     p2 = respx.get(f"{BASE}/search/start/48").mock(return_value=httpx.Response(200, text=fx("search_empty.html")))
     await provider.search(TrackQuery(artist="Кино", title="Группа крови"), limit=10)
@@ -219,6 +218,7 @@ async def test_mirror_canonical_detects_real_host(cfg):
 @respx.mock
 async def test_no_domain_works(provider):
     for d in provider.cfg.domains:
+        respx.get(f"https://{d}/search").mock(return_value=httpx.Response(403))
         respx.get(f"https://{d}/").mock(return_value=httpx.Response(403))
     with pytest.raises(ProviderUnavailable):
         await provider.search(TrackQuery(artist="a", title="b"))
@@ -228,7 +228,7 @@ async def test_no_domain_works(provider):
 
 @respx.mock
 async def test_retry_on_429(provider):
-    respx.get(f"{BASE}/").mock(return_value=httpx.Response(200, text=""))
+    provider.cfg.domains = ["ru.hitmoz.org"]  # no other mirror to try
     route = respx.get(f"{BASE}/song/47829428").mock(
         side_effect=[httpx.Response(429), httpx.Response(200, text=fx("track_explicit.html"))]
     )
@@ -244,7 +244,6 @@ async def test_retry_on_429(provider):
 
 @respx.mock
 async def test_fetch_follows_redirect_to_cdn(provider, tmp_path):
-    respx.get(f"{BASE}/").mock(return_value=httpx.Response(200, text=""))
     respx.get(f"{BASE}/search").mock(return_value=httpx.Response(200, text=fx("search_kino.html")))
     respx.get(f"{BASE}/song/79436285").mock(return_value=httpx.Response(200, text=fx("track_kino.html")))
     cdn = "https://cdn12.deliciousoranges.com/s3/get/music/20250814/KINO_-_Gruppa_krovi_79436285.mp3"
@@ -267,7 +266,7 @@ async def test_fetch_follows_redirect_to_cdn(provider, tmp_path):
 async def test_fetch_rejects_html_and_tiny_files(provider, tmp_path):
     url = f"{BASE}/get/music/20250814/x_1.mp3"
     c = Candidate(provider="hitmoz", provider_id="1", artist="a", title="b", page_url="x", download_url=url)
-    route = respx.get(url).mock(return_value=httpx.Response(200, text="<html>blocked</html>"))
+    route = respx.get(path="/get/music/20250814/x_1.mp3").mock(return_value=httpx.Response(200, text="<html>blocked</html>"))
     with pytest.raises(ProviderError):
         await provider.fetch(c, tmp_path)
     route.return_value = httpx.Response(200, content=b"ID3" + b"\x00" * 1000, headers={"Content-Type": "audio/mpeg"})
@@ -286,7 +285,99 @@ async def test_fetch_never_uses_cuts(provider, tmp_path):
         download_url=f"{BASE}/get/cuts/0b/7f/hash/1/x_b128f0d284.mp3",
     )
     with respx.mock:
-        respx.get(f"{BASE}/").mock(return_value=httpx.Response(200, text=""))
         respx.get(f"{BASE}/song/1").mock(return_value=httpx.Response(200, text="<h1 class='p-track-title'>a - b</h1>"))
         with pytest.raises(ProviderError):
             await provider.fetch(c, tmp_path)
+
+
+@pytest.mark.parametrize("failure", [403, 404, 502, "network", "challenge", "redirect"])
+@respx.mock
+async def test_search_switches_away_from_healthy_root_and_remembers_mirror(provider, failure):
+    home = respx.get(BASE + "/").respond(200, html=f'<link rel="canonical" href="{BASE}/">')
+    assert await provider.base_url() == BASE
+    bad = respx.get(BASE + "/search")
+    if failure == "network":
+        bad.mock(side_effect=httpx.ConnectError("offline"))
+    elif failure == "challenge":
+        bad.respond(200, html="<h1>Unavailable</h1>")
+    elif failure == "redirect":
+        bad.respond(302, headers={"location": BASE + "/"})
+    else:
+        bad.respond(failure)
+    mirror = "https://rus.hitmotop.com"
+    good = respx.get(mirror + "/search").mock(side_effect=_lang_guard(fx("search_kino.html")))
+    for _ in range(2):
+        results = await provider.search(TrackQuery(artist="Кино", title="Группа крови"), limit=1)
+        assert results[0].page_url == mirror + "/song/79436285"
+    assert home.call_count == (2 if failure == "redirect" else 1)
+    assert bad.call_count == 1 and good.call_count == 2
+    assert good.calls.last.request.url.params["q"] == "Кино Группа крови"
+    assert (await provider.health())["domain"] == "rus.hitmotop.com"
+
+
+@respx.mock
+async def test_search_uses_configured_mirror_if_canonical_fails(provider):
+    provider.cfg.domains = ["rus.hitmotop.com"]
+    mirror = "https://rus.hitmotop.com"
+    respx.get(mirror + "/").respond(200, html=f'<link rel="canonical" href="{BASE}/">')
+    assert await provider.base_url() == BASE
+    bad = respx.get(BASE + "/search").respond(503)
+    good = respx.get(mirror + "/search").respond(200, text=fx("search_empty.html"))
+    assert await provider.search(TrackQuery(artist="x", title="y")) == []
+    assert bad.call_count == good.call_count == 1
+    assert await provider.base_url() == mirror
+
+
+@respx.mock
+async def test_stalled_search_gives_way_to_next_mirror_and_closes_pending_request(provider, monkeypatch):
+    monkeypatch.setattr("app.providers.hitmoz.MIRROR_DELAY_S", 0.01)
+    closed = asyncio.Event()
+
+    async def stalled(request):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    respx.get(BASE + "/search").mock(side_effect=stalled)
+    respx.get("https://rus.hitmotop.com/search").respond(200, text=fx("search_empty.html"))
+    assert await asyncio.wait_for(provider.search(TrackQuery(artist="x", title="y")), timeout=1) == []
+    assert closed.is_set()
+
+
+@respx.mock
+async def test_fetch_and_stream_prefer_the_working_page_mirror(provider, tmp_path):
+    respx.get(BASE + "/search").respond(503)
+    mirror = "https://rus.hitmotop.com"
+    respx.get(mirror + "/search").respond(200, text=fx("search_empty.html"))
+    await provider.search(TrackQuery(artist="x", title="y"))
+    path = "/get/music/20250814/x_1.mp3?token=a%2Fb"
+    c = Candidate(provider="hitmoz", provider_id="1", artist="a", title="b", page_url="x", download_url=BASE + path)
+    assert (await provider.stream(c)).url == mirror + path
+    assert (await provider.stream(c, failed_url=mirror + path)).url == BASE + path
+    stale = respx.get(mirror + path).respond(502)
+    good = respx.get(BASE + path).respond(200, content=MP3, headers={"content-type": "audio/mpeg"})
+    assert (await provider.fetch(c, tmp_path)).read_bytes() == MP3
+    assert stale.call_count == good.call_count == 1
+    assert c.download_url == BASE + path
+    cdn = "https://cdn.test/get/music/20250814/x_1.mp3"
+    assert (await provider.stream(c.model_copy(update={"download_url": cdn}))).url == cdn
+
+
+@respx.mock
+async def test_song_challenge_is_not_mistaken_for_a_healthy_page(provider):
+    respx.get(BASE + "/song/79436285").respond(200, html="<h1>Unavailable</h1>")
+    mirror = "https://rus.hitmotop.com"
+    respx.get(mirror + "/song/79436285").respond(200, text=fx("track_kino.html"))
+    candidate = parse_search(fx("search_kino.html"), BASE)[0]
+    enriched = await provider.enrich(candidate)
+    assert enriched.page_url == mirror + "/song/79436285"
+    assert enriched.bitrate_kbps == 320
+    assert (await provider.stream(enriched)).url.startswith(mirror + "/get/music/")
+
+
+@respx.mock
+async def test_real_empty_search_does_not_query_more_mirrors(provider):
+    first = respx.get(BASE + "/search").respond(200, text=fx("search_empty.html"))
+    assert await provider.search(TrackQuery(artist="x", title="y")) == []
+    assert first.call_count == 1

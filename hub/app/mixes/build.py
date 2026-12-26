@@ -49,6 +49,7 @@ GENERATOR_TITLES = {
     "yandex_similar": "Незнакомое: похожие Яндекса", "similar_artists": "Незнакомое: похожие исполнители",
     "new_releases": "Новинки", "yandex_wave": "Моя волна Яндекса",
     "listenbrainz": "Похожие исполнители по ListenBrainz",
+    "mood_playlist": "Плейлисты по настроению",
 }
 BANNED_VERSIONS = {"karaoke", "instrumental", "cover", "slowed", "sped up", "8d", "bass boosted", "remix", "live"}
 REJECT_REASONS = ("disliked", "version", "duration", "recent", "negative_score")  # `keep_reason`

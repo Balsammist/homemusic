@@ -258,6 +258,30 @@ class DeezerClient:
         data = await self._get(f"search/{kind}", {"q": q, "limit": limit})
         return list(data.get("data") or [])
 
+    async def playlist_candidates(self, theme: str) -> list[CatalogTrack]:
+        """Use matching public playlist metadata as a discovery source for one theme."""
+        async def produce():
+            hits = await self._search_raw("playlist", theme, 20)
+            playlists = list(dict.fromkeys(
+                item["id"] for item in hits
+                if _norm(item.get("title") or "") == _norm(theme)
+                and item.get("nb_tracks", 0) >= 40 and isinstance(item.get("id"), int)
+            ))[:2]
+            tracks = {}
+            for playlist in playlists:
+                try:
+                    page = await self._get(f"playlist/{playlist}/tracks", {"limit": PAGE_LIMIT})
+                except (CatalogNotFound, DeezerError, httpx.HTTPError):
+                    continue
+                for row in page.get("data") or []:
+                    if (row.get("id") and row.get("title") and (row.get("artist") or {}).get("name")
+                            and row.get("readable") is not False):
+                        tracks[row["id"]] = map_track(row).model_dump(mode="json")
+            return list(tracks.values()) or None
+
+        rows = await cached(_key("dz:playlist_candidates", theme), self.cfg.ttl_search_s, produce)
+        return [CatalogTrack.model_validate(row) for row in rows or []]
+
     async def search(
         self, q: str, kinds: tuple[str, ...] | list[str] = ("artist", "album", "track"), limit: int = 10
     ) -> SearchResults:

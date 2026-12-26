@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 PAGE_SIZE = 48
 MAX_SEARCH_PAGES = 2
 HEALTH_TTL_S = 600
+MIRROR_DELAY_S = 1.5  # allow a second search to start within the picker's four-second deadline
 MIN_AUDIO_BYTES = 100 * 1024
 EMPTY_SEARCH_TEXT = "По вашему запросу ничего не найдено"
 
@@ -143,6 +144,24 @@ def detect_canonical(html: str) -> str | None:
 
 def is_empty_search(html: str) -> bool:
     return EMPTY_SEARCH_TEXT in html
+
+
+def _matches_page(path: str, response: httpx.Response) -> bool:
+    """Reject HTTP 200 challenges and home-page redirects before caching a mirror or empty results."""
+    section = path.split("/", 2)[1]
+    selectors = {
+        "search": ".tracks__item[data-musmeta], ul.singers-list, ul.album-list",
+        "song": "h1.p-track-title, select.p-track-select option",
+        "artist": "h1.p-info-title, .breadcrumb .breadcrumb-item",
+        "album": "h1.p-info-title",
+    }
+    if section not in selectors:
+        return True
+    if response.url.path.split("/", 2)[1] != section:
+        return False
+    if section == "search" and is_empty_search(response.text):
+        return True
+    return HTMLParser(response.text).css_first(selectors[section]) is not None
 
 
 def parse_track_items(tree: HTMLParser | Node, base_url: str) -> list[Candidate]:
@@ -496,44 +515,32 @@ class HitmozProvider:
 
     # -- domains / health
 
-    async def _check_domains(self) -> str:
-        failed: set[str] = set()
-        errors: list[str] = []
+    def _mirrors(self) -> dict[str, str]:
+        """Unique origins in preference order, retaining the configured mirror behind a canonical URL."""
+        origins: dict[str, str] = {}
+        if self._base_url and time.monotonic() - self._checked_at < self.health_ttl_s:
+            origins[self._base_url] = self._health["configured"]
         for domain in self.cfg.domains:
-            url = domain if "://" in domain else f"https://{domain}/"
-            t0 = time.monotonic()
-            try:
-                resp = await request_with_backoff(
-                    self.client, "GET", url, limiter=self.limiter, headers=self.headers, retries=0,
-                    direct_fallback=self._direct,
-                )
-            except httpx.HTTPError as e:
-                failed.add(urlsplit(url).netloc)
-                errors.append(f"{domain}: {e!r}")
-                continue
-            latency = round((time.monotonic() - t0) * 1000, 1)
-            if resp.status_code != 200:
-                failed.add(urlsplit(url).netloc)
-                errors.append(f"{domain}: HTTP {resp.status_code}")
-                continue
-            base = _origin(str(resp.url))
-            canonical = detect_canonical(resp.text)
-            if canonical and canonical.startswith("http"):
-                canon_base = _origin(canonical)
-                if urlsplit(canon_base).netloc not in failed:
-                    base = canon_base
-            self._health = {
-                "provider": self.name,
-                "domain": urlsplit(base).netloc,
-                "base_url": base,
-                "configured": domain,
-                "ok": True,
-                "latency_ms": latency,
-                "checked_at": datetime.now(UTC).isoformat(),
-                "error": None,
-            }
-            log.info("hitmoz: using %s (via %s, %.0f ms)", base, domain, latency)
-            return base
+            origins.setdefault(_origin(domain if "://" in domain else f"https://{domain}"), domain)
+        return origins
+
+    def _remember(self, base: str, domain: str, started: float) -> str:
+        self._base_url = base
+        self._checked_at = time.monotonic()
+        self._health = {
+            "provider": self.name,
+            "domain": urlsplit(base).netloc,
+            "base_url": base,
+            "configured": domain,
+            "ok": True,
+            "latency_ms": round((self._checked_at - started) * 1000, 1),
+            "checked_at": datetime.now(UTC).isoformat(),
+            "error": None,
+        }
+        return base
+
+    def _unavailable(self, errors: list[str]) -> ProviderUnavailable:
+        self.invalidate()
         self._health = {
             "provider": self.name,
             "domain": None,
@@ -543,7 +550,34 @@ class HitmozProvider:
             "checked_at": datetime.now(UTC).isoformat(),
             "error": "; ".join(errors) or "no domains configured",
         }
-        raise ProviderUnavailable(f"hitmoz: ни один домен не отвечает ({'; '.join(errors)})")
+        return ProviderUnavailable(f"hitmoz: ни один домен не отвечает ({self._health['error']})")
+
+    async def _check_domains(self) -> str:
+        failed: set[str] = set()
+        errors: list[str] = []
+        for url, domain in self._mirrors().items():
+            t0 = time.monotonic()
+            try:
+                resp = await request_with_backoff(
+                    self.client, "GET", url + "/", limiter=self.limiter, headers=self.headers, retries=0,
+                    direct_fallback=self._direct,
+                )
+            except httpx.HTTPError as e:
+                failed.add(urlsplit(url).netloc)
+                errors.append(f"{domain}: {e!r}")
+                continue
+            if resp.status_code != 200:
+                failed.add(urlsplit(url).netloc)
+                errors.append(f"{domain}: HTTP {resp.status_code}")
+                continue
+            base = _origin(str(resp.url))
+            canonical = detect_canonical(resp.text)
+            if canonical and canonical.startswith(("http://", "https://")):
+                canon_base = _origin(canonical)
+                if urlsplit(canon_base).netloc not in failed:
+                    base = canon_base
+            return self._remember(base, domain, t0)
+        raise self._unavailable(errors)
 
     async def base_url(self, force: bool = False) -> str:
         """Healthy base URL (`https://host`), re-checked every ~10 min or after a failure."""
@@ -551,10 +585,8 @@ class HitmozProvider:
             fresh = time.monotonic() - self._checked_at < self.health_ttl_s
             if self._base_url and fresh and not force:
                 return self._base_url
-            self._base_url = None
-            self._checked_at = time.monotonic()
-            self._base_url = await self._check_domains()
-            return self._base_url
+            self.invalidate()
+            return await self._check_domains()
 
     def invalidate(self) -> None:
         """Forget the cached base URL (the next request re-runs the health check)."""
@@ -572,37 +604,55 @@ class HitmozProvider:
     # -- pages
 
     async def fetch_page(self, path: str, params: dict | None = None) -> tuple[str, str]:
-        """GET a site page (rate-limited, backoff, domain fallback). Returns (html, base_url)."""
-        last_error: Exception | None = None
-        for attempt in range(2):
-            base = await self.base_url()
-            url = base + path
+        """Use the requested page as the health check. A mirror can serve / while /search is down."""
+        mirrors = self._mirrors()
+        search = path == "/search" or path.startswith("/search/")
+        errors: list[str] = []
+
+        async def get(base: str) -> tuple[str, str, float] | None:
+            started = time.monotonic()
             try:
                 resp = await request_with_backoff(
-                    self.client,
-                    "GET",
-                    url,
-                    limiter=self.limiter,
-                    headers=self.headers,
-                    params=params,
-                    retries=self.retries,
-                    base_delay=self.base_delay,
+                    self.client, "GET", base + path, limiter=self.limiter, headers=self.headers, params=params,
+                    retries=self.retries if len(mirrors) == 1 else 0, base_delay=self.base_delay,
                     direct_fallback=self._direct,
                 )
             except httpx.HTTPError as e:
-                last_error = ProviderError(f"hitmoz: ошибка сети: {e!r}")
-                self.invalidate()
-                continue
-            if resp.status_code == 200:
-                return resp.text, _origin(str(resp.url))
-            if resp.status_code == 404:
+                errors.append(f"{base}: {type(e).__name__}")
+                return None
+            if resp.status_code == 404 and not search:
                 raise ProviderError(f"hitmoz: страница не найдена: {path}")
-            last_error = ProviderError(f"hitmoz: HTTP {resp.status_code} на {path}")
-            self.invalidate()
-            if attempt == 0:
-                log.warning("hitmoz: %s -> %s, re-checking domains", url, resp.status_code)
-        assert last_error is not None
-        raise last_error
+            if resp.status_code != 200:
+                errors.append(f"{base}: HTTP {resp.status_code}")
+                return None
+            if not _matches_page(path, resp):
+                errors.append(f"{base}: некорректная страница {path}")
+                return None
+            return resp.text, _origin(str(resp.url)), started
+
+        # Most requests use just one mirror. If a search stalls, give another mirror a chance
+        # before the caller times out. Keep both attempts rate-limited and cancel the loser.
+        remaining = list(mirrors)
+        pending: dict[asyncio.Task, str] = {}
+        try:
+            while remaining or pending:
+                if remaining and len(pending) < 2:
+                    base = remaining.pop(0)
+                    pending[asyncio.create_task(get(base))] = base
+                delay = MIRROR_DELAY_S if search and remaining and len(pending) == 1 else None
+                done, _ = await asyncio.wait(pending, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    base = pending.pop(task)
+                    if result := task.result():
+                        html, origin, started = result
+                        self._remember(origin, mirrors[base], started)
+                        return html, origin
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        raise self._unavailable(errors)
 
     # -- Provider API
 
@@ -620,8 +670,6 @@ class HitmozProvider:
             if is_empty_search(html):
                 break
             items = parse_search(html, base)
-            if page == 0 and not items and "tracks__item" not in html:
-                log.warning("hitmoz: search page without tracks and without empty marker (layout change?)")
             for c in items:
                 if c.provider_id not in seen:
                     seen.add(c.provider_id)
@@ -665,40 +713,47 @@ class HitmozProvider:
             update["cover_url"] = d["cover_url"]
         return c.model_copy(update=update)
 
-    async def fetch(self, c: Candidate, dest_dir: Path, on_progress: ProgressCb | None = None) -> Path:
-        """Download the selected full `/get/music/` file (302 -> CDN) to `dest_dir/hitmoz_<id>.mp3`."""
+    async def _file_urls(self, c: Candidate) -> list[str]:
+        """Refresh stale provider links without rewriting independent CDN URLs or changing the file path."""
         if not _is_full_download(c.download_url):
             c = await self.enrich(c)
-        if not _is_full_download(c.download_url):
-            raise ProviderError("hitmoz: нет ссылки на полный MP3")
-        assert c.download_url is not None
         url = c.download_url
-        if url.startswith("/"):
-            url = (await self.base_url()) + url
+        if not url or not _is_full_download(url):
+            raise ProviderError("hitmoz: нет ссылки на полный MP3")
+        mirrors = self._mirrors()
+        parts = urlsplit(url)
+        if not parts.path.startswith("/get/music/") or (parts.netloc and _origin(url) not in mirrors):
+            return [url]
+        if not mirrors:
+            raise ProviderUnavailable("hitmoz: нет настроенных зеркал")
+        suffix = parts._replace(scheme="", netloc="").geturl()
+        urls = [base + suffix for base in mirrors]
+        if time.monotonic() - self._checked_at >= self.health_ttl_s and url in urls:
+            urls.remove(url)
+            urls.insert(0, url)
+        return urls
+
+    async def fetch(self, c: Candidate, dest_dir: Path, on_progress: ProgressCb | None = None) -> Path:
+        """Download the selected full file, trying a different mirror before repeating a failed URL."""
+        urls = await self._file_urls(c)
         dest = Path(dest_dir) / f"hitmoz_{c.provider_id}.mp3"
         async with self.download_sem:
-            return await download_audio(
-                self.client,
-                url,
-                dest,
-                headers=self.headers,
-                limiter=self.limiter,
-                on_progress=on_progress,
-                retries=self.retries,
-                base_delay=self.base_delay,
-                label="hitmoz",
-            )
+            for url in urls:
+                try:
+                    return await download_audio(
+                        self.client, url, dest, headers=self.headers, limiter=self.limiter, on_progress=on_progress,
+                        retries=self.retries if len(urls) == 1 else 0, base_delay=self.base_delay, label="hitmoz",
+                    )
+                except ProviderError:
+                    if url == urls[-1]:
+                        raise
+                    log.warning("hitmoz: download from %s failed, trying next mirror", _origin(url))
+        raise ProviderError("hitmoz: нет ссылки на полный MP3")
 
-    async def stream(self, c: Candidate) -> StreamSource:
-        """The same full `/get/music/` file as `fetch`, for listening through the Hub."""
-        if not _is_full_download(c.download_url):
-            c = await self.enrich(c)
-        if not _is_full_download(c.download_url):
-            raise ProviderError("hitmoz: нет ссылки на полный MP3")
-        assert c.download_url is not None
-        url = c.download_url
-        if url.startswith("/"):
-            url = (await self.base_url()) + url
+    async def stream(self, c: Candidate, *, failed_url: str | None = None) -> StreamSource:
+        """Renew an expired CDN redirect, or switch mirrors if the provider URL itself failed."""
+        urls = await self._file_urls(c)
+        url = next((u for u in urls if u != failed_url), urls[0])
         return StreamSource(url=url, client=self.client, headers=dict(self.headers))
 
     async def aclose(self) -> None:

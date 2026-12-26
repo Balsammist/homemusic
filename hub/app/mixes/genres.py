@@ -14,7 +14,9 @@ ALIASES = {
     "vaihtoehtoinen": "alternative", "альтернативная музыка": "alternative",
     "alt rock": "alternative rock", "indie-rock": "indie rock", "dnb": "drum and bass",
     "drum & bass": "drum and bass", "рок": "rock", "метал": "metal", "эмбиент": "ambient",
-    "электроника": "electronic", "джаз": "jazz", "хип-хоп": "hip hop", "hip-hop": "hip hop",
+    "электроника": "electronic", "электронная музыка": "electronic", "elektro": "electronic",
+    "electro": "electronic", "поп": "pop", "танцевальная музыка": "dance",
+    "джаз": "jazz", "хип-хоп": "hip hop", "hip-hop": "hip hop",
 }
 PARENT = {
     "alternative rock": "rock", "art rock": "rock", "indie rock": "rock", "hard rock": "rock",
@@ -33,6 +35,7 @@ MOOD_GENRES = {
     "sad": {"sad", "melancholy", "melancholic", "sadcore", "slowcore", "dark ambient", "меланхолия"},
 }
 MOOD_TITLES = {"calm": "Спокойное", "energetic": "Энергичное", "happy": "Радостное", "sad": "Меланхоличное"}
+MOOD_PLAYLISTS = {"calm": "Chill Hits", "energetic": "Workout Hits", "happy": "Feel Good", "sad": "Sad Songs"}
 MOOD_OPPOSITES = {"calm": "energetic", "energetic": "calm", "happy": "sad", "sad": "happy"}
 NOISE = {"music", "favorite", "favorites", "seen live", "all", "unknown", "00s", "90s", "80s"}
 
@@ -70,3 +73,22 @@ async def evidence(refs: set[str]) -> dict[str, set[str]]:
     for ref, mbid in mbids.items():
         tags.setdefault(ref, set()).update(recorded.get(mbid, ()))
     return tags
+
+
+async def library_candidates(wanted: set[str]):
+    """Find tagged local files even when no external generator returns their catalog refs."""
+    from app.mixes.resolve import library_track
+
+    async with session_scope() as session:
+        rows = await session.stream_scalars(select(Track).where(
+            Track.nd_song_id.is_not(None), Track.genre.is_not(None),
+        ).order_by(Track.acquired_at.desc(), Track.id.desc()).execution_options(yield_per=200))
+        matches = []
+        async for row in rows:
+            if wanted & expand(set(re.split(r"[;,/]", row.genre))):
+                matches.append(library_track(row).model_copy(update={
+                    "ref": f"nd:{row.nd_song_id}", "source": "nd", "id": row.nd_song_id,
+                }))
+                if len(matches) >= 300:
+                    break
+        return matches

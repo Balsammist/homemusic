@@ -105,6 +105,15 @@ _CLAIMABLE = (
 async def _claim(worker_id: str) -> Job | None:
     now = utcnow()
     async with session_scope() as s:
+        # Even an empty UPDATE competes for SQLite's only writer slot.
+        # Keep the atomic claim below because workers can race after this read.
+        params = {"now": now, "bg": background_slots()}
+        ready = await s.scalar(
+            text(f"SELECT 1 FROM jobs WHERE {_CLAIMABLE} AND run_after <= :now LIMIT 1"),
+            params,
+        )
+        if ready is None:
+            return None
         row = (
             await s.execute(
                 text(
@@ -112,7 +121,7 @@ async def _claim(worker_id: str) -> Job | None:
                     f"WHERE id = (SELECT id FROM jobs WHERE {_CLAIMABLE} AND run_after <= :now "
                     "ORDER BY priority DESC, run_after, id LIMIT 1) RETURNING id"
                 ),
-                {"w": worker_id, "now": now, "bg": background_slots()},
+                {"w": worker_id, **params},
             )
         ).first()
         if row is None:

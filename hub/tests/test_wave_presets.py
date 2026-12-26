@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from app.mixes import wave
 from tests.support import app_client
 from tests.test_mixes import add_user
@@ -117,7 +119,14 @@ async def test_strict_genre_uses_verified_playback_tags_and_hierarchy(env, monke
     assert all(t["vocal_language_ref"] is None for t in result.json()["tracks"])
 
 
-async def test_strict_saved_wave_starts_without_waiting_for_remote_sources(env, monkeypatch):
+@pytest.mark.parametrize("options", [
+    {"preset_id": "russian"},
+    {"mood": "sad", "language_policy": {"mode": "strict", "languages": ["ru"]}},
+    {"tuning": {"genres": ["rock"], "strict_genre": True}},
+    {"mood": "sad", "language_policy": {"mode": "strict", "languages": ["ru"]},
+     "tuning": {"genres": ["rock"], "strict_genre": True}},
+])
+async def test_strict_wave_starts_without_waiting_for_remote_sources(env, monkeypatch, options):
     from app.db import session_scope
     from app.models import Track
 
@@ -133,12 +142,18 @@ async def test_strict_saved_wave_starts_without_waiting_for_remote_sources(env, 
         for i in range(10):
             session.add(Track(uid=f"fast-{i}", path=f"fast-{i}.flac", nd_song_id=f"fast-{i}",
                               artist=f"Артист {i}", title=f"Песня {i}", fingerprint=f"fast-{i}",
-                              duration_s=200, vocal_language_tags=["ru"]))
+                              duration_s=200, genre="Art Rock" if i < 7 else "Jazz",
+                              vocal_language_tags=["ru"] if i >= 2 else ["en"]))
     try:
-        result = await asyncio.wait_for(client.post("/api/wave/start", json={"preset_id": "russian"}), timeout=3)
+        result = await asyncio.wait_for(client.post("/api/wave/start", json=options), timeout=3)
         assert result.status_code == 200, result.text
         data = result.json()
         assert len(data["tracks"]) == 5
-        assert all(t["vocal_language_ref"].startswith("nd:fast-") for t in data["tracks"])
+        for track in data["tracks"]:
+            index = int(track["wave_playback_ref"].removeprefix("nd:fast-"))
+            if "tuning" in options:
+                assert index < 7
+            if "language_policy" in options or "preset_id" in options:
+                assert index >= 2 and track["vocal_language_ref"] == track["wave_playback_ref"]
     finally:
         remote.set()

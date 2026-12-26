@@ -423,7 +423,10 @@ pub fn install_fonts(widget: &impl IsA<gtk::Widget>) {
     let Some(map) = widget.as_ref().pango_context().font_map() else {
         return;
     };
-    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+    let assets = std::env::var_os("HOMEMUSIC_ASSETS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets"))
+        .join("fonts");
     for face in ["GoogleSans.ttf", "Roboto.ttf"] {
         if let Err(error) = map.add_font_file(assets.join(face)) {
             eprintln!("HomeMusic interface font {face}: {error}");

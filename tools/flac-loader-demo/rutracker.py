@@ -436,14 +436,25 @@ class Catalog:
         mb_patterns = [f'recording:"{title}"{artist}', f'recording:"{title}"']
         if query.version == ("live",):
             mb_patterns.insert(0, f'recording:"{title} (Live)"{artist}')
-        apple_url = "https://itunes.apple.com/search?" + urlencode({"term": headers, "entity": "song", "limit": 50})
+        params = {"term": headers, "entity": "song", "limit": 50}
+        # The default storefront can return «Kino» for «Кино». Ask for local
+        # credits first, without making different artist names equivalent.
+        storefronts = [{}]
+        if re.search(r"[А-Яа-яЁё]", query.artist or query.title):
+            storefronts.insert(0, {"country": "RU", "lang": "ru_ru"})
         rows = []
         successes = 0
-        try:
-            rows.extend(row for row in apple_rows(json.loads(catalog_bytes(apple_url))) if tracks_match(query, row))
-            successes += 1
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            pass
+        for storefront in storefronts:
+            apple_url = "https://itunes.apple.com/search?" + urlencode({**params, **storefront})
+            try:
+                body = json.loads(catalog_bytes(apple_url))
+                found = [row for row in apple_rows(body) if tracks_match(query, row)]
+                rows.extend(found)
+                successes += 1
+                if found:
+                    break
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                continue
         for pattern in dict.fromkeys(mb_patterns):
             url = "https://musicbrainz.org/ws/2/recording/?" + urlencode(
                 {"query": pattern, "fmt": "json", "limit": 18})

@@ -13,7 +13,7 @@ import sqlite3
 import sys
 import tempfile
 
-from rutracker import (FlacSearch, Query, Recording, Release, album_title, audit, automatic,
+from rutracker import (FlacSearch, Query, Recording, Release, TrackerLoginRequired, album_title, audit, automatic,
                        candidate_sidecar, cleanup_log, contains, cue_image_tracks, disc_rip_position,
                        identity_receipt, matching_cue, norm, read_cue, release_candidates, title_parts,
                        version_detail)
@@ -166,6 +166,8 @@ def preview(job, body, *, transfer=fetch_files):
         for search in ([False, True] if remembered else [True]):
             try:
                 choices = discover(job, row, remembered if not search else [], search=search, codec=codec)
+            except TrackerLoginRequired:
+                raise
             except ValueError as error:
                 if job.cancel.is_set():
                     raise
@@ -331,6 +333,8 @@ def release_preview(job, body, *, transfer=fetch_files):
             try:
                 choices = job.find_releases(valid[0], status, exhaustive=True, remembered=remembered,
                                             search=search, codec=codec, inspect_recordings=valid)
+            except TrackerLoginRequired:
+                raise
             except ValueError:
                 if job.cancel.is_set():
                     raise
@@ -411,6 +415,8 @@ def auto_download(job, body, retain=None):
         for cached in ([True, False] if remembered else [False]):
             try:
                 candidates = discover(job, row, remembered if cached else [], search=not cached, codec=codec)
+            except TrackerLoginRequired:
+                raise
             except ValueError as exc:
                 if not cached:
                     errors.append(str(exc))

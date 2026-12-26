@@ -128,6 +128,10 @@ def load_login(path):
     return settings
 
 
+class TrackerLoginRequired(ValueError):
+    """A different release or query cannot restore the account session."""
+
+
 class Marauder:
     def __init__(self, *, login_file=AUTH):
         self.http = build_opener(ProxyHandler({}), NoRedirect())
@@ -290,9 +294,9 @@ class Marauder:
         if body.get("errors"):
             code = body["errors"][0]["code"]
             if code == "no_credentials":
-                raise ValueError("Войдите в RuTracker в настройках загрузок HomeMusic.")
+                raise TrackerLoginRequired("Войдите в RuTracker в настройках загрузок HomeMusic.")
             if code in {"login_failed", "session_expired"}:
-                raise ValueError("RuTracker отклонил вход. Обновите сессию в настройках RuTracker.")
+                raise TrackerLoginRequired("Обновите сеанс RuTracker в настройках загрузок HomeMusic.")
             raise ValueError(f"RuTracker не ответил на поиск ({code}).")
         releases = []
         for hit in body.get("results") or []:
@@ -841,6 +845,10 @@ class FlacSearch:
                 raise ValueError("Поиск отменён.")
             try:
                 hits = self.api.search(query)
+            except TrackerLoginRequired:
+                if candidates:
+                    break
+                raise
             except ValueError as exc:
                 failures.append(str(exc))
                 continue

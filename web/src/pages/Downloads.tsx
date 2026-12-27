@@ -179,15 +179,14 @@ function DownloadRow({
               {w}
             </div>
           ))}
-          {item.status === 'awaiting_access' && item.error && <div className="mt-1 text-xs text-muted">{item.error}</div>}
-          {problem && item.error && <div className="mt-1 line-clamp-2 text-xs text-danger">{item.error}</div>}
-          {item.status === 'needs_review' && <div className="mt-1 text-xs font-medium text-warn">Нажмите, чтобы выбрать файл вручную</div>}
+          {(problem || item.can_retry === false) && item.error && <div className="mt-1 line-clamp-2 text-xs text-danger">{item.error}</div>}
+          {item.can_retry !== false && item.status === 'needs_review' && <div className="mt-1 text-xs font-medium text-warn">Нажмите, чтобы выбрать файл вручную</div>}
         </div>
       </Link>
       <div className="flex shrink-0 flex-col items-center">
-        {active && (item.provider !== 'rutracker' || item.status !== 'importing') ? (
+        {active && (item.can_retry !== false || item.status !== 'importing') ? (
           <IconButton icon="x" label="Отменить" busy={busy} onClick={onCancel} className="text-muted" />
-        ) : problem || item.status === 'cancelled' ? (
+        ) : item.can_retry !== false && (problem || item.status === 'cancelled') ? (
           <IconButton icon="refresh" label="Повторить" busy={busy} onClick={onRetry} className="text-muted" />
         ) : onPlay ? (
           <IconButton icon="play" label={`Слушать «${item.title}»`} onClick={onPlay} className="!text-accent" />

@@ -485,7 +485,7 @@ pub(super) fn latest_download(api: &Api, reference: &str) -> Option<Value> {
 pub(super) fn download_pending(value: &Value) -> bool {
     matches!(
         value["status"].as_str(),
-        Some("queued" | "awaiting_access" | "searching" | "downloading" | "tagging" | "importing")
+        Some("queued" | "searching" | "downloading" | "tagging" | "importing")
     )
 }
 
@@ -664,115 +664,11 @@ impl Ui {
                 .build(),
         );
 
-        let flac_row = hbox(4);
-        flac_row.set_visible(false);
-        let download_flac = gtk::Button::new();
-        download_flac.set_hexpand(true);
-        flac_row.append(&download_flac);
-        let check_flac = button("Проверить", None, "tonal");
-        check_flac.set_tooltip_text(Some("Доступность и параметры FLAC до скачивания"));
-        check_flac.set_widget_name("source-flac-preview");
-        flac_row.append(&check_flac);
-        let connect_flac = button("Подключить RuTracker", None, "tonal");
-        connect_flac.set_visible(false);
-        let weak = Rc::downgrade(self);
-        connect_flac.connect_clicked(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                ui.download_preferences();
-            }
-        });
-        flac_row.append(&connect_flac);
-        let payload = json!({"reference": track.reference, "artist": track.artist,
-                             "title": track.title, "album": track.album_title,
-                             "duration_s": track.duration_s.filter(|value| *value > 0.)});
-        download_flac.add_css_class("tonal");
-        download_flac.add_css_class("source-choice");
-        download_flac.add_css_class("source-flac-status");
-        download_flac.set_widget_name("source-download-flac");
-        let flac_content = vbox(5);
-        let flac_action = hbox(8);
-        flac_action.set_halign(gtk::Align::Center);
-        let icon = symbol("folder-download-symbolic");
-        let spinner = gtk::Spinner::new();
-        spinner.set_visible(false);
-        flac_action.append(&icon);
-        flac_action.append(&spinner);
-        let flac_title = label("Скачать FLAC", "");
-        flac_title.set_widget_name("source-flac-state");
-        flac_title.set_wrap(true);
-        flac_action.append(&flac_title);
-        flac_content.append(&flac_action);
-        let source_details = label("", "muted");
-        source_details.set_widget_name("source-flac-details");
-        source_details.set_wrap(true);
-        source_details.set_visible(false);
-        flac_content.append(&source_details);
-        let bar = gtk::ProgressBar::new();
-        bar.set_visible(false);
-        flac_content.append(&bar);
-        download_flac.set_child(Some(&flac_content));
-
-        let render_flac = Rc::new({
-            let button = download_flac.downgrade();
-            let check = check_flac.downgrade();
-            let u = Rc::downgrade(self);
-            move |item: &Value| {
-                let (Some(button), Some(u)) = (button.upgrade(), u.upgrade()) else { return };
-                let active = downloads::active(item);
-                let previewing = item["previewing"] == true;
-                if let Some(check) = check.upgrade() {
-                    check.set_sensitive(!active && !previewing);
-                }
-                let determinate = active && item["torrent"]["phase"] == "transfer"
-                    && item["torrent"]["received_bytes"].as_u64().unwrap_or_default() > 0;
-                let animated = (active || previewing) && item["status"] != "awaiting_access"
-                    && !determinate && motion::enabled(u.motion_mode.get());
-                spinner.set_spinning(animated);
-                spinner.set_visible(animated);
-                icon.set_visible(!animated);
-                let fraction = item["progress"].as_f64().unwrap_or_default().clamp(0., 1.);
-                if determinate {
-                    bar.set_visible(true);
-                    motion::fill_progress(&bar, fraction, u.motion_mode.get());
-                } else {
-                    bar.set_visible(false);
-                    bar.set_fraction(0.);
-                }
-                button.set_sensitive(!active && !previewing && item["status"] != "done");
-                let title = match item["status"].as_str() {
-                    _ if previewing => "Проверяем раздачу FLAC…".into(),
-                    _ if item["ready_to_confirm"] == true => "Подтвердить скачивание FLAC".into(),
-                    Some("done") => "FLAC скачан".into(),
-                    Some("awaiting_access") => "Ожидает доступа".into(),
-                    Some("queued" | "searching" | "downloading" | "tagging" | "importing") => downloads::description(item),
-                    Some("failed" | "needs_review" | "cancelled") => "Повторить загрузку FLAC".into(),
-                    _ => "Скачать FLAC".into(),
-                };
-                flac_title.set_text(&title);
-                let source = &item["torrent"]["candidate"];
-                let mut facts = Vec::new();
-                if let Some(error) = item["error"].as_str() {
-                    facts.push(downloads::failure_summary(error).to_owned());
-                }
-                if source.is_object() {
-                    facts.push(downloads::torrent_source(source));
-                    if let Some(release) = source["release"].as_str() {
-                        facts.push(release.to_owned());
-                    }
-                }
-                source_details.set_text(&facts.join(" · "));
-                source_details.set_visible(!facts.is_empty());
-                let tooltip = downloads::details(item)
-                    .or_else(|| source["release"].as_str().map(str::to_owned));
-                button.set_tooltip_text(tooltip.as_deref());
-            }
-        });
         let data = Rc::new(RefCell::new(Vec::<Source>::new()));
         let canonical = track.duration_s.filter(|n| *n > 0.);
         let weak = Rc::downgrade(self);
         let original = track.clone();
         let rows = Rc::new({
-            let flac_row = flac_row.clone();
             let data = data.clone();
             let list = list.downgrade();
             let rendered = RefCell::new(HashMap::new());
@@ -780,202 +676,9 @@ impl Ui {
                 let (Some(u), Some(list)) = (weak.upgrade(), list.upgrade()) else {
                     return;
                 };
-                u.render_audio_sources(&list, &flac_row, &original, &data, canonical, &mut rendered.borrow_mut());
+                u.render_audio_sources(&list, &original, &data, canonical, &mut rendered.borrow_mut());
             }
         });
-        let selection = Rc::new(RefCell::new(None::<String>));
-        let generation = Rc::new(Cell::new(0_u64));
-        let poll_flac = Rc::new({
-            let u = Rc::downgrade(self);
-            let page = page.downgrade();
-            let reference = track.reference.clone();
-            let render = render_flac.clone();
-            let generation = generation.clone();
-            let data = data.clone();
-            let rows = rows.clone();
-            move |mut id: Option<u64>| {
-                let (Some(u), Some(widget)) = (u.upgrade(), page.upgrade()) else { return };
-                let current = generation.get().wrapping_add(1);
-                generation.set(current);
-                let generation = generation.clone();
-                let page = widget.downgrade();
-                let render = render.clone();
-                let reference = reference.clone();
-                let u = Rc::downgrade(&u);
-                let data = data.clone();
-                let rows = rows.clone();
-                glib::spawn_future_local(async move {
-                    let mut failures = 0;
-                    while generation.get() == current && page.upgrade().is_some_and(|p| p.is_mapped()) {
-                        let Some(u) = u.upgrade() else { return };
-                        let api = u.api.clone();
-                        let reference = reference.clone();
-                        let (send, receive) = async_channel::bounded(1);
-                        if !u.net.run(move || {
-                            let result = if let Some(id) = id {
-                                api.get_with_timeout(&format!("/api/downloads/{id}"), Duration::from_secs(5))
-                            } else {
-                                api.query_with_timeout("/api/downloads",
-                                    &[("track_ref", &reference), ("torrent_codec", "flac"), ("limit", "3")],
-                                    Duration::from_secs(5))
-                                    .map(|value| {
-                                        let rows = value.as_array().into_iter().flatten()
-                                            .filter(|item| item["provider"] == "rutracker" && item["torrent_codec"] != "mp3");
-                                        rows.clone().find(|item| downloads::active(item))
-                                            .or_else(|| rows.into_iter().next()).cloned().unwrap_or(Value::Null)
-                                    })
-                            };
-                            let source = result.as_ref().ok().filter(|item| item["status"] == "done")
-                                .and_then(|item| item["nd_song_id"].as_str())
-                                .and_then(|id| api.query_with_timeout("/api/listen/source-info",
-                                    &[("ref", &format!("nd:{id}"))], Duration::from_secs(3)).ok())
-                                .and_then(|row| Source::from_value(&row));
-                            let _ = send.send_blocking((result, source));
-                        }) {
-                            return;
-                        }
-                        let result = receive.recv().await;
-                        if generation.get() != current {
-                            return;
-                        }
-                        match result {
-                            Ok((Ok(item), source)) => {
-                                if let Some(source) = source {
-                                    let mut records = data.borrow_mut();
-                                    records.retain(|entry| entry.reference != source.reference);
-                                    records.push(source);
-                                    drop(records);
-                                    rows();
-                                }
-                                failures = 0;
-                                id = item["id"].as_u64().or(id);
-                                render(&item);
-                                if !downloads::active(&item) {
-                                    return;
-                                }
-                            }
-                            _ => {
-                                failures += 1;
-                                if failures == 3 {
-                                    if id.is_some() {
-                                        render(&json!({"error": "Не удалось обновить состояние задачи Hub."}));
-                                    }
-                                    return;
-                                }
-                            }
-                        }
-                        glib::timeout_future(Duration::from_secs(2)).await;
-                    }
-                });
-            }
-        });
-        let on_map = poll_flac.clone();
-        let u = Rc::downgrade(self);
-        let action = flac_row.downgrade();
-        page.connect_map(move |_| {
-            let Some(u) = u.upgrade() else { return };
-            if let Some(action) = action.upgrade() { action.set_visible(false); }
-            let api = u.api.clone();
-            let (send, receive) = async_channel::bounded(1);
-            if details::reader_workers().run(move || {
-                let _ = send.send_blocking(api.rutracker_availability());
-            }) {
-                let action = action.clone();
-                let on_map = on_map.clone();
-                let connect_flac = connect_flac.clone();
-                glib::spawn_future_local(async move {
-                    if let (Ok(Ok(value)), Some(action)) = (receive.recv().await, action.upgrade())
-                        && value["can_queue_flac"].as_bool().or(value["enabled"].as_bool()) == Some(true)
-                    {
-                        action.set_visible(true);
-                        let access = value["access"].as_str();
-                        connect_flac.set_label(if access == Some("connect") {
-                            "Подключить RuTracker"
-                        } else {
-                            "Настройки RuTracker"
-                        });
-                        connect_flac.set_visible(value["manage_account"] == true
-                            && matches!(access, Some("connect" | "challenge" | "reauth")));
-                        on_map(None);
-                    }
-                });
-            }
-        });
-
-        let lookup_plan = Rc::new({
-            let u = Rc::downgrade(self);
-            let payload = payload.clone();
-            let render = render_flac.clone();
-            let selection = selection.clone();
-            let generation = generation.clone();
-            move || {
-                let Some(u) = u.upgrade() else { return };
-                let api = u.api.clone();
-                let request = json!({"tracks": [payload], "title": payload["title"]});
-                let (send, receive) = async_channel::bounded(1);
-                if !details::reader_workers().run(move || {
-                    let result = api.post_with_status("/api/downloads/rutracker/plan", request, Duration::from_secs(90));
-                    let _ = send.send_blocking(result);
-                }) {
-                    render(&json!({"error": "Поиск раздач занят."}));
-                    return;
-                }
-                let revision = generation.get().wrapping_add(1);
-                generation.set(revision);
-                let generation = generation.clone();
-                selection.replace(None);
-                render(&json!({"previewing": true}));
-                let render = render.clone();
-                let selection = selection.clone();
-                glib::spawn_future_local(async move {
-                    let result = receive.recv().await;
-                    if generation.get() != revision { return; }
-                    match result {
-                        Ok(Ok(plan)) if plan["selection"].is_string() => {
-                            selection.replace(plan["selection"].as_str().map(str::to_owned));
-                            render(&json!({"ready_to_confirm": true,
-                                "torrent": {"candidate": plan["groups"][0]["tracks"][0]["source"]}}));
-                        }
-                        Ok(Ok(plan)) => render(&json!({"error": plan["groups"][0]["error"].as_str()
-                            .unwrap_or("Подходящая раздача не найдена.")})),
-                        Ok(Err((_, message))) => render(&json!({"error": message})),
-                        Err(_) => render(&json!({"error": "Hub не вернул сведения о раздаче."})),
-                    }
-                });
-            }
-        });
-        let check_plan = lookup_plan.clone();
-        check_flac.connect_clicked(move |_| check_plan());
-
-        let u = Rc::downgrade(self);
-        download_flac.connect_clicked(move |_| {
-            let Some(u) = u.upgrade() else { return };
-            let (endpoint, body) = match selection.borrow_mut().take() {
-                Some(token) => ("/api/downloads/rutracker/confirm", json!({"selection": token})),
-                None => ("/api/downloads/rutracker/auto", payload.clone()),
-            };
-            let api = u.api.clone();
-            let (send, receive) = async_channel::bounded(1);
-            if !u.net.run(move || {
-                let result = api.post_with_status(endpoint, body, Duration::from_secs(8))
-                    .map_err(|(_, message)| message);
-                let _ = send.send_blocking(result);
-            }) {
-                render_flac(&json!({"error": "Очередь Hub занята."}));
-                return;
-            }
-            render_flac(&json!({"status": "queued"}));
-            let render = render_flac.clone();
-            let poll = poll_flac.clone();
-            glib::spawn_future_local(async move {
-                match receive.recv().await {
-                    Ok(Ok(item)) if item["item_id"].is_u64() => poll(item["item_id"].as_u64()),
-                    Ok(Err(message)) => render(&json!({"error": message})),
-                    _ => render(&json!({"error": "Hub не принял загрузку FLAC."})),
-                }
-            });
-        });
-
         let lookup = Rc::new(Cell::new(false));
         let weak = Rc::downgrade(self);
         let original = track.clone();
@@ -1182,7 +885,6 @@ impl Ui {
     fn render_audio_sources(
         self: &Rc<Self>,
         list: &gtk::Box,
-        download_flac: &gtk::Box,
         track: &Track,
         data: &Rc<RefCell<Vec<Source>>>,
         canonical: Option<f64>,
@@ -1323,21 +1025,10 @@ impl Ui {
                 list.reorder_child_after(&row, sibling.as_ref());
             }
             sibling = Some(row.upcast());
-            if seen.len() == 1 {
-                if download_flac.parent().is_some() {
-                    list.reorder_child_after(download_flac, sibling.as_ref());
-                } else {
-                    list.insert_child_after(download_flac, sibling.as_ref());
-                }
-                sibling = Some(download_flac.clone().upcast());
-            }
         }
         for (_, obsolete) in previous {
             list.remove(&obsolete);
         }
         rendered.retain(|reference, _| seen.contains(reference.as_str()));
-        if seen.is_empty() && download_flac.parent().is_none() {
-            list.append(download_flac);
-        }
     }
 }

@@ -24,7 +24,6 @@ mod collection_playback;
 mod queue;
 mod recommendation_events;
 mod ripple;
-mod rutracker;
 mod search;
 mod settings;
 mod taste;
@@ -312,12 +311,9 @@ struct Ui {
     album_article: gtk::Button,
     album_download: gtk::Button,
     downloads_jobs: gtk::Button,
-    download_group: gtk::DropDown,
     download_snapshot: RefCell<Value>,
     download_collapsed: RefCell<HashSet<u64>>,
     download_watch: Cell<u64>,
-    seeding_snapshot: RefCell<Value>,
-    rutracker_find: gtk::Button,
     playlist_create: gtk::Button,
     sort: gtk::DropDown,
     album_info: RefCell<Option<(String, String)>>,
@@ -711,16 +707,9 @@ pub fn build(app: &gtk::Application, present: bool) {
     let downloads_jobs = button("Задачи загрузки", None, "tonal");
     downloads_jobs.set_widget_name("download-jobs");
     tools.append(&downloads_jobs);
-    let download_group = gtk::DropDown::from_strings(&["Все задачи", "Обычные", "Торренты", "Раздача"]);
-    download_group.set_widget_name("download-group");
-    tools.append(&download_group);
     let album_download = button("Скачать", Some("folder-download-symbolic"), "tonal");
     album_download.set_widget_name("album-download");
     tools.append(&album_download);
-    let rutracker_find = button("FLAC с RuTracker", Some("system-search-symbolic"), "tonal");
-    rutracker_find.set_widget_name("rutracker-open");
-    rutracker_find.set_visible(false);
-    tools.append(&rutracker_find);
     tools.append(&create);
     let tools_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
@@ -1323,12 +1312,9 @@ pub fn build(app: &gtk::Application, present: bool) {
         album_article: album_article.clone(),
         album_download: album_download.clone(),
         downloads_jobs: downloads_jobs.clone(),
-        download_group: download_group.clone(),
         download_snapshot: RefCell::new(Value::Null),
         download_collapsed: RefCell::default(),
         download_watch: Cell::new(0),
-        seeding_snapshot: RefCell::new(Value::Null),
-        rutracker_find: rutracker_find.clone(),
         playlist_create: create.clone(),
         sort: sort.clone(),
         album_info: RefCell::new(None),
@@ -1610,14 +1596,6 @@ pub fn build(app: &gtk::Application, present: bool) {
     }
     {
         let u = Rc::downgrade(&ui);
-        download_group.connect_selected_notify(move |_| {
-            if let Some(u) = u.upgrade() && u.page.borrow().as_str() == "download_jobs" {
-                u.refresh_download_rows();
-            }
-        });
-    }
-    {
-        let u = Rc::downgrade(&ui);
         album_download.connect_clicked(move |_| {
             let Some(u) = u.upgrade() else { return };
             let route = u.page.borrow().clone();
@@ -1632,14 +1610,6 @@ pub fn build(app: &gtk::Application, present: bool) {
                 } else {
                     u.download_selection(&name, tracks);
                 }
-            }
-        });
-    }
-    {
-        let weak = Rc::downgrade(&ui);
-        rutracker_find.connect_clicked(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                ui.open_rutracker();
             }
         });
     }
@@ -2668,28 +2638,7 @@ impl Ui {
         self.album_article.set_visible(album);
         self.album_download.set_visible(album);
         self.downloads_jobs.set_visible(downloaded || jobs);
-        self.download_group.set_visible(jobs);
         self.downloads_jobs.set_label(if jobs { "Скачанное" } else { "Задачи загрузки" });
-        self.rutracker_find.set_visible(false);
-        if jobs || downloaded {
-            let api = self.api.clone();
-            let (send, receive) = async_channel::bounded(1);
-            if details::reader_workers().run(move || {
-                let _ = send.send_blocking(api.rutracker_availability());
-            }) {
-                let ui = Rc::downgrade(self);
-                let page = if jobs { "download_jobs" } else { "downloads" };
-                glib::spawn_future_local(async move {
-                    if let Ok(Ok(value)) = receive.recv().await
-                        && value["enabled"] == true
-                        && let Some(ui) = ui.upgrade()
-                        && ui.page.borrow().as_str() == page
-                    {
-                        ui.rutracker_find.set_visible(true);
-                    }
-                });
-            }
-        }
         self.playlist_create.set_visible(index);
         self.sort.set_visible(Self::list_sort_section(route).is_some() || route.starts_with("search:"));
         self.update_collection_header(route, false);
@@ -2785,7 +2734,6 @@ impl Ui {
             empty.set_text(match page.as_str() {
                 _ if self.page_loading.get() => "",
                 "downloads" => "Нет скачанных треков",
-                "download_jobs" if self.download_group.selected() == 3 => "Нет активных раздач",
                 "download_jobs" => "Нет задач загрузки",
                 "wave" | "wave_preview" => "Подборка «Моя волна»",
                 _ => "Нет треков",
@@ -2910,8 +2858,6 @@ impl Ui {
                     if !collapsed.remove(&batch) { collapsed.insert(batch); }
                     drop(collapsed);
                     self.refresh_download_rows();
-                } else if let Some(id) = path.strip_prefix("seed:") {
-                    self.open_seed(id);
                 } else if !path.is_empty() {
                     self.navigate(&path, false);
                 }
@@ -5274,12 +5220,6 @@ fn install_test_control(ui: &Rc<Ui>) {
                         {
                             tab.emit_clicked();
                         }
-                    } else if name == "download-source-kind"
-                        && let Some(row) = settings::test_widget(name).and_downcast::<gtk::Box>()
-                    {
-                        if let Some(control) = row.observe_children().item(index).and_downcast::<gtk::ToggleButton>() {
-                            control.emit_clicked();
-                        }
                     } else if let Some(widget) = settings::test_widget(name).and_downcast::<gtk::DropDown>() {
                         widget.set_selected(index);
                     }
@@ -5438,10 +5378,8 @@ fn install_test_control(ui: &Rc<Ui>) {
                 value["widget_active"] = json!(widget.as_ref().and_then(|w| w.downcast_ref::<gtk::Switch>())
                     .map(gtk::Switch::is_active));
                 value["widget_instance"] = json!(widget.as_ref().map(|widget| widget.as_ptr() as usize));
-                value["widget_choices"] = json!(if name == "download-source-kind" {
-                    widget.as_ref().and_then(|w| w.downcast_ref::<gtk::Box>()).map(|w| w.observe_children().n_items())
-                } else { None }.or_else(|| widget.and_downcast::<gtk::DropDown>()
-                    .and_then(|w| w.model()).map(|model| model.n_items())));
+                value["widget_choices"] = json!(widget.and_downcast::<gtk::DropDown>()
+                    .and_then(|w| w.model()).map(|model| model.n_items()));
             }
             if u.page.borrow().as_str() == "wave" {
                 value["wave_hint"] = json!(u.wave_hint.borrow().as_str());
@@ -5523,7 +5461,7 @@ fn install_test_control(ui: &Rc<Ui>) {
                 }
             }
             if u.settings_view.is_visible() || matches!(u.page.borrow().as_str(), "downloads" | "download_jobs") {
-                for name in ["pref-theme_mode", "connection-status", "download-status", "rutracker-status", "shortcut-settings", "shortcut-apply"] {
+                for name in ["pref-theme_mode", "connection-status", "download-status", "shortcut-settings", "shortcut-apply"] {
                     if let Some(widget) = settings::test_widget(name) {
                         value[name] = if let Some(label) = widget.downcast_ref::<gtk::Label>() {
                             json!(label.text().as_str())

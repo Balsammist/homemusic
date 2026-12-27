@@ -833,8 +833,6 @@ impl Ui {
                 if let Some(id) = path.strip_prefix("download:").or_else(|| path.strip_prefix("download-track:"))
                     .and_then(|id| id.parse().ok()) {
                     u.open_download(id);
-                } else if let Some(id) = path.strip_prefix("seed:") {
-                    u.open_seed(id);
                 } else if !path.is_empty() && !path.starts_with("download-batch:") {
                     u.navigate(&path, false);
                 }

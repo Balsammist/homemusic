@@ -73,23 +73,23 @@ export function DownloadDetailPage({ id }: { id: number }) {
           <div className="text-sm text-muted">
             {[item.artist, item.album].filter(Boolean).join(' · ')}
           </div>
-          {item.error && (item.status === 'awaiting_access' ? <Notice>{item.error}</Notice> : <Notice kind="error">{item.error}</Notice>)}
+          {item.error && <Notice kind="error">{item.error}</Notice>}
           {(item.warnings ?? []).map((w, i) => (
             <Notice key={i}>{warningText(w)}</Notice>
           ))}
-          {item.status === 'needs_review' && (
+          {item.can_retry !== false && item.status === 'needs_review' && (
             <Notice kind="info">Подходящий файл не найден автоматически. Выберите вариант ниже или вставьте ссылку на страницу трека.</Notice>
           )}
           {item.liked && item.status !== 'done' && (
             <Notice kind="info">Загрузка по ♥: песня попадёт в «Понравившиеся», когда файл скачается.</Notice>
           )}
           <div className="flex flex-wrap gap-2 pt-1">
-            {active && (item.provider !== 'rutracker' || item.status !== 'importing') ? (
+            {active && (item.can_retry !== false || item.status !== 'importing') ? (
               <Button small variant="danger" icon="x" busy={busy === 'cancel'} onClick={() => run('cancel', () => api.cancel(item.id))}>
                 Отменить
               </Button>
             ) : (
-              !active && item.status !== 'done' && (
+              item.can_retry !== false && !active && item.status !== 'done' && (
                 <Button small icon="refresh" busy={busy === 'retry'} onClick={() => run('retry', () => api.retry(item.id))}>
                   Повторить поиск
                 </Button>
@@ -115,7 +115,7 @@ export function DownloadDetailPage({ id }: { id: number }) {
           </div>
         )}
 
-        {item.status !== 'done' && (
+        {item.can_retry !== false && item.status !== 'done' && (
           <form onSubmit={submitUrl} className="card space-y-2 p-4">
             <Field label="Своя ссылка">
               <input
@@ -148,11 +148,11 @@ export function DownloadDetailPage({ id }: { id: number }) {
                     action={
                       isChosen ? (
                         <span className="text-sm text-accent">Выбран</span>
-                      ) : (
+                      ) : item.can_retry !== false ? (
                         <Button small icon="download" busy={busy === `c${i}`} disabled={busy !== null} onClick={() => run(`c${i}`, () => api.retry(item.id, { candidate_index: i }))}>
                           Скачать этот
                         </Button>
-                      )
+                      ) : null
                     }
                   />
                 </li>

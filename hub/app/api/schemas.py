@@ -421,42 +421,10 @@ class DownloadBatchOut(BaseModel):
     expanding: bool = False  # catalog refs are turned into items by a background job; `queued` doesn't count them
 
 
-class TorrentSourceOut(BaseModel):
-    source: str
-    release: str
-    format: str
-    size_bytes: int
-    reported_seeds: int
-    cue_image: bool
-    cue_verified: bool | None = None
-    audio_size_bytes: int | None = None
-    torrent_path: str | None = None
-    sample_rate_hz: int | None = None
-    declared_sample_rate_hz: int | None = None
-    declared_bits: int | None = None
-    bits: int | None = None
-
-
-class TorrentProgressOut(BaseModel):
-    phase: str
-    message: str | None = None
-    candidate: TorrentSourceOut | None = None
-    received_bytes: int | None = None
-    total_bytes: int | None = None
-    peers: int | None = None
-    seeds: int | None = None
-    announced_peers: int | None = None
-    first_byte_ms: int | None = None
-    download_rate: int | None = None
-    upload_rate: int | None = None
-    attempts: list[str] = Field(default_factory=list)
-    route_result: str | None = None
-
-
 class DownloadItemOut(BaseModel):
     id: int
+    can_retry: bool = True
     batch_id: int
-    batch_title: str | None = None
     status: str
     progress: float
     artist: str
@@ -465,8 +433,6 @@ class DownloadItemOut(BaseModel):
     provider: str | None = None
     error: str | None = None
     warnings: list[Any] = []
-    torrent: TorrentProgressOut | None = None
-    torrent_codec: str | None = None
     track_id: int | None = None
     nd_song_id: str | None = None  # Navidrome song once imported and scanned
     playlist_id: str | None = None  # target Navidrome playlist of the batch (Android: sync only that one offline)

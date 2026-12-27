@@ -31,7 +31,7 @@ from app.models import AiUsage, DownloadItem, Invite, Track, Upload, User, utcno
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
-ACTIVE = ("queued", "awaiting_access", "searching", "downloading", "tagging", "importing")
+ACTIVE = ("queued", "searching", "downloading", "tagging", "importing")
 ND_TIMEOUT_S = 8
 
 

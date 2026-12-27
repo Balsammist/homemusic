@@ -142,8 +142,7 @@ kept so a reviewed song can be inserted back into its requested place after retr
 Pending additions are also processed at startup and every 30 seconds to recover old blocked batches and retry
 Navidrome failures without requiring another download or scan. Separate batches follow submission order.
 
-Statuses: `queued, awaiting_access, searching, downloading, tagging, importing, done, failed, needs_review, cancelled`.
-A RuTracker item in `awaiting_access` is active, cancellable, and carries a public reason in `error`.
+Statuses: `queued, searching, downloading, tagging, importing, done, failed, needs_review, cancelled`.
 `needs_review`: show `candidates` so the user can pick one (retry with `candidate_index`) or paste a URL
 (hitmoz / hitmos.fm song page, YouTube or SoundCloud track).
 
@@ -152,30 +151,6 @@ that isn't a clean version (not an official YouTube Music copy: labels replace t
 re-upload titled "(без цензуры)" or uploaded before that date (`sources.reuploads`, its last few go to `candidates`).
 A possibly censored copy is the last resort and gets the warning «Возможна цензура: копий без цензуры не нашлось».
 A picked re-upload (`items[].candidate` with `extra.reupload`) is looked up in Deezer for its tags.
-
-### Shared RuTracker account
-
-Only an administrator can read or change `/api/downloads/rutracker/account`. The Hub uses Marauder’s
-own session. A successful browser login does not grant access to the Hub.
-
-`GET /api/downloads/rutracker/status` returns `enabled` and `mp3` for current readiness,
-`can_queue_flac` and `can_queue_mp3` for queue admission, and `access` and `message` for access state.
-Administrators also receive `manage_account` when the source is configured and enabled.
-Submit a recording to `POST /api/downloads/rutracker/auto` to reuse an exact local FLAC or automatically
-find and verify a release. A confirmed selection binds the item to that edition across retries.
-Hub checks transient outages at a shared interval and honors `Retry-After` before resuming waiting items.
-
-- `GET` reads the saved account state. `POST {"action":"check"}` verifies an active session and
-  the transport route. `connected` means a saved account. A check returns `available` and, when
-  tested, `session_verified` and `transport_ready`. An expired session requires reauthentication.
-  With no saved account the check requests the login page anonymously through the Hub proxy.
-  A site challenge can block this check before a password is tested.
-- `login` accepts `username` and `password`. Use `reauth` for a saved login. A `captcha` response includes
-  an image and an opaque `challenge`. Send that challenge with `answer` and the user's code in `answer`,
-  or use `refresh` for a new image. Keep the most recent challenge.
-- To remove a saved login, show a confirmation dialog first. Send `disconnect` with the current
-  `confirmation` value only after consent. It expires in 15 minutes and is bound to the administrator
-  and account. Network failures and expired sessions do not require deleting the shared account.
 
 ## Listening before download
 | Method | Path | Response |

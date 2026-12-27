@@ -365,7 +365,6 @@ export interface ProviderSearchOut {
 
 export type DownloadStatus =
   | 'queued'
-  | 'awaiting_access'
   | 'searching'
   | 'downloading'
   | 'tagging'
@@ -429,6 +428,7 @@ export interface DownloadBatchOut {
 
 export interface DownloadItemOut {
   id: number;
+  can_retry?: boolean;
   batch_id: number;
   status: DownloadStatus | string;
   progress: number;

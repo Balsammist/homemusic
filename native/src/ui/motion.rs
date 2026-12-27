@@ -253,26 +253,6 @@ pub(super) fn page(widget: &impl IsA<gtk::Widget>, mode: u32) {
     });
 }
 
-pub(super) fn fill_progress(bar: &gtk::ProgressBar, target: f64, mode: u32) {
-    let origin = bar.fraction();
-    if target <= origin || !bar.is_mapped() || !enabled(mode) {
-        bar.set_fraction(target);
-        return;
-    }
-    let start = glib::monotonic_time();
-    bar.add_tick_callback(move |bar, clock| {
-        let elapsed = (clock.frame_time() - start).max(0) as f64 / 1_000_000.;
-        if elapsed >= 0.24 || !enabled(mode) {
-            bar.set_fraction(target);
-            return glib::ControlFlow::Break;
-        }
-        let spring = 27. * elapsed;
-        let remaining = (1. + spring) * (-spring).exp();
-        bar.set_fraction(target - (target - origin) * remaining);
-        glib::ControlFlow::Continue
-    });
-}
-
 pub(super) fn state(widget: &gtk::Widget) -> (f64, f32) {
     let offset = widget
         .parent()

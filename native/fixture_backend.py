@@ -74,17 +74,7 @@ class Fixture:
         self.wave_strict_pending = False
         self.download_item = {'id': 707, 'artist': 'Fixture Artist', 'title': 'Failed Download',
                               'status': 'failed', 'error': 'Fixture source unavailable', 'progress': 0}
-        self.rutracker_reads = 0
-        self.auto_reads = 0
-        self.auto_success = False
-        self.seed_paused = False
-        self.plans = {}
-        self.confirmed_batch = []
-        self.torrent_settings = dict(manage_account=True, configured=True, enabled=True, flac=True, mp3=True, fallback=True, reuse=True, seeding=False)
-        self.torrent_source = dict(source='https://rutracker.org/forum/viewtopic.php?t=12',
-                                   release='Fixture discography', size_bytes=8720001, reported_seeds=14,
-                                   format='FLAC', cue_image=False, declared_bits=24, declared_sample_rate_hz=96000,
-                                   torrent_path='CD2/01.flac')
+        self.download_batch = []
         self.audio_picker_fallback = threading.Event()
         self.audio_picker_fallback.set()
         def chunk(kind,data):
@@ -102,104 +92,17 @@ class Fixture:
         if method == 'POST' and path == '/api/auth/login':
             return (200, {'ok': True}) if body == {'username': 'fixture', 'password': 'fixture'} else (401, {})
         if method == 'POST' and path == '/api/downloads':
-            return 200, {'id':'fixture-download'}
-        if method == 'POST' and path == '/api/downloads/rutracker/catalog':
-            return 200, [{'label': 'Noctilucent — Возвращение', 'selection': 'fixture-recording'}]
-        if method == 'POST' and path == '/api/downloads/rutracker/releases':
-            return 200, [{'label': 'Ночной маршрут · CD2/01.flac', 'selection': 'fixture-flac', 'auto': True}]
-        if method == 'POST' and path == '/api/downloads/rutracker':
-            return 200, {'item_id': 710}
-        if path == '/api/downloads/rutracker/account':
-            if method == 'GET':
-                return 200, dict(status='connected', username='fixture', confirmation='fixture-confirmation')
-            if body == {'action': 'check'}:
-                return 200, dict(status='connected', username='fixture', confirmation='fixture-confirmation',
-                                 available=False, message='Маршрут BitTorrent недоступен.')
-            return 400, {'detail': 'Unexpected account mutation'}
-        if path == '/api/downloads/rutracker/settings':
-            with self.lock:
-                if method == 'POST':
-                    self.torrent_settings.update(body)
-                return 200, dict(self.torrent_settings)
-        if path == '/api/downloads/rutracker/status':
-            ready = self.torrent_settings['configured'] and self.torrent_settings['enabled']
-            return 200, {'enabled': ready and self.torrent_settings['flac'], 'mp3': ready and self.torrent_settings['mp3'],
-                         'can_queue_flac': ready and self.torrent_settings['flac'], 'access': 'ready' if ready else 'disabled'}
-        if path == '/api/downloads/rutracker/seeding':
-            enabled = self.torrent_settings['seeding']
-            return 200, {'enabled': enabled, 'size_bytes': 9850000, 'limit_bytes': 4*1024**3, 'torrents': [
-                {'id': 'a'*40, 'release': 'Fixture discography', 'peers': 2, 'upload_rate': 10240,
-                 'uploaded_bytes': 400000, 'size_bytes': 9850000, 'paused': self.seed_paused,
-                 'ready': True}] if enabled else []}
-        if path == '/api/downloads/rutracker/seeding/' + 'a'*40 and method == 'POST':
-            self.seed_paused = body['action'] == 'pause'
-            return 200, {'ok': True}
-        if path == '/api/downloads/rutracker/seeding/restore' and method == 'POST':
-            return 200, {'results': [{'title': 'Fixture CUE', 'retained': False, 'error': 'Трек из CUE'}]}
-        if path == '/api/search/download-providers':
-            return 200, ['hitmoz', 'hitmos_fm']
-        if method == 'POST' and path == '/api/search/provider-details':
-            return 200, {'candidates': [
-                {'provider': 'hitmoz', 'provider_id': 'fast', 'title': 'Fixture Track',
-                 'duration_s': 45, 'bitrate_kbps': 320, 'extra': {'audio_ext': 'mp3', 'size_mb': 1.8}}
-                for ref in body['refs'] if ref == 'file:hitmoz:fast'], 'errors': []}
-        if method == 'POST' and path == '/api/downloads/rutracker/release-batches/44/retry':
-            failed = [item for item in self.confirmed_batch if item['status'] == 'failed']
-            for item in failed:
-                item.update(status='queued', error=None)
-            return 200, {'queued': len(failed)}
-        if method == 'POST' and path == '/api/downloads/rutracker/plan':
-            tracks = body['tracks']
-            token = f'fixture-plan-{len(self.plans)}'
-            self.plans[token] = tracks
-            groups = {}
-            for track in tracks:
-                key = track.get('group') or track.get('album')
-                group = groups.setdefault(key, {'album': track.get('album'), 'release': 'Fixture discography',
-                                               'size_bytes': 8720001, 'tracks': [], 'missing': []})
-                group['tracks'].append({'title': track['title'], 'source': self.torrent_source})
-            return 200, {'groups': list(groups.values()), 'selection': token}
-        if method == 'POST' and path == '/api/downloads/rutracker/confirm':
-            items = self.plans.get(body.get('selection'))
-            if not items:
-                return 409, {'detail': 'Expected preview token'}
-            self.auto_reads = 0
-            ids = [711] if len(items) == 1 else list(range(720, 720 + len(items)))
+            items = body.get('items') or []
             if len(items) > 1:
-                self.confirmed_batch = [
-                    {'id': id, 'batch_id': 44, 'batch_title': 'Fixture release', 'status': 'queued',
-                     'progress': 0, 'artist': track['artist'], 'title': track['title'], 'provider': 'rutracker'}
-                    for id, track in zip(ids, items)]
-                self.confirmed_batch[0].update(status='failed', error='Fixture peer disconnected')
-            return 200, {'item_id': ids[0], 'item_ids': ids}
-        if method == 'POST' and path == '/api/downloads/rutracker/preview':
-            return 200, self.torrent_source
-        if method == 'POST' and path == '/api/downloads/rutracker/auto/batch':
-            return 200, {'item_ids': list(range(720, 720 + len(body['tracks'])))}
-        if method == 'POST' and path == '/api/downloads/rutracker/auto':
-            if not body.get('artist') or not body.get('title'):
-                return 422, {'detail': 'Expected recording metadata'}
-            self.auto_reads = 0
-            return 200, {'item_id': 711}
-        if method == 'GET' and path == '/api/downloads/711':
-            self.auto_reads += 1
-            base = {'id': 711, 'provider': 'rutracker', 'status': 'downloading', 'progress': 0,
-                    'torrent': {'phase': 'transfer', 'received_bytes': 0, 'peers': 0, 'seeds': 0,
-                                'download_rate': 0, 'candidate': self.torrent_source}}
-            if self.auto_reads == 2:
-                base['torrent'].update(received_bytes=3488000, peers=4, seeds=2, download_rate=128*1024)
-                base['progress'] = .4
-            if self.auto_reads >= 3:
-                if self.auto_success:
-                    base.update(status='done', progress=1, nd_song_id='fixture-flac')
-                else:
-                    base.update(status='needs_review', error='Пиры перестали отдавать данные.')
-            return 200, base
-        if method == 'GET' and path == '/api/downloads/710':
-            self.rutracker_reads += 1
-            if self.rutracker_reads == 1:
-                return 200, {'status': 'downloading', 'progress': 0.6}
-            return 200, {'status': 'done', 'warnings': ['RuTracker · Совпадение подтверждено']}
+                self.download_batch = [
+                    dict(track, id=720 + i, batch_id=44, status='queued', progress=0)
+                    for i, track in enumerate(items)
+                ]
+                self.download_batch[0].update(status='failed', error='Fixture source unavailable')
+            return 200, {'id': 'fixture-download', 'queued': len(items)}
+        if method == 'POST' and path == '/api/downloads/items/720/retry' and self.download_batch:
+            self.download_batch[0].update(status='queued', error=None)
+            return 200, self.download_batch[0]
         if path in ('/api/downloads/707', '/api/downloads/items/707/retry'):
             with self.lock:
                 if method == 'POST':
@@ -303,15 +206,15 @@ class Fixture:
                          'tracks': [{**TRACKS[0], 'ref': 'nd:' + suffix, 'album_title': suffix}]}
         if path in ('/api/listen', '/api/listen/source-info'):
             refs = query.get('ref', [])
-            if len(refs) != 1 or refs[0] not in PLAYABLE_REFS | {"file:fixture:0", "file:fixture:1", "file:hitmoz:fast", "file:hitmos_fm:strong", "nd:fixture-flac"}:
+            if len(refs) != 1 or refs[0] not in PLAYABLE_REFS | {"file:fixture:0", "file:fixture:1", "file:hitmoz:fast", "file:hitmos_fm:strong"}:
                 return 422, {'detail': 'Unknown fixture track reference'}
             return 200, {
                 'stream_url': f'/api/listen/stream?ref={quote(refs[0], safe="")}' if self.listen_stream or query.get('compare') == ['1'] else '/fixture/audio.wav',
                 'kind': 'full' if refs[0].startswith('file:') else 'library',
                 'source_ref': refs[0], 'provider': 'Fixture',
-                'codec': 'flac' if refs[0] == 'nd:fixture-flac' else 'pcm_s16le',
-                'format': 'flac' if refs[0] == 'nd:fixture-flac' else 'wav',
-                'bitrate_kbps': 850 if refs[0] == 'nd:fixture-flac' else 256, 'size_bytes': len(self.audio),
+                'codec': 'pcm_s16le',
+                'format': 'wav',
+                'bitrate_kbps': 256, 'size_bytes': len(self.audio),
                 'duration_s': 45.0, 'downloaded': refs[0].startswith('nd:'),
             }
         if path == '/api/search' and query.get('q') == ['all']:
@@ -359,7 +262,7 @@ class Fixture:
                 {'id': 708, 'status': 'done', 'nd_song_id': 'fixture-2',
                  'title': 'A very long downloaded fixture track with enough text to change the player width',
                  'artist': 'Fixture Artist and a very long credit', 'album': 'A very long album title'},
-            ] if query.get('status') == ['done'] else [*self.confirmed_batch, dict(self.download_item)],
+            ] if query.get('status') == ['done'] else [*self.download_batch, dict(self.download_item)],
         }
         return (200, routes[path]) if path in routes else (404, {'detail': 'Unexpected fixture route'})
 
@@ -471,7 +374,7 @@ def backend(fixture=None):
                     headers['Set-Cookie'] = 'hm_session=fixture; Path=/'
             with fixture.lock:
                 recorded = {'method': self.command, 'path': path, 'query': query, 'status': status}
-                if path.startswith('/api/downloads/rutracker') or self.command == 'POST' and path == '/api/downloads':
+                if self.command == 'POST' and path == '/api/downloads':
                     recorded['body'] = body
                 fixture.requests.append(recorded)
             self.send_response(status)

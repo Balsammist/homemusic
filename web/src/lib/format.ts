@@ -138,14 +138,12 @@ export function percent(progress: number): number {
   return Math.max(0, Math.min(100, Math.round(p)));
 }
 
-export const DOWNLOAD_ACTIVE = ['queued', 'awaiting_access', 'searching', 'downloading', 'tagging', 'importing'];
+export const DOWNLOAD_ACTIVE = ['queued', 'searching', 'downloading', 'tagging', 'importing'];
 
 export function downloadStatusLabel(status: string, progress = 0): string {
   switch (status) {
     case 'queued':
       return 'В очереди';
-    case 'awaiting_access':
-      return 'Ожидает доступа';
     case 'searching':
       return 'Поиск';
     case 'downloading':

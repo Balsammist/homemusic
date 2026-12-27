@@ -24,13 +24,8 @@ pub(super) fn tracks(value: &Value) -> Vec<Track> {
         }).collect()
 }
 
-fn rows(value: &Value, group: u32, collapsed: &HashSet<u64>) -> Vec<Item> {
-    let visible = value.as_array().into_iter().flatten().filter(|item| item["star"] != true)
-        .filter(|item| match group {
-            1 => item["provider"] != "rutracker",
-            2 => item["provider"] == "rutracker",
-            _ => true,
-        });
+fn rows(value: &Value, collapsed: &HashSet<u64>) -> Vec<Item> {
+    let visible = value.as_array().into_iter().flatten().filter(|item| item["star"] != true);
     let mut batches = HashMap::<u64, Vec<&Value>>::new();
     for item in visible.clone() {
         if let Some(batch) = item["batch_id"].as_u64() {
@@ -59,8 +54,7 @@ fn rows(value: &Value, group: u32, collapsed: &HashSet<u64>) -> Vec<Item> {
             let attention = members.iter().filter(|item| failed(item)).count();
             let fraction = members.iter().map(|item| item["progress"].as_f64().unwrap_or_default())
                 .sum::<f64>() / members.len() as f64;
-            let name = item["batch_title"].as_str().filter(|value| !value.is_empty())
-                .or_else(|| item["album"].as_str()).unwrap_or("Группа загрузок");
+            let name = item["album"].as_str().unwrap_or("Группа загрузок");
             rows.push(Item::Card {
                 title: name.into(),
                 sub: format!("Готово {done}/{} · {:.0} % · в работе {working} · сбои {attention}",
@@ -79,48 +73,12 @@ fn rows(value: &Value, group: u32, collapsed: &HashSet<u64>) -> Vec<Item> {
 }
 
 pub(super) fn active(item: &Value) -> bool {
-    matches!(item["status"].as_str(), Some("queued" | "awaiting_access" | "searching" | "downloading" | "tagging" | "importing"))
-}
-
-pub(super) fn torrent_source(source: &Value) -> String {
-    let mut parts = vec!["RuTracker".into()];
-    if let Some(size) = source["size_bytes"].as_f64() {
-        parts.push(format!("{:.1} МБ", size / 1_000_000.));
-    }
-    if let Some(seeds) = source["reported_seeds"].as_u64() {
-        parts.push(format!("Сидов по данным трекера: {seeds}"));
-    }
-    if let Some((bits, rate)) = source["bits"].as_u64().zip(source["sample_rate_hz"].as_f64()) {
-        parts.push(format!("{bits} бит / {} кГц", rate / 1_000.));
-    } else if let Some((bits, rate)) = source["declared_bits"].as_u64().zip(source["declared_sample_rate_hz"].as_f64()) {
-        parts.push(format!("{bits} бит / {} кГц по названию", rate / 1_000.));
-    }
-    if source["cue_image"] == true {
-        parts.push(if source["cue_verified"] == true {
-            "Трек найден в CUE".into()
-        } else {
-            "Образ альбома · CUE нужно сверить".into()
-        });
-    }
-    parts.join(" · ")
-}
-
-pub(super) fn details(item: &Value) -> Option<String> {
-    let attempts = item["torrent"]["attempts"].as_array();
-    attempts.filter(|rows| !rows.is_empty())
-        .map(|rows| rows.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
-        .or_else(|| item["error"].as_str().filter(|error| error.contains(" · ")).map(str::to_owned))
-}
-
-pub(super) fn failure_summary(error: &str) -> &str {
-    error.strip_prefix("Подтверждённый FLAC не найден. ")
-        .and_then(|details| details.split(" · ").next()).unwrap_or(error)
+    matches!(item["status"].as_str(), Some("queued" | "searching" | "downloading" | "tagging" | "importing"))
 }
 
 pub(super) fn description(item: &Value) -> String {
     let status = match item["status"].as_str() {
         Some("queued") => "В очереди",
-        Some("awaiting_access") => "Ожидает доступа",
         Some("searching") => "Поиск источника",
         Some("downloading") => "Скачивание",
         Some("tagging") => "Добавление метаданных",
@@ -132,30 +90,7 @@ pub(super) fn description(item: &Value) -> String {
         _ => "Статус неизвестен",
     };
     if let Some(error) = item["error"].as_str().filter(|error| !error.is_empty()) {
-        if item["status"] == "awaiting_access" {
-            return format!("{status} · {error}");
-        }
-        if item["provider"] == "rutracker" {
-            return failure_summary(error).into();
-        }
         format!("{status} · {error}")
-    } else if matches!(item["status"].as_str(), Some("searching" | "downloading")) && item["torrent"].is_object() {
-        let torrent = &item["torrent"];
-        if torrent["phase"] == "transfer" {
-            let peers = torrent["peers"].as_u64().unwrap_or_default();
-            let seeds = torrent["seeds"].as_u64().unwrap_or_default();
-            let rate = torrent["download_rate"].as_f64().unwrap_or_default() / 1024.;
-            let action = if torrent["received_bytes"].as_u64().unwrap_or_default() > 0 {
-                format!("Скачивание · {:.0} %", item["progress"].as_f64().unwrap_or(0.) * 100.)
-            } else {
-                "Ожидаем данные от пиров".into()
-            };
-            let announced = torrent["announced_peers"].as_u64()
-                .filter(|_| peers == 0).map(|count| format!(" · трекер сообщил: {count}")).unwrap_or_default();
-            format!("{action} · пиров {peers} · сидов {seeds} · ↓ {rate:.0} КиБ/с{announced}")
-        } else {
-            torrent["message"].as_str().unwrap_or(status).into()
-        }
     } else if item["status"] == "downloading" {
         let progress = item["progress"].as_f64().unwrap_or(0.).clamp(0., 1.);
         format!("{status} · {:.0} %", progress * 100.)
@@ -165,7 +100,7 @@ pub(super) fn description(item: &Value) -> String {
 }
 
 fn failed(item: &Value) -> bool {
-    matches!(item["status"].as_str(), Some("failed" | "needs_review"))
+    item["can_retry"] != false && matches!(item["status"].as_str(), Some("failed" | "needs_review"))
 }
 
 #[derive(Clone)]
@@ -190,42 +125,6 @@ impl SourceChoices {
 
     fn selected(&self) -> Option<String> {
         self.ids.borrow().get(self.widget.selected() as usize).cloned()
-    }
-}
-
-#[derive(Clone)]
-struct FormatChoices {
-    widget: gtk::Box,
-    regular: gtk::ToggleButton,
-    flac: gtk::ToggleButton,
-    mp3: gtk::ToggleButton,
-}
-
-impl FormatChoices {
-    fn new() -> Self {
-        let widget = hbox(5);
-        widget.set_widget_name("download-source-kind");
-        widget.update_property(&[gtk::accessible::Property::Label("Формат скачивания")]);
-        let regular = Self::chip("Авто");
-        let flac = Self::chip("FLAC");
-        let mp3 = Self::chip("MP3");
-        flac.set_group(Some(&regular));
-        mp3.set_group(Some(&regular));
-        regular.set_active(true);
-        widget.append(&regular);
-        Self { widget, regular, flac, mp3 }
-    }
-
-    fn chip(text: &str) -> gtk::ToggleButton {
-        let chip = gtk::ToggleButton::with_label(text);
-        chip.add_css_class("download-chip");
-        chip
-    }
-
-    fn selected(&self) -> &'static str {
-        if self.flac.is_active() { "flac" }
-        else if self.mp3.is_active() { "mp3" }
-        else { "regular" }
     }
 }
 
@@ -324,11 +223,10 @@ fn download_candidate(
     row
 }
 
-fn set_download_summary(summary: &gtk::Label, count: usize, total: usize, codec: &str) {
+fn set_download_summary(summary: &gtk::Label, count: usize, total: usize) {
     let selection = if count == 1 && total == 1 { "1 трек".to_owned() }
         else { format!("Выбрано треков: {count} из {total}") };
-    let format = match codec { "flac" => "FLAC", "mp3" => "MP3", _ => "Авто" };
-    summary.set_text(&format!("{selection} · {format}"));
+    summary.set_text(&selection);
 }
 
 #[derive(Clone)]
@@ -486,49 +384,14 @@ impl PreviewState {
 
 impl Ui {
     pub(super) fn filtered_download_rows(&self) -> Vec<Item> {
-        let group = self.download_group.selected();
-        if group != 3 {
-            return rows(&self.download_snapshot.borrow(), group, &self.download_collapsed.borrow());
-        }
-        let seeding = self.seeding_snapshot.borrow();
-        seeding["torrents"].as_array().into_iter().flatten().map(|seed| {
-            let peers = seed["peers"].as_u64().unwrap_or_default();
-            let rate = seed["upload_rate"].as_f64().unwrap_or_default() / 1024.;
-            let sent = seed["uploaded_bytes"].as_f64().unwrap_or_default() / 1_000_000.;
-            let state = seed["error"].as_str().unwrap_or(if seed["paused"] == true || seed["enabled"] == false {
-                "На паузе"
-            } else if seed["ready"] == true {
-                if peers > 0 { "Раздаётся" } else { "Ожидает пиров" }
-            } else {
-                "Проверка сохранённых блоков"
-            });
-            let id = text(seed, "id");
-            Item::Card { title: text(seed, "release"),
-                sub: format!("{state} · пиров {peers} · ↑ {rate:.0} КиБ/с · отдано {sent:.1} МБ"),
-                path: if id.is_empty() { String::new() } else { format!("seed:{id}") }, cover: String::new() }
-        }).collect()
+        rows(&self.download_snapshot.borrow(), &self.download_collapsed.borrow())
     }
 
     pub(super) fn update_download_summary(&self) {
-        let group = self.download_group.selected();
-        if group == 3 {
-            let seeding = self.seeding_snapshot.borrow();
-            let state = seeding["error"].as_str().unwrap_or(match seeding["enabled"].as_bool() {
-                Some(true) => "Отдача через прямое подключение BitTorrent",
-                Some(false) => "Раздача выключена в настройках",
-                _ => "Получаем состояние раздач…",
-            });
-            if let Some((used, max)) = seeding["size_bytes"].as_f64().zip(seeding["limit_bytes"].as_f64()) {
-                self.subtitle.set_text(&format!("{state} · {:.2} из {:.0} ГиБ", used / 1024_f64.powi(3), max / 1024_f64.powi(3)));
-            } else {
-                self.subtitle.set_text(state);
-            }
-        } else {
-            let data = self.download_snapshot.borrow();
-            let visible = data.as_array().into_iter().flatten().filter(|item| item["star"] != true);
-            let active = visible.clone().filter(|item| active(item)).count();
-            self.subtitle.set_text(&format!("В работе: {active} · задач: {}", visible.count()));
-        }
+        let data = self.download_snapshot.borrow();
+        let visible = data.as_array().into_iter().flatten().filter(|item| item["star"] != true);
+        let active = visible.clone().filter(|item| active(item)).count();
+        self.subtitle.set_text(&format!("В работе: {active} · задач: {}", visible.count()));
     }
 
     pub(super) fn refresh_download_rows(&self) {
@@ -552,14 +415,12 @@ impl Ui {
                 let (send, receive) = async_channel::bounded(1);
                 if !u.net.run(move || {
                     let jobs = api.query_with_timeout("/api/downloads", &[("limit", "500")], Duration::from_secs(5));
-                    let seeding = api.get_with_timeout("/api/downloads/rutracker/seeding", Duration::from_secs(5));
-                    let _ = send.send_blocking((jobs, seeding));
+                    let _ = send.send_blocking(jobs);
                 }) { continue; }
                 drop(u);
-                let (Some(u), Ok((jobs, seeding))) = (ui.upgrade(), receive.recv().await) else { return };
+                let (Some(u), Ok(jobs)) = (ui.upgrade(), receive.recv().await) else { return };
                 if u.download_watch.get() != generation || u.page.borrow().as_str() != "download_jobs" { return; }
                 if let Ok(jobs) = jobs { u.download_snapshot.replace(jobs); }
-                if let Ok(seeding) = seeding { u.seeding_snapshot.replace(seeding); }
                 if !u.page_loading.get() { u.refresh_download_rows(); }
             }
         });
@@ -569,7 +430,7 @@ impl Ui {
         let ids = self.download_snapshot.borrow().as_array().into_iter().flatten()
             .filter(|item| item["batch_id"].as_u64() == Some(batch))
             .filter(|item| if action == "retry" { failed(item) } else {
-                matches!(item["status"].as_str(), Some("queued" | "awaiting_access" | "searching" | "downloading"))
+                matches!(item["status"].as_str(), Some("queued" | "searching" | "downloading"))
             })
             .filter_map(|item| item["id"].as_u64()).collect::<Vec<_>>();
         let count = ids.len();
@@ -577,21 +438,6 @@ impl Ui {
         let api = self.api.clone();
         let tx = self.tx.clone();
         if !self.net.run(move || {
-            if action == "retry" {
-                let route = format!("/api/downloads/rutracker/release-batches/{batch}/retry");
-                match api.post_with_status(&route, json!({}), Duration::from_secs(8)) {
-                    Ok(value) => {
-                        let count = value["queued"].as_u64().unwrap_or_default();
-                        let _ = tx.send_blocking(Event::Notice(Ok(Value::Null), format!("Отправлено на повтор: {count}")));
-                        return;
-                    }
-                    Err((Some(404), _)) => {}
-                    Err((_, message)) => {
-                        let _ = tx.send_blocking(Event::Notice(Err(message), String::new()));
-                        return;
-                    }
-                }
-            }
             let mut ok = 0;
             let mut last = String::new();
             for id in ids {
@@ -604,75 +450,6 @@ impl Ui {
             let result = if last.is_empty() { Ok(Value::Null) } else { Err(format!("{message}: {ok} из {count} · {last}")) };
             let _ = tx.send_blocking(Event::Notice(result, format!("{message}: {ok}")));
         }) { self.notice("Очередь Hub занята.", true); }
-    }
-
-    pub(super) fn open_seed(self: &Rc<Self>, id: &str) {
-        let snapshot = self.seeding_snapshot.borrow();
-        let Some(row) = snapshot["torrents"].as_array().into_iter().flatten().find(|row| row["id"] == id) else {
-            return;
-        };
-        let row = row.clone();
-        drop(snapshot);
-        let reader = viewer::Reader::new(&self.window, "Раздача", (490, 303));
-        let content = vbox(12);
-        content.add_css_class("download-dialog");
-        let title = label(&text(&row, "release"), "section-title");
-        title.set_wrap(true);
-        content.append(&title);
-        let size = row["size_bytes"].as_f64().unwrap_or_default() / 1_000_000.;
-        let sent = row["uploaded_bytes"].as_f64().unwrap_or_default() / 1_000_000.;
-        content.append(&label(&format!("Хранится {size:.1} МБ · отдано {sent:.1} МБ"), "muted"));
-        let status = label("", "muted");
-        status.set_wrap(true);
-        content.append(&status);
-        let actions = hbox(8);
-        let (action, name) = if row["paused"] == true { ("resume", "Возобновить") } else { ("pause", "Пауза") };
-        let pause = button(name, None, "tonal");
-        pause.set_widget_name("torrent-seed-pause");
-        let remove = button("Освободить место", None, "flat");
-        actions.append(&pause);
-        actions.append(&remove);
-        content.append(&actions);
-        reader.panel(&content, None);
-        let confirmation = Cell::new(false);
-        for (button, action) in [(pause, action), (remove, "remove")] {
-            let ui = Rc::downgrade(self);
-            let reader = Rc::downgrade(&reader);
-            let id = id.to_owned();
-            let status = status.downgrade();
-            let confirmation = confirmation.clone();
-            button.connect_clicked(move |button| {
-                let (Some(u), Some(status)) = (ui.upgrade(), status.upgrade()) else { return };
-                if action == "remove" && !confirmation.replace(true) {
-                    status.set_text("Будут удалены сохранённые блоки. Файлы медиатеки останутся доступны.");
-                    button.set_label("Удалить блоки");
-                    return;
-                }
-                let api = u.api.clone();
-                let path = format!("/api/downloads/rutracker/seeding/{id}");
-                let (send, receive) = async_channel::bounded(1);
-                if !u.net.run(move || {
-                    let result = api.post_with_status(&path, json!({"action": action}), Duration::from_secs(15));
-                    let _ = send.send_blocking(result);
-                }) { return; }
-                button.set_sensitive(false);
-                let reader = reader.clone();
-                let button = button.downgrade();
-                glib::spawn_future_local(async move {
-                    match receive.recv().await {
-                        Ok(Ok(_)) => { if let Some(reader) = reader.upgrade() { reader.close(); } }
-                        Ok(Err((_, message))) => {
-                            status.set_text(&message);
-                            if let Some(button) = button.upgrade() { button.set_sensitive(true); }
-                        }
-                        Err(_) => {
-                            status.set_text("Hub не обновил раздачу.");
-                            if let Some(button) = button.upgrade() { button.set_sensitive(true); }
-                        }
-                    }
-                });
-            });
-        }
     }
 
     pub(super) fn download_release(self: &Rc<Self>, title: &str, paths: Vec<String>) {
@@ -915,14 +692,7 @@ impl Ui {
                 .hscrollbar_policy(gtk::PolicyType::Never).build();
             body.append(&scroller);
         }
-        let source_heading = hbox(12);
-        let caption = download_sources_title("Версия для скачивания");
-        caption.set_hexpand(true);
-        source_heading.append(&caption);
-        let kind = FormatChoices::new();
-        source_heading.append(&kind.widget);
-        body.append(&source_heading);
-
+        body.append(&download_sources_title("Версия для скачивания"));
         let default_provider = SourceChoices::new("download-default-provider", "auto", "Автоматически");
         let providers_box = vbox(7);
         let provider_group = gtk::CheckButton::new();
@@ -937,12 +707,6 @@ impl Ui {
             });
         }
         body.append(&providers_box);
-        let torrent_note = button("Без фрагмента", None, "tonal download-action");
-        torrent_note.set_sensitive(false);
-        let torrent_card = download_candidate("RuTracker", "Состав, точные файлы и размер после проверки раздач", None, Some(&torrent_note));
-        torrent_card.set_visible(false);
-        body.append(&torrent_card);
-
         let status = label(warning.unwrap_or_default(), "muted download-caption");
         status.set_wrap(true);
         status.set_widget_name("download-confirm-status");
@@ -1237,18 +1001,6 @@ impl Ui {
         let submit = button("Скачать", None, "primary download-action");
         submit.set_widget_name("download-confirm");
         content.append(&preview_strip);
-        let plan_details = gtk::Expander::new(Some("Раздачи и состав"));
-        plan_details.set_widget_name("download-plan-details");
-        plan_details.add_css_class("download-plan");
-        plan_details.set_visible(false);
-        let description = label("", "muted download-caption");
-        description.set_wrap(true);
-        description.set_selectable(true);
-        let plan_scroll = gtk::ScrolledWindow::builder().child(&description)
-            .propagate_natural_height(true).max_content_height(180)
-            .hscrollbar_policy(gtk::PolicyType::Never).build();
-        plan_details.set_child(Some(&plan_scroll));
-        body.append(&plan_details);
         let stack = gtk::Stack::new();
         stack.set_vhomogeneous(false);
         stack.set_vexpand(true);
@@ -1257,7 +1009,7 @@ impl Ui {
         let footer_text = vbox(3);
         footer_text.set_hexpand(true);
         let summary = label("", "download-summary");
-        set_download_summary(&summary, count, count, "regular");
+        set_download_summary(&summary, count, count);
         footer_text.append(&summary);
         status.set_ellipsize(gtk::pango::EllipsizeMode::End);
         status.set_lines(2);
@@ -1334,35 +1086,20 @@ impl Ui {
                 }
             });
         }
-        let selection = Rc::new(RefCell::new(None::<String>));
-        let plan_revision = Rc::new(Cell::new(0_u64));
         if let Some(flow) = &flow {
             let Some(outer) = flow.stack.upgrade() else { return };
             if let Some(previous) = outer.child_by_name("options") { outer.remove(&previous); }
             outer.add_named(&panel, Some("options"));
             outer.set_visible_child_name("options");
-            kind.regular.grab_focus();
+            submit.grab_focus();
         } else if let Some(pages) = navigation.as_ref().and_then(|navigation| navigation.pages.upgrade()) {
             pages.add_named(&panel, Some(scope_page));
             pages.set_visible_child_name(scope_page);
             if let Some((root, _)) = mount {
-                dialog.mount(&root, &kind.regular, || {});
+                dialog.mount(&root, &submit, || {});
             } else {
-                kind.regular.grab_focus();
+                submit.grab_focus();
             }
-        }
-        let kind_box = kind.clone();
-        let api = self.api.clone();
-        let (send, receive) = async_channel::bounded(1);
-        if details::reader_workers().run(move || {
-            let _ = send.send_blocking(api.rutracker_availability());
-        }) {
-            glib::spawn_future_local(async move {
-                if let Ok(Ok(value)) = receive.recv().await {
-                    if value["enabled"] == true { kind_box.widget.append(&kind_box.flac); }
-                    if value["mp3"] == true { kind_box.widget.append(&kind_box.mp3); }
-                }
-            });
         }
         let preferred = default_provider.clone();
         let provider_radios = (providers_box.downgrade(), provider_group.downgrade());
@@ -1392,51 +1129,22 @@ impl Ui {
         }
 
         let includes = rows.iter().map(|(_, _, include)| include.downgrade()).collect::<Vec<_>>();
-        let refresh_selection = {
-            let (selection, plan_revision) = (selection.clone(), plan_revision.clone());
-            let (submit, summary, plan, status) = (submit.downgrade(), summary.downgrade(), plan_details.downgrade(), status.downgrade());
-            let (providers, torrent) = (providers_box.downgrade(), torrent_card.downgrade());
-            let (regular, flac) = (kind.regular.downgrade(), kind.flac.downgrade());
-            let (preview, ui, strip) = (preview.clone(), Rc::downgrade(self), preview_strip.downgrade());
-            let warning = warning.unwrap_or_default().to_owned();
-            move |changed_format| {
-                let (Some(regular), Some(flac)) = (regular.upgrade(), flac.upgrade()) else { return };
-                let (Some(submit), Some(summary), Some(plan), Some(status)) =
-                    (submit.upgrade(), summary.upgrade(), plan.upgrade(), status.upgrade()) else { return };
-                let auto = regular.is_active();
-                selection.take();
-                plan_revision.set(plan_revision.get().wrapping_add(1));
-                plan.set_visible(false);
-                let included = includes.iter().filter_map(glib::WeakRef::upgrade).filter(|check| check.is_active()).count();
-                submit.set_sensitive(included != 0);
-                submit.set_label(if auto { "Скачать" } else { "Проверить раздачи" });
-                set_download_summary(&summary, included, count, if auto { "regular" } else if flac.is_active() { "flac" } else { "mp3" });
-                status.set_text(&warning);
-                if changed_format {
-                    preview.stop(ui.upgrade().as_ref());
-                    if let Some(strip) = strip.upgrade() { strip.set_visible(false); }
-                    if let Some(providers) = providers.upgrade() { providers.set_visible(auto); }
-                    if let Some(torrent) = torrent.upgrade() { torrent.set_visible(!auto); }
-                }
-            }
-        };
-        for button in [&kind.regular, &kind.flac, &kind.mp3] {
-            let refresh = refresh_selection.clone();
-            button.connect_toggled(move |button| {
-                if button.is_active() { refresh(true); }
-            });
-        }
         for (_, _, include) in &rows {
-            let refresh = refresh_selection.clone();
-            include.connect_toggled(move |_| refresh(false));
+            let (submit, summary) = (submit.downgrade(), summary.downgrade());
+            let includes = includes.clone();
+            include.connect_toggled(move |_| {
+                let (Some(submit), Some(summary)) = (submit.upgrade(), summary.upgrade()) else { return };
+                let included = includes.iter().filter_map(glib::WeakRef::upgrade)
+                    .filter(|check| check.is_active()).count();
+                submit.set_sensitive(included != 0);
+                set_download_summary(&summary, included, count);
+            });
         }
         let ui = Rc::downgrade(self);
         let status = status.downgrade();
         let dialog = Rc::downgrade(&dialog);
-        let batch_title = title.to_owned();
         submit.connect_clicked(move |submit| {
             let (Some(u), Some(status)) = (ui.upgrade(), status.upgrade()) else { return };
-            let codec = kind.selected().to_owned();
             let default = default_provider.selected().filter(|id| id != "auto");
             let included = rows.iter().filter(|(_, _, include)| include.is_active());
             let tracks = included.clone().map(|(track, _, _)| track.clone()).collect::<Vec<_>>();
@@ -1451,89 +1159,10 @@ impl Ui {
                        "source_ref": source, "preferred_provider": default.as_deref()})
             }).collect::<Vec<_>>();
             let api = u.api.clone();
-            let token = selection.borrow().clone();
-            if codec != "regular" && token.is_none() {
-                let body = json!({"title": batch_title, "tracks": items.iter().zip(&tracks).map(|(item, track)| json!({
-                    "reference": item["catalog_ref"].as_str().unwrap_or(""),
-                    "artist": item["artist"], "title": item["title"], "album": item["album"],
-                    "duration_s": item["duration_s"], "codec": codec,
-                    "group": track.album_ref.as_ref().or(track.nd_album_id.as_ref()),
-                })).collect::<Vec<_>>()});
-                let (send, receive) = async_channel::bounded(1);
-                if !details::reader_workers().run(move || {
-                    let result = api.post_with_status("/api/downloads/rutracker/plan", body, Duration::from_secs(240))
-                        .map_err(|(_, message)| message);
-                    let _ = send.send_blocking(result);
-                }) {
-                    status.set_text("Поиск раздач занят.");
-                    return;
-                }
-                submit.set_sensitive(false);
-                status.set_text("Проверяем файлы в раздачах…");
-                let submit = submit.downgrade();
-                let selection = selection.clone();
-                let revision = plan_revision.get();
-                let current = plan_revision.clone();
-                let plan_details = plan_details.downgrade();
-                let description = description.downgrade();
-                glib::spawn_future_local(async move {
-                    let response = receive.recv().await;
-                    let (Some(submit), Some(summary), Some(description)) =
-                        (submit.upgrade(), plan_details.upgrade(), description.upgrade()) else { return };
-                    if current.get() != revision || !submit.is_mapped() { return; }
-                    submit.set_sensitive(true);
-                    match response {
-                        Ok(Ok(plan)) => {
-                            let mut count = 0;
-                            let mut missing = 0;
-                            let mut bytes = 0.;
-                            let mut lines = Vec::new();
-                            for group in plan["groups"].as_array().into_iter().flatten() {
-                                let tracks = group["tracks"].as_array().map_or(&[][..], Vec::as_slice);
-                                let absent = group["missing"].as_array().map_or(&[][..], Vec::as_slice);
-                                let size = group["size_bytes"].as_f64().unwrap_or_default();
-                                count += tracks.len();
-                                missing += absent.len();
-                                bytes += size;
-                                let title = group["release"].as_str().or(group["album"].as_str()).unwrap_or("Релиз");
-                                lines.push(format!("{title} · {:.1} МБ", size / 1_000_000.));
-                                if let Some(error) = group["error"].as_str() { lines.push(error.to_owned()); }
-                                lines.extend(tracks.iter().map(|track| {
-                                    let source = &track["source"];
-                                    let file = source["torrent_path"].as_str().unwrap_or_default();
-                                    if file.is_empty() { text(track, "title") } else { format!("{} · {file}", text(track, "title")) }
-                                }));
-                                lines.extend(absent.iter().map(|track| format!("Отсутствует: {}", text(track, "title"))));
-                            }
-                            description.set_text(&lines.join("\n"));
-                            summary.set_visible(true);
-                            summary.set_expanded(true);
-                            status.set_text(&format!("Доступно треков: {count} · пропущено: {missing} · {:.1} МБ", bytes/1_000_000.));
-                            if let Some(token) = plan["selection"].as_str() {
-                                selection.replace(Some(token.to_owned()));
-                                submit.set_label("Подтвердить скачивание");
-                            } else {
-                                submit.set_label("Проверить раздачи снова");
-                            }
-                        }
-                        Ok(Err(message)) => status.set_text(&message),
-                        Err(_) => status.set_text("Hub не вернул состав раздачи."),
-                    }
-                });
-                return;
-            }
             let (send, receive) = async_channel::bounded(1);
             if !u.net.run(move || {
-                let response = match token.filter(|_| codec != "regular") {
-                    Some(selection) => api.post_with_status("/api/downloads/rutracker/confirm",
-                                                            json!({"selection": selection}), Duration::from_secs(20))
-                        .map(|value| value["item_ids"].as_array().map_or(0, Vec::len))
-                        .map_err(|(_, message)| message),
-                    None => api.post("/api/downloads", json!({"items": &items}))
-                        .map(|value| {
-                            value["queued"].as_u64().map(|count| count as usize).unwrap_or(items.len())
-                        }),
-                };
+                let response = api.post("/api/downloads", json!({"items": &items}))
+                    .map(|value| value["queued"].as_u64().map(|count| count as usize).unwrap_or(items.len()));
                 let (queued, error) = match response {
                     Ok(count) => (count, None),
                     Err(message) => (0, Some(message)),
@@ -1593,14 +1222,6 @@ impl Ui {
         let state = label("", "");
         state.set_widget_name("download-status");
         state.set_wrap(true);
-        let source = label("", "muted");
-        source.set_wrap(true);
-        source.set_visible(false);
-        let diagnostics = gtk::Expander::new(Some("Попытки загрузки"));
-        let lines = label("", "muted");
-        lines.set_wrap(true);
-        diagnostics.set_child(Some(&lines));
-        diagnostics.set_visible(false);
         let bar = gtk::ProgressBar::new();
         bar.set_visible(false);
         let actions = hbox(8);
@@ -1616,9 +1237,7 @@ impl Ui {
         actions.append(&cancel);
         content.append(&title);
         content.append(&state);
-        content.append(&source);
         content.append(&bar);
-        content.append(&diagnostics);
         content.append(&actions);
         window.panel(&content, None);
 
@@ -1630,10 +1249,7 @@ impl Ui {
             let refresh = refresh.downgrade();
             let retry = retry.downgrade();
             let cancel = cancel.downgrade();
-            let source = source.downgrade();
             let bar = bar.downgrade();
-            let diagnostics = diagnostics.downgrade();
-            let lines = lines.downgrade();
             move |operation: &'static str| {
                 let (Some(u), Some(state), Some(refresh), Some(retry), Some(cancel)) = (
                     u.upgrade(), state.upgrade(), refresh.upgrade(), retry.upgrade(), cancel.upgrade(),
@@ -1658,9 +1274,6 @@ impl Ui {
                 cancel.set_sensitive(false);
                 let window = window.clone();
                 let title = title.clone();
-                let source = source.clone();
-                let diagnostics = diagnostics.clone();
-                let lines = lines.clone();
                 let bar = bar.clone();
                 glib::spawn_future_local(async move {
                     let Ok(result) = rx.recv().await else { return };
@@ -1675,23 +1288,11 @@ impl Ui {
                             }
                             state.set_text(&description(&item));
                             retry.set_visible(failed(&item));
-                            cancel.set_visible(matches!(item["status"].as_str(), Some("queued" | "awaiting_access" | "searching" | "downloading")));
-                            let candidate = &item["torrent"]["candidate"];
-                            if let Some(source) = source.upgrade() {
-                                source.set_visible(candidate.is_object());
-                                if candidate.is_object() {
-                                    source.set_text(&format!("{}\n{}", torrent_source(candidate), text(candidate, "release")));
-                                }
-                            }
+                            cancel.set_visible(matches!(item["status"].as_str(), Some("queued" | "searching" | "downloading")));
                             if let Some(bar) = bar.upgrade() {
                                 let fraction = item["progress"].as_f64().unwrap_or_default().clamp(0., 1.);
                                 bar.set_visible(item["status"] == "downloading" && fraction > 0.);
                                 bar.set_fraction(fraction);
-                            }
-                            if let (Some(diagnostics), Some(lines)) = (diagnostics.upgrade(), lines.upgrade()) {
-                                let detail = details(&item);
-                                diagnostics.set_visible(detail.is_some());
-                                lines.set_text(detail.as_deref().unwrap_or_default());
                             }
                         }
                         Err(error) => state.set_text(&error),

@@ -76,7 +76,7 @@ def item_out(item: DownloadItem, *, detail: bool = False,
     return DownloadItemOut(
         id=item.id,
         batch_id=item.batch_id,
-        batch_title=(item.query_json or {}).get("rutracker_batch_title"),
+        can_retry=item.provider != "rutracker",
         status=item.status,
         progress=item.progress or 0,
         artist=q.get("artist", ""),
@@ -85,9 +85,6 @@ def item_out(item: DownloadItem, *, detail: bool = False,
         provider=item.provider,
         error=item.error,
         warnings=item.warnings or [],
-        torrent=(item.query_json or {}).get("torrent_progress"),
-        torrent_codec=((item.query_json or {}).get("rutracker_auto") or {}).get("codec", "flac")
-        if item.provider == "rutracker" else None,
         track_id=item.track_id,
         nd_song_id=links[0],
         playlist_id=links[1],
@@ -110,15 +107,8 @@ def item_ref(item: DownloadItem) -> str | None:
     return file_ref(c["provider"], c["provider_id"]) if c else None
 
 
-async def update_item(item_id: int, *, preserve_cancelled: bool = False, **fields: Any) -> DownloadItem | None:
+async def update_item(item_id: int, **fields: Any) -> DownloadItem | None:
     async with session_scope() as s:
-        if preserve_cancelled:
-            # Serialize the state transition with cancellation before reading current item data.
-            locked = await s.execute(update(DownloadItem).where(
-                DownloadItem.id == item_id, DownloadItem.status != "cancelled",
-            ).values(updated_at=DownloadItem.updated_at))
-            if not locked.rowcount:
-                return None
         item = await s.get(DownloadItem, item_id)
         if item is None:
             return None
@@ -143,6 +133,27 @@ async def update_item(item_id: int, *, preserve_cancelled: bool = False, **field
         links = (await item_links(s, [item]))[item.id]
     bus.publish(item.user_id, "download", item_out(item, links=links).model_dump(mode="json"))
     return item
+
+
+async def retire_tracker_downloads() -> None:
+    """Close old tracker jobs while keeping download history and imported tracks."""
+    from app.favorites import download_failed
+
+    reason = "Загрузки этого источника отключены."
+    async with session_scope() as s:
+        await s.execute(update(Job).where(
+            Job.kind.in_(("rutracker_track", "rutracker_release")),
+            Job.status.in_(("queued", "running")),
+        ).values(status="failed", last_error=reason, locked_at=None, locked_by=None))
+        active = await s.scalars(select(DownloadItem).where(
+            DownloadItem.provider == "rutracker",
+            DownloadItem.status.in_(("queued", "awaiting_access", "searching", "downloading", "tagging", "importing")),
+            DownloadItem.track_id.is_(None),
+        ))
+        for item in active:
+            item.status = "cancelled"
+            item.error = reason
+            await download_failed(s, item)
 
 
 # --- catalog meta ----------------------------------------------------------------------------
@@ -517,9 +528,7 @@ async def try_candidates(item_id: int, user_id: int, q: TrackQuery, meta: dict[s
 
 async def import_downloaded(item_id: int, user_id: int, q: TrackQuery, meta: dict[str, Any], cand: Candidate,
                             path: Path, check: Any, force: bool, *, warning: str | None = None) -> None:
-    preserve_cancelled = cand.provider == "rutracker"
-    if not await update_item(item_id, status="tagging", progress=1, preserve_cancelled=preserve_cancelled):
-        return
+    await update_item(item_id, status="tagging", progress=1)
     cover = await fetch_cover(meta.get("cover_url") or cand.cover_url)
     release_date = _parse_date(meta.get("release_date"))
     single = not meta.get("album")
@@ -553,14 +562,10 @@ async def import_downloaded(item_id: int, user_id: int, q: TrackQuery, meta: dic
         added_by=user_id,
         force=force,
     )
-    if not await update_item(item_id, status="importing", preserve_cancelled=preserve_cancelled):
-        return
+    await update_item(item_id, status="importing")
     async with session_scope() as s:
         track = await import_file(s, path, spec)
         track_id = track.id
-        if preserve_cancelled:
-            await s.execute(update(DownloadItem).where(DownloadItem.id == item_id)
-                            .values(track_id=track_id, warnings=spec.warnings, error=None))
     await update_item(item_id, track_id=track_id, warnings=spec.warnings, error=None)
     bus.publish(user_id, "library", {"kind": "imported", "track_id": track_id})
     if meta.get("track_ref"):

@@ -659,20 +659,6 @@ def check_dismissal_frames(app):
     return timings
 
 
-def check_rutracker_panel(app, display, requests, captures):
-    opened = app.rpc(probe_widget='rutracker-open')
-    display.pointer(opened, opened['widget_rect'], 0)
-    app.until(lambda s: 'rutracker-status' in s)
-    app.rpc('fixture_text_setting', widget='rutracker-query', text='Noctilucent — Возвращение')
-    app.until(lambda s: '60' in s.get('rutracker-status', ''))
-    app.until(lambda s: s.get('rutracker-status') == 'Готово')
-    calls = [r for r in requests if r['method'] == 'POST' and r['path'].startswith('/api/downloads/rutracker')]
-    assert [r['path'].rsplit('/', 1)[-1] for r in calls] == ['catalog', 'releases', 'rutracker']
-    assert calls[-1]['body']['selection'] == 'fixture-flac'
-    captures.append(app.screenshot('rutracker-confirmed'))
-    app.rpc('close_dialogs')
-
-
 def check_audio_source_picker(app, display, fixture, captures):
     def rect(name):
         bounds = app.rpc(probe_widget=name)['widget_rect']
@@ -688,111 +674,15 @@ def check_audio_source_picker(app, display, fixture, captures):
         fixture.audio_picker_fallback.set()
     app.until(lambda s: rect('source-file:ytdlp:low'))
     hitmoz = rect('source-file:hitmoz:fast')
-    flac = rect('source-download-flac')
     low = rect('source-file:ytdlp:low')
     other = rect('source-file:hitmos_fm:strong')
-    assert hitmoz[1] < other[1] < low[1] and flac[1] < other[1], (hitmoz, flac, other, low)
-    sources = [hitmoz, flac, other, low]
-    current_source = rect('source-nd:fixture-2') or rect('source-nd:fixture-1')
-    if current_source:
-        sources.append(current_source)
-    assert sorted(sources, key=lambda source: source[1])[1] == flac, sources
+    assert hitmoz[1] < other[1] < low[1], (hitmoz, other, low)
     def text(name):
         return app.rpc(probe_widget=name).get('widget_text') or ''
 
     app.until(lambda s: '320 кбит/с · 1.8 МБ' in text('source-facts-file:hitmoz:fast'))
     assert app.rpc(probe_widget='source-file:hitmoz:fast')['widget_instance'] == hitmoz_widget
-    preview = app.rpc(probe_widget='source-flac-preview')
-    display.pointer(preview, preview['widget_rect'], 0)
-    app.until(lambda s: '8.7 МБ' in text('source-flac-details')
-              and 'сидов' in text('source-flac-details').lower()
-              and '24 бит / 96 кГц' in text('source-flac-details'))
-    captures.append(app.screenshot('audio-source-flac'))
-    flac = app.rpc(probe_widget='source-download-flac')
-    display.pointer(flac, flac['widget_rect'], 0)
-    app.until(lambda s: 'Ожидаем данные от пиров' in text('source-flac-state'))
-    app.until(lambda s: '40 %' in text('source-flac-state') and 'пиров 4' in text('source-flac-state')
-              and '128 КиБ/с' in text('source-flac-state'))
-    captures.append(app.screenshot('audio-source-flac-transfer'))
-    app.until(lambda s: 'Пиры перестали отдавать данные' in text('source-flac-details'))
-    planned = next(r for r in fixture.requests if r['path'] == '/api/downloads/rutracker/plan')
-    submitted = next(r for r in fixture.requests if r['path'] == '/api/downloads/rutracker/confirm')
-    assert planned['body']['tracks'][0]['title'] and planned['body']['tracks'][0]['reference']
-    assert submitted['body']['selection'] == 'fixture-plan-0'
-    fixture.auto_success = True
-    try:
-        display.pointer(app.rpc(), rect('source-download-flac'), 0)
-        app.until(lambda s: 'FLAC скачан' in text('source-flac-state') and rect('source-nd:fixture-flac'))
-        automatic = next(r for r in fixture.requests if r['path'] == '/api/downloads/rutracker/auto')
-        assert automatic['body'] == planned['body']['tracks'][0]
-    finally:
-        fixture.auto_success = False
     app.rpc('close_dialogs')
-
-
-def check_download_preferences(app, fixture):
-    app.rpc('preferences')
-    app.rpc('fixture_select_settings', widget='settings-sections', index=3)
-    app.until(lambda s: app.rpc(probe_widget='torrent-settings-enabled').get('widget_sensitive'))
-    status = lambda: app.rpc(probe_widget='torrent-account-status').get('widget_text') or ''
-    app.until(lambda s: 'fixture' in status())
-    app.rpc('fixture_click_settings', widget='torrent-account-refresh')
-    app.until(lambda s: 'Маршрут BitTorrent недоступен' in status())
-    assert 'fixture' in status()
-    for key in ('enabled', 'flac', 'mp3', 'fallback', 'reuse', 'seeding'):
-        name = f'torrent-settings-{key}'
-        original = fixture.torrent_settings[key]
-        for desired in (not original, original):
-            app.until(lambda s: app.rpc(probe_widget=name).get('widget_sensitive'))
-            app.rpc('fixture_toggle_setting', widget=name, enabled=desired)
-            app.until(lambda s: fixture.torrent_settings[key] == desired)
-
-    app.rpc('fixture_value_setting', widget='torrent-seed-speed', value=512)
-    app.rpc('fixture_value_setting', widget='torrent-seed-storage', value=6)
-    app.rpc('fixture_click_settings', widget='torrent-seed-save')
-    app.until(lambda s: fixture.torrent_settings.get('seed_upload_kib') == 512
-                         and fixture.torrent_settings.get('seed_storage_gib') == 6)
-    app.rpc('fixture_toggle_setting', widget='torrent-settings-seeding', enabled=True)
-    app.until(lambda s: app.rpc(probe_widget='torrent-seed-restore').get('widget_sensitive'))
-    app.rpc('fixture_click_settings', widget='torrent-seed-restore')
-    app.until(lambda s: 'Трек из CUE' in (app.rpc(probe_widget='torrent-seed-restore-result').get('widget_text') or ''))
-    app.rpc('fixture_toggle_setting', widget='torrent-settings-seeding', enabled=False)
-    app.until(lambda s: fixture.torrent_settings['seeding'] is False)
-
-
-def check_download_confirmation(app, display, fixture):
-    app.rpc('navigate', page='downloads')
-    app.until(lambda s: s['page'] == 'downloads' and s['items'] > 0)
-    app.until(lambda s: app.rpc(probe_widget='rutracker-open')['widget_rect'])
-    app.rpc('download_index', index=1)
-    app.until(lambda s: app.rpc(probe_widget='download-confirm')['widget_rect'])
-    assert not any(row['method'] == 'POST' and row['path'] == '/api/downloads'
-                   for row in fixture.requests[-3:])
-    app.until(lambda s: any(row['path'] == '/api/search/download-providers' for row in fixture.requests))
-    app.until(lambda s: app.rpc(probe_widget='download-source-kind').get('widget_choices') == 3)
-    app.rpc('fixture_select_settings', widget='download-source-kind', index=2)
-    confirm = app.rpc(probe_widget='download-confirm')
-    display.pointer(confirm, confirm['widget_rect'], 0)
-    app.until(lambda s: any(row['path'] == '/api/downloads/rutracker/plan'
-                            and row['body']['tracks'][0].get('codec') == 'mp3' for row in fixture.requests))
-    app.until(lambda s: app.rpc(probe_widget='download-plan-details')['widget_rect'])
-    app.rpc('fixture_click_settings', widget='download-confirm')
-    app.until(lambda s: not s['reader_inline'])
-    app.rpc('fixture_click_settings', widget='download-jobs')
-    app.until(lambda s: s['page'] == 'download_jobs')
-    app.rpc('fixture_select_settings', widget='download-group', index=3)
-    app.until(lambda s: 'Раздача выключена' in s['subtitle'])
-    fixture.torrent_settings['seeding'] = True
-    try:
-        app.until(lambda s: s['items'] == 1 and 'Отдача через' in s['subtitle'] and 'ГиБ' in s['subtitle'])
-        app.rpc('play', index=0)
-        app.until(lambda s: app.rpc(probe_widget='torrent-seed-pause')['widget_rect'])
-        app.rpc('fixture_click_settings', widget='torrent-seed-pause')
-        app.until(lambda s: fixture.seed_paused)
-        app.until(lambda s: not s['reader_inline'])
-    finally:
-        fixture.torrent_settings['seeding'] = False
-    app.rpc('fixture_select_settings', widget='download-group', index=0)
 
 
 def check_release_confirmation(app, display, fixture, captures):
@@ -839,16 +729,12 @@ def check_release_confirmation(app, display, fixture, captures):
     app.until(lambda s: widget('release-download-next')['widget_rect'])
     app.rpc('fixture_click_settings', widget='release-download-next')
     app.until(lambda s: widget('download-confirm')['widget_rect'])
-    app.until(lambda s: widget('download-source-kind').get('widget_choices') == 3)
-    app.rpc('fixture_select_settings', widget='download-source-kind', index=1)
-    app.rpc('fixture_click_settings', widget='download-confirm')
-    app.until(lambda s: widget('download-plan-details')['widget_rect'])
-    submitted = [r for r in fixture.requests if r['path'] == '/api/downloads/rutracker/plan'][-1]
-    refs = {row['reference'] for row in submitted['body']['tracks']}
-    assert {'nd:fixture-ep', 'nd:fixture-single'} <= refs
-    assert len(refs) > 2 and submitted['body']['tracks'][0]['codec'] == 'flac'
     app.rpc('fixture_click_settings', widget='download-confirm')
     app.until(lambda s: not s['reader_inline'])
+    submitted = [r for r in fixture.requests if r['method'] == 'POST' and r['path'] == '/api/downloads'][-1]
+    refs = {row['catalog_ref'] for row in submitted['body']['items']}
+    assert {'nd:fixture-ep', 'nd:fixture-single'} <= refs
+    assert len(refs) > 2
     app.rpc('navigate', page='download_jobs')
     app.until(lambda s: s['items'] == len(refs) + 2)
     app.rpc('play', index=0)
@@ -860,7 +746,7 @@ def check_release_confirmation(app, display, fixture, captures):
     display.pointer(group, group['widget_rect'], 0, button='right')
     app.until(lambda s: widget('download-batch-retry-action')['widget_rect'])
     app.rpc('fixture_click_settings', widget='download-batch-retry-action')
-    app.until(lambda s: any(r['path'] == '/api/downloads/rutracker/release-batches/44/retry'
+    app.until(lambda s: any(r['path'] == '/api/downloads/items/720/retry'
                             for r in fixture.requests))
 
 
@@ -2320,14 +2206,8 @@ def run(output):
             first.rpc('close_dialogs')
             checks.append('download_status_and_retry_same_job')
             first.until(lambda s: 'download-status' not in s)
-            check_rutracker_panel(first, display, requests, captures)
-            checks.append('rutracker_search_selective_download_progress_result')
             check_audio_source_picker(first, display, fixture, captures)
-            checks.append('audio_sources_progressive_quality_and_flac_preview_progress_failure')
-            check_download_preferences(first, fixture)
-            checks.append('account_torrent_switches_toggle_and_persist')
-            check_download_confirmation(first, display, fixture)
-            checks.append('download_confirmation_mp3_and_seeding_filter')
+            checks.append('audio_sources_progressive_quality_and_row_reuse')
             check_release_confirmation(first, display, fixture, captures)
             checks.append('album_and_artist_download_select_preview_and_confirm')
             timings = {}

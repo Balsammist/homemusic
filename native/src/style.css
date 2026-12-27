@@ -541,15 +541,6 @@ scrollbar.horizontal .dragging slider, scrollbar.horizontal slider:active { min-
 }
 .source-choice:hover { background: @hm_surface_container_high; }
 .source-choice.source-selected { background: @hm_secondary_container; color: @hm_on_secondary_container; }
-button.source-flac-status:disabled {
-  opacity: 1;
-  background: @hm_secondary_container;
-  color: @hm_on_secondary_container;
-}
-.source-flac-status:disabled .muted { color: @hm_on_secondary_container; }
-.source-flac-status progressbar trough { min-height: 4px; background: @hm_outline; }
-.source-flac-status progressbar progress { min-height: 4px; background: @hm_primary; }
-
 .audio-source-state { color: @hm_primary; font-weight: 600; }
 .now-artist-card { border-radius: 16px; background: @hm_surface_container; }
 button.now-artist-about { padding: 0; color: white; border-radius: 8px; }

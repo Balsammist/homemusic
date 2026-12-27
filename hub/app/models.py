@@ -31,7 +31,6 @@ class User(Base):
     # the confirmed email the account registered with (lower case): sign-in by it, too
     email: Mapped[str | None] = mapped_column(String(320), unique=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime)
-    torrent_preferences: Mapped[dict[str, bool] | None] = mapped_column(JSON)
 
 
 class VocalLanguageOverride(Base):
@@ -216,7 +215,7 @@ class DownloadBatch(Base):
 
 
 ITEM_STATUSES = (
-    "queued", "awaiting_access", "searching", "downloading", "tagging", "importing", "done", "failed", "needs_review", "cancelled",
+    "queued", "searching", "downloading", "tagging", "importing", "done", "failed", "needs_review", "cancelled",
 )
 
 

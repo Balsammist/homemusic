@@ -1826,7 +1826,7 @@ pub fn show(
         let agent = external_agent();
         let key = lastfm::key().filter(|_| !crate::config::test());
         if artist_only {
-            let result = fetch_artist_info(&agent, &track, key.as_deref(), |failure| {
+            let result = fetch_artist_info(&agent, &track, key.as_deref(), Some(&api), |failure| {
                 let _ = tx.send_blocking(Event::LastFmStatus(failure));
             });
             if let (Ok(info), Some(store)) = (&result, &store) {
@@ -2390,7 +2390,8 @@ pub(super) fn fetch_lyrics_with_updates(
         return Ok(found);
     }
     if let Some(provider) = preferred_lyrics_provider(track) {
-        return super::lyric_sources::lookup_one(agent, track, provider);
+        return super::lyric_sources::lookup_one(agent, track, provider)
+            .or_else(|error| saved_lyrics(track).ok_or(error));
     }
     if let Some(found) = saved_lyrics(track) {
         return Ok(found);
@@ -2600,10 +2601,11 @@ pub(super) fn parse_lrc(value: &str) -> Vec<LyricLine> {
 
 pub(super) fn external_agent() -> ureq::Agent {
     // Keep external requests on the configured proxy; localhost API requests use Api separately.
-    let proxy = std::env::var("HTTPS_PROXY")
-        .or_else(|_| std::env::var("https_proxy"))
-        .or_else(|_| std::env::var("ALL_PROXY"))
-        .unwrap_or_else(|_| "http://127.0.0.1:2080".into());
+    let saved = crate::config::preference("proxy");
+    let proxy = saved.as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned)
+        .or_else(|| ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].iter()
+            .filter_map(|key| std::env::var(key).ok()).find(|value| !value.trim().is_empty()))
+        .unwrap_or_else(|| "http://127.0.0.1:2080".into());
     // Let the proxy resolve provider domains as well as transport HTTPS.
     let proxy = proxy.strip_prefix("socks5://")
         .map_or_else(|| proxy.clone(), |address| format!("socks5h://{address}"));
@@ -2771,10 +2773,11 @@ fn artist_summary(info: &Info) -> &str {
     }).unwrap_or("").trim()
 }
 
-pub(super) fn artist_preview(track: &Track, needs_image: bool) -> Option<ArtistPreview> {
-    let artist = Track { artist: track.artist.clone(), ..Track::default() };
+pub(super) fn artist_preview(api: &Api, track: &Track, needs_image: bool) -> Option<ArtistPreview> {
+    let artist = Track { artist: track.artist.clone(), artist_ref: track.artist_ref.clone(), ..Track::default() };
     let agent = external_agent();
-    let info = fetch_info(&agent, &artist).ok();
+    let key = lastfm::key().filter(|_| !crate::config::test());
+    let info = fetch_artist_info(&agent, &artist, key.as_deref(), Some(api), |_| {}).ok();
     let wiki = info.as_ref().and_then(|info| info.source.as_ref())
         .is_some_and(|(_, url)| url.contains(".wikipedia.org/"));
     let summary = info.as_ref().map_or("", artist_summary);
@@ -2838,7 +2841,7 @@ fn trim_wiki_lead(text: &str) -> String {
 fn fetch_info(agent: &ureq::Agent, track: &Track) -> Result<Info, String> {
     let key = lastfm::key().filter(|_| !crate::config::test());
     if artist_only(track) {
-        return fetch_artist_info(agent, track, key.as_deref(), |_| {});
+        return fetch_artist_info(agent, track, key.as_deref(), None, |_| {});
     }
     let recording = lastfm_recording(agent, key.as_deref(), track);
     fetch_info_with_recording(agent, track, key.as_deref(), recording, saved_info(track))
@@ -2862,28 +2865,44 @@ fn fetch_artist_info(
     agent: &ureq::Agent,
     track: &Track,
     key: Option<&str>,
+    api: Option<&Api>,
     report: impl FnOnce(lastfm::Failure),
 ) -> Result<Info, String> {
     if crate::config::test() || track.artist.trim().is_empty() {
         return fetch_info_with_recording(agent, track, None, None, None);
     }
-    let artist = normalized(&track.artist);
+    let artist = format!("{}:{}", track.artist_ref.as_deref().unwrap_or(""), track.artist.trim().to_lowercase());
     let allow_english = crate::config::preference("wiki_english").as_bool().unwrap_or(true);
     let cached = ARTIST_BIOGRAPHIES.lock().unwrap().iter().find(|entry| {
         entry.artist == artist && entry.allow_english == allow_english
     }).map(|entry| (entry.received_at.elapsed(), entry.info.clone()));
 
     // Keep verified text for an outage, while refreshing a healthy Last.fm cache periodically.
-    if key.is_some()
-        && let Some((age, info)) = cached.as_ref()
+    if let Some((age, info)) = cached.as_ref()
         && *age < Duration::from_secs(3600)
         && info.source.as_ref().is_some_and(|(_, url)| lastfm::public_url(url).is_some())
     {
         return Ok(info.clone());
     }
-    let lastfm = key.ok_or(lastfm::Failure::MissingKey).and_then(|key| {
+    let mut lastfm = key.ok_or(lastfm::Failure::MissingKey).and_then(|key| {
         lastfm::lookup_checked(agent, key, "artist", &track.artist, &track.artist, "ru")
     });
+    if let Some(api) = api
+        && !lastfm.as_ref().is_ok_and(|entry| entry.summary.as_deref()
+            .is_some_and(|summary| allow_english || russian_summary(summary)))
+    {
+        match lastfm::public_artist(api, track) {
+            Ok(mut page) => {
+                if let Ok(entry) = lastfm {
+                    page.stats = entry.stats.or(page.stats);
+                    if !entry.tags.is_empty() { page.tags = entry.tags; }
+                }
+                lastfm = Ok(page);
+            }
+            Err(reason) if matches!(lastfm, Err(lastfm::Failure::MissingKey)) => lastfm = Err(reason),
+            Err(_) => {}
+        }
+    }
     let failure = match &lastfm {
         Ok(entry) => {
             if let Some(summary) = entry.summary.as_deref().filter(|summary| {
@@ -3538,10 +3557,10 @@ pub(super) fn warm_info(store: &super::metadata_disk::Store, track: &Track) -> b
 
 pub(super) fn warm_artist(store: &super::metadata_disk::Store, api: &Api, track: &Track) -> (bool, bool) {
     let key = super::metadata_disk::artist_info_key(track);
-    let artist = Track { artist: track.artist.clone(), ..Track::default() };
+    let artist = Track { artist: track.artist.clone(), artist_ref: track.artist_ref.clone(), ..Track::default() };
     let agent = external_agent();
     let lastfm = lastfm::key().filter(|_| !crate::config::test());
-    let info = fetch_artist_info(&agent, &artist, lastfm.as_deref(), |_| ())
+    let info = fetch_artist_info(&agent, &artist, lastfm.as_deref(), Some(api), |_| ())
         .ok().filter(|info| !info.text.trim().is_empty() && store.write(&key, info))
         .or_else(|| store.read::<Info>(&key));
     let mut keys = std::collections::HashSet::new();

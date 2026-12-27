@@ -1,7 +1,10 @@
 """RuTracker discovery, recording identity and publication for the FLAC demo."""
 
 from dataclasses import asdict, dataclass
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -13,7 +16,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -128,8 +131,77 @@ def load_login(path):
     return settings
 
 
-class TrackerLoginRequired(ValueError):
+class TrackerUnavailable(ValueError):
+    """A site-wide failure cannot be fixed by changing the search query."""
+
+    def __init__(self, message, *, reason="temporary", retry_after=None):
+        super().__init__(message)
+        self.reason = reason
+        self.retry_after = retry_after
+
+
+class TrackerLoginRequired(TrackerUnavailable):
     """A different release or query cannot restore the account session."""
+
+
+def tracker_error(code, fallback, retry_after=None):
+    """Translate only known public Marauder codes, never relay raw upstream details."""
+    login_messages = {
+        "no_credentials": "Войдите в RuTracker в настройках загрузок HomeMusic.",
+        "session_expired": "Обновите вход в RuTracker. Сеанс истёк.",
+        "login_failed": "Обновите сеанс RuTracker в настройках загрузок HomeMusic.",
+        "captcha_required": "RuTracker запросил код с картинки. Нажмите «Обновить вход».",
+    }
+    if isinstance(code, str) and code in login_messages:
+        return TrackerLoginRequired(login_messages[code], reason="connect" if code == "no_credentials" else "reauth")
+    if code == "rate_limited":
+        return TrackerUnavailable("RuTracker ограничил частоту запросов (HTTP 429). Повторите позже.",
+                                  retry_after=retry_after)
+    if code in ("cloudflare", "challenge", "solver", "solver_missing"):
+        return TrackerUnavailable("RuTracker запросил проверку Cloudflare. Проверьте доступ в настройках.",
+                                  reason="challenge")
+    if code == "timeout":
+        return TrackerUnavailable("RuTracker не ответил вовремя. Повторите позже.")
+    return TrackerUnavailable(fallback)
+
+
+def retry_after_seconds(header):
+    value = (header or "").strip()
+    if value.isascii() and value.isdecimal():
+        return min(int(value), 2**31 - 1) if len(value) <= 10 else 2**31 - 1
+    try:
+        return max(0, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def retry_delay(header):
+    """Only retry a GET once, within the existing five-second budget."""
+    delay = retry_after_seconds(header) if header else 2.2
+    return max(2.2, delay) if delay is not None and delay <= 5 else None
+
+
+def login_page_status() -> tuple[str, str]:
+    """Anonymous diagnostic only. A Hub-side GET must never gate Marauder's own sign-in."""
+    try:
+        raw = subprocess.check_output(
+            ("curl", "-q", "--proxy", PROXY, "--noproxy", "", "--proto", "=https",
+             "--connect-timeout", "4", "--max-time", "8", "--max-filesize", str(MAX_HTTP),
+             "--silent", "--user-agent", USER_AGENT, "--write-out", "\n%{http_code} %header{cf-mitigated}",
+             "https://rutracker.org/forum/login.php"), timeout=9, stderr=subprocess.DEVNULL,
+        )
+        page, _, status = raw.rpartition(b"\n")
+        code, _, mitigated = status.partition(b" ")
+        if mitigated.strip().lower() == b"challenge" and len(code) == 3 and code.isdigit():
+            return ("challenge", f"Cloudflare запросил проверку на серверном маршруте (HTTP {code.decode()}). "
+                    "Проверка остановилась до формы входа.")
+        if code != b"200" and len(code) == 3 and code.isdigit():
+            return "temporary", f"Страница входа через прокси Hub вернула HTTP {code.decode()}. Повторите проверку позже."
+    except (OSError, subprocess.SubprocessError):
+        return "temporary", "Проверить страницу входа через прокси Hub не удалось."
+    if b"login_username" in page and b"login_password" in page:
+        return "connect", "Страница входа доступна через прокси Hub."
+    return "temporary", "Вместо формы входа RuTracker вернул другую страницу. Проверьте доступ к сайту."
 
 
 class Marauder:
@@ -163,27 +235,44 @@ class Marauder:
                         self.authenticate()
                         refreshed = True
                     elif exc.code == 429 and not waited:
-                        delay = exc.headers.get("Retry-After", "") if exc.headers else ""
-                        if delay.isascii() and delay.isdecimal() and len(delay) <= 5 and int(delay) > 5:
+                        delay = retry_delay(exc.headers.get("Retry-After", "") if exc.headers else "")
+                        if delay is None:
                             raise
-                        time.sleep(max(2.2, int(delay)) if delay.isascii() and delay.isdecimal()
-                                   and len(delay) <= 5 else 2.2)
+                        time.sleep(delay)
                         waited = True
                     else:
                         raise
         except HTTPError as exc:
-            detail = {401: "Нужна действующая сессия Marauder.", 404: "Маршрут метаданных Marauder недоступен.",
-                      429: "Marauder занят. Повторите запрос через несколько секунд.",
-                      502: "RuTracker не вернул метаданные раздачи."}
-            raise ValueError(detail.get(exc.code, f"Marauder ответил HTTP {exc.code}.")) from exc
-        except (URLError, TimeoutError) as exc:
-            raise ValueError("Локальный Marauder недоступен или не ответил вовремя.") from exc
+            retry_after = retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+            if endpoint.startswith("trackers/rutracker/session") and exc.code == 404:
+                raise TrackerUnavailable("Обновите Marauder для проверки сохранённого сеанса.",
+                                         reason="upgrade") from exc
+            if endpoint.startswith("trackers/rutracker/session") and not endpoint.endswith("/search"):
+                if exc.code == 503:
+                    try:
+                        code = json.loads(exc.read(4096)).get("detail")
+                    except (ValueError, AttributeError, OSError, HTTPException):
+                        code = None
+                    raise tracker_error(code, "Сервис RuTracker временно недоступен.", retry_after) from exc
+                if exc.code == 422:
+                    raise tracker_error("session_expired", "") from exc
+                if exc.code == 404:
+                    raise TrackerUnavailable("Маршрут метаданных Marauder недоступен.") from exc
+                if exc.code == 502:
+                    # A single topic can be unavailable while others still work.
+                    raise ValueError("RuTracker не вернул метаданные раздачи.") from exc
+            detail = {401: "Нужна действующая сессия Marauder.",
+                      429: "Marauder ограничил частоту запросов (HTTP 429). Повторите позже."}
+            raise TrackerUnavailable(detail.get(exc.code, f"Marauder ответил HTTP {exc.code}."),
+                                     retry_after=retry_after) from exc
+        except (OSError, HTTPException) as exc:
+            raise TrackerUnavailable("Локальный Marauder недоступен или не ответил вовремя.") from exc
 
     def logout(self):
         if self.refresh:
             try:
                 request(self.http, API + "auth/logout", data={"refresh_token": self.refresh}, timeout=3)
-            except (OSError, ValueError):
+            except (OSError, HTTPException, ValueError):
                 pass
             finally:
                 self.token = self.refresh = None
@@ -210,21 +299,30 @@ class Marauder:
 
         def view(row):
             return {"status": ("expired" if row["session_expired"] else "connected") if row else "disconnected",
-                    "username": row["username"] if row else None}
+                    "username": row["username"] if row else None,
+                    "credential_id": row["id"] if row else None}
 
         try:
             credential_id = body.get("credential_id")
-            if action == "status":
-                return view(credential())
+            if action in {"status", "check"}:
+                state = view(credential())
+                if action == "check" and state["status"] == "expired":
+                    state.update(available=False, message="Сеанс RuTracker истёк. Обновите вход.")
+                elif action == "check" and state["status"] == "disconnected":
+                    reason, message = login_page_status()
+                    state.update(available=False, reason=reason, message=message)
+                return state
             if action == "verify":
                 row = credential()
                 if not row or row["session_expired"]:
-                    return {"available": False}
-                result = mutate(f"credentials/{row['id']}/test", {}, timeout=10)
+                    raise tracker_error("session_expired" if row else "no_credentials", "")
+                result = json.loads(self.get("trackers/rutracker/session")[0])
                 return {"available": result.get("verified") is True}
             if action == "disconnect":
                 row = credential()
                 if row:
+                    if row["id"] != credential_id:
+                        raise ValueError("Аккаунт изменился. Обновите статус и подтвердите отключение заново.")
                     mutate("credentials/" + row["id"], method="DELETE")
                 return view(None)
             if action == "login":
@@ -255,6 +353,10 @@ class Marauder:
             return {"status": "captcha", "challenge_id": result["challenge_id"], "credential_id": credential_id,
                     "captcha_image": result["captcha_image"]}
         except HTTPError as exc:
+            if exc.code == 401:
+                raise ValueError("Нужна действующая сессия Marauder.") from exc
+            if exc.code == 429:
+                raise ValueError("Marauder занят. Повторите запрос позже.") from exc
             if exc.code == 404:
                 raise ValueError("Проверка RuTracker истекла. Начните вход заново.") from exc
             if exc.code == 422:
@@ -265,51 +367,87 @@ class Marauder:
                 if detail == "captcha_incorrect":
                     raise ValueError("Код не подошёл. Обновите картинку и попробуйте снова.") from exc
                 if isinstance(detail, str):
-                    if "tracker returned HTTP 403" in detail or detail.startswith("blocked by Cloudflare"):
+                    if detail.startswith("the stored session has expired"):
+                        raise TrackerLoginRequired("Сеанс RuTracker истёк. Обновите вход.") from exc
+                    if detail.startswith("the tracker is asking for a captcha"):
+                        raise ValueError("RuTracker запросил код с картинки. Нажмите «Обновить вход».") from exc
+                    if detail == "unknown or expired challenge":
+                        raise ValueError("Проверка RuTracker истекла. Начните вход заново.") from exc
+                    if detail in {"interactive begin: login rejected", "interactive complete: login rejected"} or (
+                            "no logged-in marker" in detail):
+                        # Marauder also returns this for an unrecognised HTML page.
+                        raise ValueError("Marauder не подтвердил вход. Причина отказа неизвестна.") from exc
+                    if detail == "rutracker login failed: invalid credentials":
+                        raise ValueError("RuTracker не принял логин и пароль.") from exc
+                    if detail.startswith("blocked by Cloudflare"):
+                        raise TrackerUnavailable("Cloudflare заблокировал запрос Marauder. Вход не проверен.",
+                                                 reason="challenge") from exc
+                    if "tracker returned HTTP 403" in detail:
                         raise ValueError(
                             "RuTracker отклонил запрос сервера на этапе проверки сайта (HTTP 403). "
-                            "Проверьте доступ к странице входа через сеть Hub. Повторный ввод пароля не поможет."
+                            "Вход в браузере действует отдельно. Повторный ввод пароля не поможет."
                         ) from exc
                     if "tracker returned HTTP 429" in detail:
-                        raise ValueError("RuTracker ограничил частоту запросов (HTTP 429). Повторите вход позже.") from exc
+                        raise tracker_error("rate_limited", "", retry_after_seconds(
+                            exc.headers.get("Retry-After") if exc.headers else None)) from exc
                     if re.search(r"tracker returned HTTP 5\d\d", detail):
                         raise ValueError("RuTracker вернул ошибку сайта до проверки входа. Повторите позже.") from exc
-                    if detail.startswith(("interactive begin: parse challenge:", "interactive begin: fetch captcha:",
-                                          "interactive complete: parse challenge:", "interactive complete: fetch captcha:")):
+                    if re.match(r"interactive (begin|complete|refresh): (parse challenge|fetch captcha):", detail):
                         raise ValueError("Marauder не смог обработать капчу RuTracker. Пароль не подтверждён и не отклонён.") from exc
                     if detail.startswith("this account has no stored password"):
                         raise ValueError("В Marauder нет сохранённого пароля. Отключите аккаунт и войдите снова.") from exc
                     if detail.startswith("the tracker did not respond in time"):
                         raise ValueError("RuTracker не ответил вовремя. Повторите вход позже.") from exc
-                    if detail.startswith(("the tracker could not be reached", "the Cloudflare solver did not answer",
-                                          "no Cloudflare solver is configured")):
+                    if detail.startswith(("the Cloudflare solver did not answer", "no Cloudflare solver is configured")):
+                        raise ValueError("Marauder не смог пройти проверку Cloudflare. Проверьте службу доступа к сайту.") from exc
+                    if detail.startswith("the tracker could not be reached"):
                         raise ValueError("Marauder не смог открыть RuTracker. Проверьте подключение на сервере.") from exc
                 raise ValueError("Marauder не смог подтвердить вход в RuTracker. Причина отказа не определена.") from exc
             raise ValueError("Marauder не смог обновить подключение RuTracker.") from exc
-        except (URLError, TimeoutError) as exc:
+        except (OSError, HTTPException) as exc:
             raise ValueError("Marauder недоступен или не ответил вовремя.") from exc
 
     def search(self, query):
-        body = json.loads(self.get("trackers/search", q=query, trackers="rutracker")[0])
-        if body.get("errors"):
-            code = body["errors"][0]["code"]
-            if code == "no_credentials":
-                raise TrackerLoginRequired("Войдите в RuTracker в настройках загрузок HomeMusic.")
-            if code in {"login_failed", "session_expired"}:
-                raise TrackerLoginRequired("Обновите сеанс RuTracker в настройках загрузок HomeMusic.")
-            raise ValueError(f"RuTracker не ответил на поиск ({code}).")
+        raw = self.get("trackers/rutracker/session/search", q=query)[0]
+        try:
+            body = json.loads(raw)
+            errors = body.get("errors", [])
+            code = errors[0]["code"] if errors else None
+            if not isinstance(errors, list) or (errors and not isinstance(code, str)):
+                raise ValueError
+            if not errors and not isinstance(body.get("results"), list):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise TrackerUnavailable("Marauder вернул некорректный ответ поиска RuTracker.") from exc
+        if errors:
+            raise tracker_error(code, "Поиск RuTracker через Marauder недоступен. Повторите позже.",
+                                retry_after_seconds(errors[0].get("retry_after") if isinstance(errors[0].get("retry_after"), str) else None))
         releases = []
-        for hit in body.get("results") or []:
-            url = urlsplit(hit["url"])
+        for hit in body["results"]:
+            if not isinstance(hit, dict) or not all(isinstance(hit.get(k), str) for k in ("url", "title")):
+                raise TrackerUnavailable("Marauder вернул некорректный результат поиска RuTracker.")
+            try:
+                url = urlsplit(hit["url"])
+            except ValueError as exc:
+                raise TrackerUnavailable("Marauder вернул некорректную ссылку RuTracker.") from exc
             topic = parse_qs(url.query).get("t", [""])[0]
-            if url.scheme == "https" and topic.isascii() and topic.isdecimal():
-                releases.append(Release(topic, hit["title"], f"https://rutracker.org/forum/viewtopic.php?t={topic}",
-                                        hit.get("seeders", -1)))
+            seeders = hit.get("seeders", -1)
+            if url.scheme != "https" or not topic.isascii() or not topic.isdecimal() or not isinstance(seeders, int):
+                raise TrackerUnavailable("Marauder вернул некорректный результат поиска RuTracker.")
+            releases.append(Release(topic, hit["title"], f"https://rutracker.org/forum/viewtopic.php?t={topic}", seeders))
         return releases
 
     def metainfo(self, release):
-        blob, mime = self.get("trackers/rutracker/metainfo/" + release.topic)
-        return blob if mime == "application/x-bittorrent" else json.loads(blob)["magnet"]
+        blob, mime = self.get("trackers/rutracker/session/metainfo/" + release.topic)
+        if mime == "application/x-bittorrent":
+            return blob
+        try:
+            magnet = json.loads(blob)["magnet"]
+            if not isinstance(magnet, str):
+                raise ValueError
+            return magnet
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError("Marauder вернул некорректные метаданные раздачи.") from exc
 
 
 @dataclass(frozen=True)
@@ -832,6 +970,12 @@ class FlacSearch:
                 info = self.release_info(release)
                 for target in targets:
                     candidates.extend(release_candidates(info, release, target, codec))
+            except TrackerUnavailable:
+                raise
+            except TransferStopped as exc:
+                if exc.details.get("result") != "verified":
+                    raise TrackerUnavailable(str(exc)) from exc
+                failures.append(str(exc))
             except (ValueError, RuntimeError, OSError) as exc:
                 failures.append(str(exc) if isinstance(exc, ValueError) else "Список файлов недоступен.")
 
@@ -845,13 +989,12 @@ class FlacSearch:
                 raise ValueError("Поиск отменён.")
             try:
                 hits = self.api.search(query)
-            except TrackerLoginRequired:
+            except TrackerUnavailable:
                 if candidates:
                     break
                 raise
             except ValueError as exc:
-                failures.append(str(exc))
-                continue
+                raise TrackerUnavailable("Не удалось выполнить поиск RuTracker.") from exc
             finally:
                 last = time.monotonic()
             matching = [hit for hit in hits if contains(hit.title, recording.artist)]
@@ -864,8 +1007,11 @@ class FlacSearch:
             if not exhaustive and any(candidate.basis == "release_tracklist" for candidate in candidates):
                 break
         if not candidates:
-            detail = f" {failures[0]}" if failures else ""
-            raise ValueError(f"Подходящий {codec.upper()} в просмотренных раздачах не найден." + detail)
+            if failures:
+                # A stale remembered topic should still allow a fresh search.
+                error = TrackerUnavailable if search else ValueError
+                raise error(f"Не удалось получить список файлов RuTracker. {failures[0]}")
+            raise ValueError(f"Подходящий {codec.upper()} в просмотренных раздачах не найден.")
         return candidates
 
     def ensure_output(self):

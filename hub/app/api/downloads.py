@@ -289,7 +289,11 @@ async def retry(item_id: int, body: RetryIn, user: User = Depends(current_user),
         ensure_available(user, ((item.query_json or {}).get("rutracker_auto") or {}).get("codec", "flac"))
         if item.status not in ("failed", "needs_review", "cancelled") or body.candidate_index is not None or body.url:
             raise HTTPException(409, "Для другого файла повторите поиск RuTracker.")
-        item.status, item.error, item.progress = "queued", None, 0
+        updated = await s.execute(update(DownloadItem).where(
+            DownloadItem.id == item.id, DownloadItem.status.in_(("failed", "needs_review", "cancelled")),
+        ).values(status="queued", error=None, progress=0))
+        if not updated.rowcount:
+            raise HTTPException(409, "Загрузка уже в очереди.")
         await enqueue(s, JOB_KIND, {"item_id": item.id}, max_attempts=1, priority=-1)
         await s.commit()
         notify()
@@ -319,8 +323,15 @@ async def retry(item_id: int, body: RetryIn, user: User = Depends(current_user),
 
 @router.post("/items/{item_id}/cancel", response_model=DownloadItemOut)
 async def cancel(item_id: int, user: User = Depends(current_user), s: AsyncSession = Depends(get_session, scope="function")):
+    # Lock before reading: import may have just started while the client was cancelling.
+    await s.execute(update(DownloadItem).where(DownloadItem.id == item_id, DownloadItem.user_id == user.id)
+                    .values(updated_at=DownloadItem.updated_at))
     item = await _own_item(s, user, item_id)
+    if item.provider == "rutracker" and item.status == "importing":
+        raise HTTPException(409, "Файл уже добавляется в библиотеку.")
     if item.status != "done":
+        if item.status == "awaiting_access":
+            item.error = None
         item.status = "cancelled"
         from app.favorites import download_failed
         await download_failed(s, item)

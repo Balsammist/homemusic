@@ -722,9 +722,9 @@ def check_audio_source_picker(app, display, fixture, captures):
     fixture.auto_success = True
     try:
         display.pointer(app.rpc(), rect('source-download-flac'), 0)
-        app.until(lambda s: 'Подтвердить скачивание' in text('source-flac-state'))
-        display.pointer(app.rpc(), rect('source-download-flac'), 0)
         app.until(lambda s: 'FLAC скачан' in text('source-flac-state') and rect('source-nd:fixture-flac'))
+        automatic = next(r for r in fixture.requests if r['path'] == '/api/downloads/rutracker/auto')
+        assert automatic['body'] == planned['body']['tracks'][0]
     finally:
         fixture.auto_success = False
     app.rpc('close_dialogs')
@@ -734,6 +734,11 @@ def check_download_preferences(app, fixture):
     app.rpc('preferences')
     app.rpc('fixture_select_settings', widget='settings-sections', index=3)
     app.until(lambda s: app.rpc(probe_widget='torrent-settings-enabled').get('widget_sensitive'))
+    status = lambda: app.rpc(probe_widget='torrent-account-status').get('widget_text') or ''
+    app.until(lambda s: 'fixture' in status())
+    app.rpc('fixture_click_settings', widget='torrent-account-refresh')
+    app.until(lambda s: 'Маршрут BitTorrent недоступен' in status())
+    assert 'fixture' in status()
     for key in ('enabled', 'flac', 'mp3', 'fallback', 'reuse', 'seeding'):
         name = f'torrent-settings-{key}'
         original = fixture.torrent_settings[key]
@@ -1617,7 +1622,7 @@ def run(output):
             checks.append('user_queue_append_next_duplicates_live')
             first.resize(1920,1080)
             q = first.until(lambda s: len(s['queue_rows']) == 10)
-            assert all(row['height'] >= 64 and not row['title_link']
+            assert all(row['height'] >= 64 and row['title_link']
                        and row['artist_link'] and not row['has_album'] and not row['title_ellipsized']
                        and not row['artist_ellipsized'] for row in q['queue_rows']), q['queue_rows']
             source = next(r for r in q['queue_rows'] if r['index']==2)
@@ -1626,7 +1631,10 @@ def run(output):
             display.pointer(q,rect,0,dy=target['y']+2-source['y']-source['height']/2,hold_ms=200)
             moved = q['queue_refs'].copy()
             moved.insert(5,moved.pop(2))
-            first.until(lambda s:s['queue_refs']==moved and s['user_queue_end']==3)
+            dropped = first.until(lambda s:s['queue_refs']==moved and s['user_queue_end']==3)
+            if all(r['ready'] for r in q['ux']['queue_art']):
+                assert all(r['ready'] for r in dropped['ux']['queue_art'])
+            assert [r['row'] for r in dropped['ux']['queue_art'] if r['boundary']] == ['queue-row-4']
             first.rpc('queue_move',**{'from':5,'to':2})
             first.until(lambda s:s['queue_refs']==q['queue_refs'] and s['user_queue_end']==4)
             checks.append('physical_queue_insertion_across_boundary_reversible')
@@ -1827,6 +1835,14 @@ def run(output):
             time.sleep(.25)
             assert abs(second.rpc()['list_scroll'][0]-after['list_scroll'][0])<2
             checks.append('middle_click_autoscroll_release_motion_and_escape')
+            start = second.rpc()
+            display.pointer(start, start['main_list_rect'], 0, dy=145, hold_ms=400, button='middle')
+            released = second.rpc()
+            assert released['list_scroll'][0] > start['list_scroll'][0] + 10
+            time.sleep(.25)
+            assert abs(second.rpc()['list_scroll'][0] - released['list_scroll'][0]) < 2
+            assert not any(c['name'] == 'autoscroll-marker' for c in released['ux']['controls'])
+            checks.append('middle_hold_motion_stops_on_release')
             for fraction in [.95,.1,.7,.3,.99]:
                 second.rpc('scroll_list',fraction=fraction)
                 target=int(fraction*286)

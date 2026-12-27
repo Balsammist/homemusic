@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { api, errorMessage, isAbort, listenStreamUrl } from '../api/client';
+import { api, ApiError, errorMessage, isAbort, listenStreamUrl, previewStreamUrl } from '../api/client';
 import type { LaunchOrigin, ListenOut, RecommendationEvent, WaveOffer } from '../api/types';
 import { startDownload } from './actions';
 import { hubEvents } from './events';
@@ -64,6 +64,7 @@ export interface ListenState {
   phase: ListenPhase;
   info: ListenOut | null;
   error: string | null;
+  previewAvailable: boolean;
   position: number;
   duration: number;
   volume: number;
@@ -111,6 +112,7 @@ let state: ListenState = {
   phase: 'paused',
   info: null,
   error: null,
+  previewAvailable: false,
   position: 0,
   duration: 0,
   volume: savedVolume,
@@ -357,6 +359,7 @@ function el(): HTMLAudioElement {
   // the same element plays on: it was unlocked by the first tap, so the next track may start without one
   a.addEventListener('ended', () => {
     reportEnd(true);
+    if (state.info?.kind === 'preview') return set({ phase: 'ended' });
     if (state.repeat === 'one') start(state.queue, state.index, true);
     else if (hasNext(state)) start(state.queue, state.index + 1, true);
     else if (state.repeat === 'all' && !onWave()) start(state.queue, 0, true);
@@ -390,7 +393,7 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   const ctl = new AbortController();
   resolving = ctl;
   pendingSeek = position;
-  set({ track, queue, index, context: listContext, phase: autoplay ? 'resolving' : 'paused', info: null, error: null, position, duration: track.duration_s ?? 0 });
+  set({ track, queue, index, context: listContext, phase: autoplay ? 'resolving' : 'paused', info: null, error: null, previewAvailable: false, position, duration: track.duration_s ?? 0 });
   a.src = listenStreamUrl(playbackRef);
   if (autoplay) play(a);
   else a.load();
@@ -401,17 +404,35 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   api.listen(playbackRef, ctl.signal).then(
     (info) => {
       if (resolving !== ctl) return;
-      set({ info, duration: info.kind === 'preview' ? (info.duration_s ?? 30) : state.duration });
+      set({ info });
       reportStart();
       prefetchNext();
     },
     (e: unknown) => {
       if (isAbort(e) || resolving !== ctl) return;
       if (auto && hasNext(state)) return void start(state.queue, state.index + 1, true);
-      set({ phase: 'error', error: errorMessage(e) });
+      set({ phase: 'error', error: errorMessage(e),
+        previewAvailable: e instanceof ApiError && e.status === 503 && playbackRef.startsWith('dz:') });
       a.pause();
     },
   );
+}
+
+/** One deliberate preview, independent of the queue, repeat mode and listening history. */
+export function playPreview() {
+  const { track, previewAvailable, phase } = state;
+  if (!track || !previewAvailable || phase !== 'error') return;
+  const ref = track.playback_ref ?? track.ref;
+  const a = el();
+  resolving?.abort();
+  resolving = null;
+  reportEnd();
+  pendingSeek = 0;
+  const stream_url = previewStreamUrl(ref);
+  set({ phase: 'resolving', position: 0, duration: 30, error: null, previewAvailable: false,
+    info: { ref, kind: 'preview', artist: track.artist, title: track.title, duration_s: 30, stream_url } });
+  a.src = stream_url;
+  play(a);
 }
 
 /** The Hub opens the picked file only when the stream asks for it, and moves on to the next file if it doesn't
@@ -424,7 +445,7 @@ function refreshInfo() {
   if (refreshed === ref) return;
   refreshed = ref;
   api.listen(ref).then(
-    (info) => state.track === track && set({ info }),
+    (info) => state.track === track && state.info?.kind === 'full' && set({ info }),
     () => {},
   );
 }
@@ -512,7 +533,7 @@ export function touchTrack(ref: string) {
 /** Tap on a catalog track: starts it (with `queue`, the list it belongs to, playing on after it), or
  * pauses/resumes it if it is the current one. `origin` — where the list was launched (by default by `context`). */
 export function listen(track: ListenTrack, queue?: readonly ListenTrack[], context?: string, origin?: LaunchOrigin) {
-  if (state.track?.ref === track.ref && state.phase !== 'error') return toggle();
+  if (state.track?.ref === track.ref && state.phase !== 'error' && state.info?.kind !== 'preview') return toggle();
   startList(track, queue, context, origin);
 }
 
@@ -581,7 +602,8 @@ function persistListening(force = false) {
     else {
       const saved: SavedSession = {
         version: 1, queue: [...state.queue], index: state.index, context: state.context, launch: listLaunch,
-        position: state.position, autoplay: listenBusy(), shuffle: state.shuffle, smart: state.smart, repeat: state.repeat,
+        position: state.info?.kind === 'preview' ? 0 : state.position,
+        autoplay: state.info?.kind !== 'preview' && listenBusy(), shuffle: state.shuffle, smart: state.smart, repeat: state.repeat,
         originalOrder: unshuffled?.map((t) => state.queue.indexOf(t)).filter((i) => i >= 0) ?? null,
       };
       localStorage.setItem(key, JSON.stringify(saved));
@@ -876,7 +898,7 @@ export function stopListening() {
   }
   unshuffled = null;
   smartHooks?.end();
-  set({ track: null, queue: [], index: 0, info: null, error: null, phase: 'paused', position: 0, duration: 0, smart: false });
+  set({ track: null, queue: [], index: 0, info: null, error: null, previewAvailable: false, phase: 'paused', position: 0, duration: 0, smart: false });
   if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
 }
 

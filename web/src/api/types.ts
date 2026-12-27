@@ -365,6 +365,7 @@ export interface ProviderSearchOut {
 
 export type DownloadStatus =
   | 'queued'
+  | 'awaiting_access'
   | 'searching'
   | 'downloading'
   | 'tagging'
@@ -403,7 +404,7 @@ export interface DownloadIn {
 export interface ListenOut {
   ref: string;
   source_ref?: string | null;
-  /** full: the file a download would take; preview: Deezer's 30 s preview (no source has it); library: own file */
+  /** full: the file a download would take; preview: explicit Deezer 30 s clip; library: own file */
   kind: 'full' | 'preview' | 'library';
   artist: string;
   title: string;

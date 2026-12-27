@@ -142,7 +142,8 @@ kept so a reviewed song can be inserted back into its requested place after retr
 Pending additions are also processed at startup and every 30 seconds to recover old blocked batches and retry
 Navidrome failures without requiring another download or scan. Separate batches follow submission order.
 
-Statuses: `queued, searching, downloading, tagging, importing, done, failed, needs_review, cancelled`.
+Statuses: `queued, awaiting_access, searching, downloading, tagging, importing, done, failed, needs_review, cancelled`.
+A RuTracker item in `awaiting_access` is active, cancellable, and carries a public reason in `error`.
 `needs_review`: show `candidates` so the user can pick one (retry with `candidate_index`) or paste a URL
 (hitmoz / hitmos.fm song page, YouTube or SoundCloud track).
 
@@ -152,18 +153,46 @@ re-upload titled "(без цензуры)" or uploaded before that date (`source
 A possibly censored copy is the last resort and gets the warning «Возможна цензура: копий без цензуры не нашлось».
 A picked re-upload (`items[].candidate` with `extra.reupload`) is looked up in Deezer for its tags.
 
+### Shared RuTracker account
+
+Only an administrator can read or change `/api/downloads/rutracker/account`. The Hub uses Marauder’s
+own session. A successful browser login does not grant access to the Hub.
+
+`GET /api/downloads/rutracker/status` returns `enabled` and `mp3` for current readiness,
+`can_queue_flac` and `can_queue_mp3` for queue admission, and `access` and `message` for access state.
+Administrators also receive `manage_account` when the source is configured and enabled.
+Submit a recording to `POST /api/downloads/rutracker/auto` to reuse an exact local FLAC or automatically
+find and verify a release. A confirmed selection binds the item to that edition across retries.
+Hub checks transient outages at a shared interval and honors `Retry-After` before resuming waiting items.
+
+- `GET` reads the saved account state. `POST {"action":"check"}` verifies an active session and
+  the transport route. `connected` means a saved account. A check returns `available` and, when
+  tested, `session_verified` and `transport_ready`. An expired session requires reauthentication.
+  With no saved account the check requests the login page anonymously through the Hub proxy.
+  A site challenge can block this check before a password is tested.
+- `login` accepts `username` and `password`. Use `reauth` for a saved login. A `captcha` response includes
+  an image and an opaque `challenge`. Send that challenge with `answer` and the user's code in `answer`,
+  or use `refresh` for a new image. Keep the most recent challenge.
+- To remove a saved login, show a confirmation dialog first. Send `disconnect` with the current
+  `confirmation` value only after consent. It expires in 15 minutes and is bound to the administrator
+  and account. Network failures and expired sessions do not require deleting the shared account.
+
 ## Listening before download
 | Method | Path | Response |
 |---|---|---|
 | GET | `/api/listen?ref=` | `ListenOut` — `ref` of a catalog track (`dz:…`, `hm:…`), of a song only the library has (`nd:<song>`, a mix's track: its file, `kind` `library`; `404` if the library has no such song) or of a file the provider search showed (`file:<provider>:<provider_id>`: that file itself, no pick; `404` «повторите поиск» if unknown, `502` if it doesn't open). The remembered pick, or a new one: the way a download picks (Cyrillic original, source order, ranking) with a shorter search (4 results) and no track pages; all sources are searched at once, the first in source order that has the track wins. The file is not opened here: the stream opens it, and a file that doesn't open gives way to the next candidate (then to a new pick whose files are opened first). `404` if nothing at all. Ready picks answer at once |
 | POST | `/api/listen/prefetch` | `{refs: [...]}` → `{queued}` — the catalog tracks (and files) on the user's screen, top first (≤ 100); replaces the user's previous list (tracks that scrolled away are dropped). The Hub picks their files in the background (3 at a time, each opened once) and remembers them; this work yields to taps and downloads (hitmoz requests, yt-dlp slots). `queued` — how many were not ready yet |
-| GET | `/api/listen/stream?ref=&q=` | audio, `Range` → `206` (unsatisfiable → `416`); the library file, or the server copy of the picked file: the Hub downloads the whole file from the source (googlevideo links are bound to the Hub's IP) to `staging/listen`, resuming a connection the source drops, and serves the request from the copy as it grows (a range more than 2 MB past what it has comes straight from the source); for a source without plain HTTP audio (SoundCloud: HLS) — a copy the Hub downloads first (the prefetch downloads it in the background); copies are kept ~3 h, ≤ 500 MB. A preview is proxied. A request from the start (no `Range` or `bytes=0-`) counts as a listen (an economy import downloads the track) unless it carries `X-HomeMusic-Prefetch: 1` — the app loading the start of the next tracks of its queue ahead; the server copy of such a track downloads only while no copy of a played track does. **`q=mobile`** — the light variant for a metered network (`app/light.py`; without `q`, or with any other value, the stream is as above, so older apps are unaffected): a file above 192 kbps (mp3 320, flac, heavy aac) is answered with its Ogg Opus 160 kbps VBR copy (`audio/ogg`, ~half the bytes; `Content-Length` and `Range` as for any file, the copy is bit-exact so a re-made one has the same bytes), a file at or below 192 kbps (opus ~141, YouTube m4a ~128) as it is. Works for every ref: a catalog track (the copy is made from its server copy), a library song (`nd:<song>`, also an owned catalog track) or a file ref. The copies are made ahead (a mix's songs when it syncs, a wave's tracks when handed out) and kept on disk (`staging/listen-light`, ≤ 2.5 GB, least recently used out, ≤ 3 ffmpeg at a time, background ones at low priority and yielding to users' requests). A request that finds no copy ready waits ~1.5 s (a track loaded ahead, `X-HomeMusic-Prefetch: 1`, up to 25 s), then serves the original while the copy is finished in the background. Header **`X-HomeMusic-Variant`** (only with `q=mobile`): `light` — the Opus copy; `original` — the file as it is because it is light already (always the same for that file); `original-pending` — the copy is not ready (or ffmpeg failed): the original, which a client must not keep in the cache of the light variant. For 10 min after such an answer the same source keeps getting the original (one cache entry never holds bytes of both variants) |
+| GET | `/api/listen/stream?ref=&q=` | audio, `Range` → `206` (unsatisfiable → `416`); the library file, or the server copy of the picked file: the Hub downloads the whole file from the source (googlevideo links are bound to the Hub's IP) to `staging/listen`, resuming a connection the source drops, and serves the request from the copy as it grows (a range more than 2 MB past what it has comes straight from the source); for a source without plain HTTP audio (SoundCloud: HLS) — a copy the Hub downloads first (the prefetch downloads it in the background); copies are kept ~3 h, ≤ 500 MB. Only explicit previews are proxied from Deezer. A full recording requested from the start (no `Range` or `bytes=0-`) counts as a listen (an economy import downloads the track) unless `compare=1` is set or it carries `X-HomeMusic-Prefetch: 1` — the app loading the start of the next tracks of its queue ahead; the server copy of such a track downloads only while no copy of a played track does. **`q=mobile`** — the light variant for a metered network (`app/light.py`; without `q`, or with any other value, the stream is as above, so older apps are unaffected): a file above 192 kbps (mp3 320, flac, heavy aac) is answered with its Ogg Opus 160 kbps VBR copy (`audio/ogg`, ~half the bytes; `Content-Length` and `Range` as for any file, the copy is bit-exact so a re-made one has the same bytes), a file at or below 192 kbps (opus ~141, YouTube m4a ~128) as it is. Works for every ref: a catalog track (the copy is made from its server copy), a library song (`nd:<song>`, also an owned catalog track) or a file ref. The copies are made ahead (a mix's songs when it syncs, a wave's tracks when handed out) and kept on disk (`staging/listen-light`, ≤ 2.5 GB, least recently used out, ≤ 3 ffmpeg at a time, background ones at low priority and yielding to users' requests). A request that finds no copy ready waits ~1.5 s (a track loaded ahead, `X-HomeMusic-Prefetch: 1`, up to 25 s), then serves the original while the copy is finished in the background. Header **`X-HomeMusic-Variant`** (only with `q=mobile`): `light` — the Opus copy; `original` — the file as it is because it is light already (always the same for that file); `original-pending` — the copy is not ready (or ffmpeg failed): the original, which a client must not keep in the cache of the light variant. For 10 min after such an answer the same source keeps getting the original (one cache entry never holds bytes of both variants) |
 
-`ListenOut.kind`: `full` (the file a download takes: `provider`, `bitrate_kbps`, `page_url`), `preview` (no source has it —
-Deezer's 30 s preview, show «превью 30 сек»), `library` (already owned: the own file; `nd_song_id` once Navidrome has scanned it).
-`GET /api/listen/stream?ref=…&full=1` requires a full recording: a remembered/cached preview is re-resolved,
-the regular sources are followed by `sources.download_fallback`, and a preview-only result returns `503`
-with a Russian explanation instead of preview audio. Without `full`, browser preview behavior is preserved.
+`GET /api/listen` and `GET /api/listen/stream` default to a full recording, including prefetch and mobile requests.
+`full=1` remains supported. Omitting it or passing `full=0` does not enable clips.
+`ListenOut.kind` is `full` for a provider file or `library` for an owned file. A `file:` ref keeps the exact user choice.
+For a Deezer catalog track the Hub checks the library, regular providers, then `sources.download_fallback`.
+If only a clip is available both endpoints return `503` with an explanation. A retry checks the sources again.
+
+Use `GET /api/listen?ref=dz:…&preview=1` for an explicit 30-second Deezer preview. It returns `kind=preview`
+and a `stream_url` with `preview=1`. Only this mode plays a clip. It bypasses full picks, leaves reported listens
+unchanged and returns `404` if no clip exists. A non-Deezer ref or combining `preview=1` with `full=1` returns `400`.
 Successful stream responses include `X-HomeMusic-Listen-Kind: full|library|preview`, independently of `q`.
 Owned-file lookup precedes optional album/name enrichment. Playback bounds optional album lookup to 1.5 s,
 original-name lookup to 3 s, each regular search to 6 s, fallback search to 8 s, and file probing to 25 s
@@ -174,10 +203,9 @@ Source order (`config.yaml`, `sources`): a Russian track (Cyrillic, a CIS releas
 SoundCloud → YouTube re-uploads → YouTube Music (official copies are often edited since the 2026 law); other tracks —
 YouTube Music → hitmoz. Files a source uploaded on or after its cutoff (`sources.uploaded_before`: SoundCloud — 2026-05-01)
 are not taken by listening and downloads; the provider search (Files tab) still shows them.
-Picks are remembered per `ref` for 30 days (a preview for a day) and survive restarts; only the upstream link is renewed.
+Full picks are remembered per `ref` for 30 days and survive restarts. The Hub renews the upstream link and ignores cached previews from earlier versions.
 A pick from a source that a changed order now puts behind one not asked at the time is picked again.
-A preview picked while a source failed (network, site down) is not remembered and is looked at again after a minute;
-with no preview either, `502` instead of `404`.
+With neither a full pick nor a clip, a failed source gives `502` and a clean miss gives `404`.
 After the first listen the Hub checks the file on its track page (hitmoz: Explicit/Clean, version); a download of that `ref`
 (`track_refs`, `album_ref`…) tries the listened file first if the check passed. A file that fails it (e.g. the clean copy of an
 explicit track) is replaced, for the next listen, by a download-grade pick. Importing the track drops the pick (not a file's: it

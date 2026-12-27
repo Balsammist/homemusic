@@ -157,3 +157,63 @@ def test_editions_own_credits_albums_and_recordings_and_space_repeats():
     refresh = Draft("Mood", {}, [*rejected, clean], 6, "normal")
     allocate([refresh], primary.songs, verified, 2, {})
     assert refresh.songs == neighbor.songs
+
+
+async def test_direction_radio_reaches_fifty_with_two_per_artist_and_bounded_requests():
+    import asyncio
+    from collections import Counter
+
+    from app.catalog.models import CatalogTrack
+    from app.mixes.build import Cand
+    from app.mixes.personal import direction_candidates
+    from app.mixes.personal_select import Draft, allocate
+
+    def song(artist, index):
+        key = f"{artist}-{index}"
+        return CatalogTrack(ref=f"dz:{key}", source="dz", id=key, artist=artist, title=f"Song {index}")
+
+    class Catalog:
+        calls = []
+
+        async def get_artist_related(self, key):
+            return [SimpleNamespace(id=str(n)) for n in (0, 1, 1, *range(2, 20))]
+
+        async def get_artist_top(self, key, limit):
+            self.calls.append(("top", key))
+            return [song(f"Lead {key}", n) for n in range(limit)]
+
+        async def get_artist_radio(self, key):
+            self.calls.append(("radio", key))
+            return [song(f"Lead {key}", 0), *(song(f"Peer {key} {n}", 1) for n in range(8))]
+
+    catalog = Catalog()
+    results = await direction_candidates(catalog, "0", asyncio.Semaphore(3))
+    assert len(set(catalog.calls)) == len(catalog.calls) == 13
+    assert len(results) == len({track.ref for track in results})
+    daily = Draft("Daily", {}, [Cand(t) for t in results], 50, "normal", ["lead 0"])
+    allocate([daily], [], {}, 2, {})
+    assert len(daily.songs) == 50
+    assert max(Counter(c.artist for c in daily.songs).values()) == 2
+
+
+async def test_direction_keeps_fast_tracks_when_radio_fails_and_related_hangs(monkeypatch):
+    import asyncio
+
+    from app.mixes.personal import direction_candidates
+
+    track = SimpleNamespace(ref="dz:1", artist="Lead", title="Song")
+
+    class Catalog:
+        async def get_artist_related(self, key):
+            await asyncio.Event().wait()
+
+        async def get_artist_top(self, key, limit):
+            return [track]
+
+        async def get_artist_radio(self, key):
+            raise ConnectionError("offline")
+
+    slots = asyncio.Semaphore(3)
+    monkeypatch.setattr("app.mixes.personal.DIRECTION_BUDGET_S", .05)
+    assert await direction_candidates(Catalog(), "0", slots) == [track]
+    assert not slots.locked()

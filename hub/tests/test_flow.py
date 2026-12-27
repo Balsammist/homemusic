@@ -5,6 +5,7 @@ Needs ffmpeg/ffprobe (generates real audio and runs the post-download check) —
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -237,8 +238,15 @@ elif action == "answer":
     assert body["challenge_id"] == "tracker-challenge" and body["answer"] == "abcd"
     if body.get("credential_id"):
         assert body["credential_id"] == "existing-credential"
-    result = {"status": "connected", "username": "listener"}
+    result = {"status": "connected", "username": "listener", "credential_id": "existing-credential"}
+elif action == "check" and Path(__file__).with_suffix(".challenge").exists():
+    result = {"status": "disconnected", "available": False, "reason": "challenge", "message": "Cloudflare HTTP 403"}
+elif action == "check":
+    result = {"status": "connected", "username": "listener", "credential_id": "existing-credential",
+              "available": True, "message": "Ready"}
 else:
+    if action == "disconnect":
+        assert body["credential_id"] == "existing-credential"
     result = {"status": "disconnected", "username": None}
 print(json.dumps({"event": "done", "result": result}))
 ''')
@@ -261,6 +269,15 @@ print(json.dumps({"event": "done", "result": result}))
     marker.unlink()
     assert (await client.get(path)).json()["status"] == "disconnected"
     assert (await client.get(prefs)).json()["flac"] is False
+    challenge = worker.with_suffix(".challenge")
+    challenge.touch()
+    blocked = (await client.post(path, json={"action": "check"})).json()
+    assert blocked["status"] == "disconnected" and blocked["reason"] == "challenge"
+    status = (await client.get("/api/downloads/rutracker/status")).json()
+    assert status["access"] == "challenge" and status["message"] == "Cloudflare HTTP 403"
+    assert not status["mp3"] and status["can_queue_mp3"]
+    assert (await client.get(path)).json()["reason"] == "challenge"
+    challenge.unlink()
     response = await client.post(path, json=login)
     assert response.status_code == 200
     assert "fixture-password" not in response.text
@@ -268,11 +285,97 @@ print(json.dumps({"event": "done", "result": result}))
     assert captcha["status"] == "captcha" and "challenge_id" not in captcha
     answer = {"action": "answer", "challenge": captcha["challenge"], "answer": "abcd"}
     assert (await client.post(path, json={**answer, "challenge": captcha["challenge"] + "x"})).status_code == 400
-    assert (await client.post(path, json=answer)).json() == {"status": "connected", "username": "listener"}
+    connected = (await client.post(path, json=answer)).json()
+    assert connected["status"] == "connected" and connected["username"] == "listener"
+    assert "credential_id" not in connected and connected["confirmation"]
     reauth = (await client.post(path, json={"action": "reauth"})).json()
     assert reauth["status"] == "captcha" and "credential_id" not in reauth
     assert (await client.post(path, json={**answer, "challenge": reauth["challenge"]})).json()["status"] == "connected"
-    assert (await client.post(path, json={"action": "disconnect"})).json()["status"] == "disconnected"
+    checked = (await client.post(path, json={"action": "check"})).json()
+    assert checked["available"] and checked["message"] == "Ready"
+    assert (await client.get("/api/downloads/rutracker/status")).json()["mp3"]
+    disconnect = {"action": "disconnect"}
+    assert (await client.post(path, json=disconnect)).status_code == 400
+    assert (await client.post(path, json={**disconnect, "confirmation": captcha["challenge"]})).status_code == 400
+    disconnect["confirmation"] = checked["confirmation"]
+    assert (await client.post(path, json=disconnect)).json()["status"] == "disconnected"
+    assert not (await client.get("/api/downloads/rutracker/status")).json()["mp3"]
+
+
+async def test_rutracker_check_replaces_stale_status_after_outage(env, tmp_path, monkeypatch):
+    from app.api import rutracker
+    from app.config import get_settings
+
+    marker = tmp_path / "state"
+    worker = tmp_path / "check.py"
+    worker.write_text("""
+import json, sys
+from pathlib import Path
+state = Path(__file__).with_name("state").read_text()
+if state == "offline" or sys.argv[1] == "automatic":
+    print(json.dumps(dict(event="error", unavailable=True, message="Поиск RuTracker недоступен.")))
+else:
+    print(json.dumps(dict(event="done", result=dict(status="connected", available=state == "ready"))))
+""")
+    monkeypatch.setattr(get_settings(), "rutracker_worker", worker)
+    client = env["client"]
+    base = "/api/downloads/rutracker"
+
+    async def check(state, expected):
+        marker.write_text(state)
+        response = await client.post(base + "/account", json={"action": "check"})
+        assert response.status_code == (502 if state == "offline" else 200)
+        status = (await client.get(base + "/status")).json()
+        assert status["enabled"] == status["mp3"] == expected
+        assert status["can_queue_flac"] and status["can_queue_mp3"]
+
+    await check("ready", True)
+    await check("offline", False)
+    await check("ready", True)
+    await check("route_failed", False)
+    await check("ready", True)
+    body = {"reference": "mb:outage", "artist": "Fixture", "title": "Tone", "album": "Test", "duration_s": 4}
+    item = (await client.post(base + "/auto", json=body)).json()["item_id"]
+    marker.write_text("offline")
+    await run_one_job()
+    waiting = (await client.get(f"/api/downloads/{item}")).json()
+    assert waiting["status"] == "awaiting_access" and waiting["error"] == "Поиск RuTracker недоступен."
+    assert not (await client.get(base + "/status")).json()["enabled"]
+    assert (await client.post(base + "/auto", json=body)).json()["item_id"] == item
+    from app import db
+    from app.jobs.queue import _claim, recover_stale
+    assert await _claim("test-waiting") is None
+    await db.dispose()
+    db.init_engine()
+    assert await recover_stale() == 0
+    await rutracker.resume_waiting()
+    assert (await client.get(f"/api/downloads/{item}")).json()["status"] == "awaiting_access"
+
+    # An admin check restores access while the user cancels and before resumption writes anything.
+    await check("ready", True)
+    begun, proceed = asyncio.Event(), asyncio.Event()
+    read_access = rutracker.access_state
+
+    async def slowed_access():
+        state = await read_access()
+        begun.set()
+        await proceed.wait()
+        return state
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rutracker, "access_state", slowed_access)
+        resume = asyncio.create_task(rutracker.resume_waiting())
+        await asyncio.wait_for(begun.wait(), 3)
+        assert (await client.post(f"/api/downloads/items/{item}/cancel")).json()["status"] == "cancelled"
+        proceed.set()
+        await resume
+    assert await _claim("test-after-cancel") is None
+    assert (await client.get(f"/api/downloads/{item}")).json()["track_id"] is None
+
+    assert (await client.post(base + "/settings", json={"enabled": False})).status_code == 200
+    disabled = (await client.get(base + "/status")).json()
+    assert not disabled["enabled"] and not disabled["can_queue_flac"] and not disabled["can_queue_mp3"]
+    assert (await client.post(base + "/auto", json=body)).status_code == 403
 
 
 async def test_rutracker_imports_only_confirmed_flac(env, tmp_path, monkeypatch):
@@ -280,8 +383,9 @@ async def test_rutracker_imports_only_confirmed_flac(env, tmp_path, monkeypatch)
     from app.config import get_settings
 
     sample = tmp_path / "sample.flac"
-    subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", sample],
-                   check=True)
+    await asyncio.to_thread(subprocess.run,
+                            [FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", sample],
+                            check=True)
     worker = tmp_path / "fixture_worker.py"
     worker.write_text(r'''
 import hashlib, json, pathlib, shutil, sys
@@ -290,6 +394,10 @@ body = json.loads(sys.stdin.readline())
 recording = dict(title="Fixture song", artist="Fixture artist", album="Fixture album",
                  catalog_id="123", source="iTunes", seconds=4, disc=1, track=1)
 if operation == "availability":
+    if pathlib.Path(__file__).with_suffix(".offline").exists():
+        print(json.dumps(dict(event="error", unavailable=True, reason="temporary", retry_after=90,
+                              message="RuTracker ограничил частоту запросов.")))
+        sys.exit(1)
     result = {"available": True}
 elif operation == "catalog":
     recording["catalog_id"] = "321" if body["query"] == "ambiguous" else "123"
@@ -351,7 +459,8 @@ print(json.dumps({"event":"done", "result":result}), flush=True)
 ''')
     monkeypatch.setattr(get_settings(), "rutracker_worker", worker)
     client = env["client"]
-    assert (await client.get("/api/downloads/rutracker/status")).json() == {"enabled": True, "mp3": True}
+    access = (await client.get("/api/downloads/rutracker/status")).json()
+    assert access["enabled"] and access["mp3"] and access["access"] == "ready"
 
     async def selections(query):
         found = await client.post("/api/downloads/rutracker/catalog", json={"query": query})
@@ -373,7 +482,7 @@ print(json.dumps({"event":"done", "result":result}), flush=True)
 
     waiting = await selections("ambiguous")
     rejected = (await client.post("/api/downloads/rutracker", json=waiting)).json()["item_id"]
-    await rutracker.execute(type("FixtureJob", (), {"payload_json": {"item_id": rejected}})())
+    await run_one_job()
     assert (await client.get(f"/api/downloads/{rejected}")).json()["status"] == "needs_review"
     assert len(list((env["music"] / "library").rglob("*.flac"))) == 1
 
@@ -390,11 +499,43 @@ print(json.dumps({"event":"done", "result":result}), flush=True)
     seeding = (await client.get("/api/downloads/rutracker/seeding")).json()
     assert seeding["enabled"] and not seeding["torrents"] and seeding["limit_bytes"] == 4 * 1024**3
     await client.post("/api/downloads/rutracker/settings", json={"flac": True, "seeding": False})
-    queued = await client.post("/api/downloads/rutracker/auto", json=automatic)
-    assert queued.status_code == 200, queued.text
-    auto_id = queued.json()["item_id"]
-    assert (await client.post("/api/downloads/rutracker/auto", json=automatic)).json()["item_id"] == auto_id
-    await rutracker.execute(type("FixtureJob", (), {"payload_json": {"item_id": auto_id}})())
+    from datetime import timedelta
+
+    from app.db import session_scope
+    from app.jobs.queue import _claim, run_job
+    from app.models import CatalogCache, Job, utcnow
+    from sqlalchemy import select
+
+    await rutracker.cache_delete(rutracker.AVAILABILITY_KEY)
+    outage = worker.with_suffix(".offline")
+    outage.touch()
+    first, second_click = await asyncio.gather(*(
+        client.post("/api/downloads/rutracker/auto", json=automatic) for _ in range(2)
+    ))
+    assert first.status_code == second_click.status_code == 200
+    assert first.json() == second_click.json()
+    auto_id = first.json()["item_id"]
+    await run_one_job()
+    waiting = (await client.get(f"/api/downloads/{auto_id}")).json()
+    assert waiting["status"] == "awaiting_access" and waiting["torrent"]["phase"] == "awaiting_access"
+    outage.unlink()
+    await rutracker.resume_waiting()
+    async with session_scope() as session:
+        assert await session.scalar(select(Job.id).where(Job.kind == rutracker.JOB_KIND,
+                                                          Job.status == "queued")) is None
+        cached = await session.get(CatalogCache, rutracker.AVAILABILITY_KEY)
+        assert cached.ttl_s == 90
+        cached.fetched_at = utcnow() - timedelta(seconds=91)
+    await asyncio.gather(rutracker.resume_waiting(), rutracker.resume_waiting())
+    job = await _claim("test-resumed")
+    if job.kind == "nd_scan":
+        await run_job(job)
+        job = await _claim("test-resumed")
+    assert job.payload_json == {"item_id": auto_id}
+    await run_job(job)
+    async with session_scope() as session:
+        assert await session.scalar(select(Job.id).where(Job.kind == rutracker.JOB_KIND,
+                                                          Job.status == "queued")) is None
     auto = (await client.get(f"/api/downloads/{auto_id}")).json()
     assert auto["status"] == "importing" and auto["track_ref"] == automatic["reference"]
     assert auto["torrent"]["candidate"]["size_bytes"] == 8720001
@@ -442,9 +583,10 @@ print(json.dumps({"event":"done", "result":result}), flush=True)
     # A second confirmation returns the very same items, including after import.
     assert (await client.post("/api/downloads/rutracker/confirm", json={"selection": plan["selection"]})).json() == confirmed.json()
     assert [row["chosen"]["extra"]["torrent_path"] for row in rows] == ["album/0.flac", "album/1.flac"]
+    from sqlalchemy import select
+
     from app.db import session_scope
     from app.models import DownloadItem, Job
-    from sqlalchemy import select
     async with session_scope() as s:
         for id in ids:
             row = await s.get(DownloadItem, id)
@@ -460,8 +602,8 @@ print(json.dumps({"event":"done", "result":result}), flush=True)
 
 
 async def test_rutracker_archive_management(env, tmp_path, monkeypatch):
-    from app.jobs import torrent_seeding
     from app.config import get_settings
+    from app.jobs import torrent_seeding
 
     worker = tmp_path / "configured_worker.py"
     worker.touch()
@@ -472,9 +614,10 @@ async def test_rutracker_archive_management(env, tmp_path, monkeypatch):
     assert rv.json()["seed_upload_kib"] == 512
     assert (await env["client"].post("/api/downloads/rutracker/seeding/restore")).json() == {"results": []}
     # The fixture has one account; its archive is independent of the media library.
+    from sqlalchemy import select
+
     from app.db import session_scope
     from app.models import User
-    from sqlalchemy import select
     async with session_scope() as s:
         user_id = (await s.scalars(select(User.id))).one()
     infohash = "a" * 40

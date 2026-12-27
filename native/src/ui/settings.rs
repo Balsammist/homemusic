@@ -310,6 +310,11 @@ impl Ui {
         self.navigate("settings", false);
     }
 
+    pub(super) fn download_preferences(self: &Rc<Self>) {
+        self.settings.section.set(3);
+        self.preferences();
+    }
+
     pub(super) fn show_preferences(self: &Rc<Self>) {
         let content = vbox(20);
         content.add_css_class("settings-page");
@@ -1891,7 +1896,8 @@ impl Ui {
         let refresh = button("Обновить статус", None, "tonal");
         refresh.set_widget_name("torrent-account-refresh");
         status.set_widget_name("torrent-account-status");
-        let disconnect = button("Отключить аккаунт", None, "tonal");
+        let disconnect = button("Удалить вход…", None, "tonal");
+        disconnect.set_widget_name("torrent-account-disconnect");
         let reset = button("Начать заново", None, "tonal");
         actions.append(&submit);
         actions.append(&refresh);
@@ -1928,7 +1934,7 @@ impl Ui {
                 submit.set_visible(matches!(mode, "connected" | "expired" | "disconnected" | "captcha"));
                 disconnect.set_visible(matches!(mode, "connected" | "expired"));
                 reset.set_visible(needs_code);
-                refresh.set_label(if needs_code { "Обновить картинку" } else { "Обновить статус" });
+                refresh.set_label(if needs_code { "Обновить картинку" } else { "Проверить доступ" });
                 submit.set_label(match mode {
                     "captcha" => "Подтвердить код",
                     "connected" | "expired" => "Обновить вход",
@@ -1951,7 +1957,13 @@ impl Ui {
                     "unavailable" | "unconfigured" => text(value, "message"),
                     _ => "Проверьте подключение к RuTracker.".into(),
                 };
-                status.set_text(&caption);
+                if let Some(reason) = value["message"].as_str()
+                    && matches!(mode, "connected" | "expired" | "disconnected")
+                {
+                    status.set_text(&format!("{caption}\n{reason}"));
+                } else {
+                    status.set_text(&caption);
+                }
             }
         });
         let request = Rc::new({
@@ -2013,15 +2025,39 @@ impl Ui {
         }
         {
             let request = request.clone();
+            let state = state.clone();
             refresh.connect_clicked(move |_| {
                 let current = state.borrow();
-                request((current["status"] == "captcha")
-                    .then(|| json!({"action": "refresh", "challenge": current["challenge"]})));
+                request(Some(if current["status"] == "captcha" {
+                    json!({"action": "refresh", "challenge": current["challenge"]})
+                } else {
+                    json!({"action": "check"})
+                }));
             });
         }
         {
             let request = request.clone();
-            disconnect.connect_clicked(move |_| request(Some(json!({"action": "disconnect"}))));
+            let state = state.clone();
+            let window = self.window.downgrade();
+            disconnect.connect_clicked(move |_| {
+                let Some(window) = window.upgrade() else { return };
+                let current = state.borrow();
+                let Some(confirmation) = current["confirmation"].as_str().map(String::from) else {
+                    request(None);
+                    return;
+                };
+                let dialog = gtk::AlertDialog::builder()
+                    .message(format!("Удалить вход RuTracker для {}?", text(&current, "username")))
+                    .detail("Все пользователи этого Hub потеряют доступ к RuTracker. Для повторного входа могут понадобиться пароль и капча. Чтобы временно выключить загрузки, используйте переключатель в настройках.")
+                    .buttons(["Отмена", "Удалить вход"])
+                    .cancel_button(0).default_button(0).modal(true).build();
+                let request = request.clone();
+                dialog.choose(Some(&window), None::<&gio::Cancellable>, move |answer| {
+                    if matches!(answer, Ok(1)) {
+                        request(Some(json!({"action": "disconnect", "confirmation": confirmation})));
+                    }
+                });
+            });
         }
         {
             let request = request.clone();
@@ -2497,7 +2533,7 @@ impl Ui {
         proxy.set_placeholder_text(Some("http://127.0.0.1:2080"));
         let saved_proxy = read_pref("proxy");
         proxy.set_text(saved_proxy.as_str().unwrap_or_default());
-        network.append(&row("Прокси", "Применяется после перезапуска.", &proxy));
+        network.append(&row("Прокси", "Для новых запросов текстов и сведений об исполнителях. Настройки источников Hub задаются отдельно.", &proxy));
         let save = button("Сохранить прокси", None, "tonal");
         save.set_halign(gtk::Align::Start);
         let u = Rc::downgrade(self);

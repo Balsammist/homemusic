@@ -485,7 +485,7 @@ pub(super) fn latest_download(api: &Api, reference: &str) -> Option<Value> {
 pub(super) fn download_pending(value: &Value) -> bool {
     matches!(
         value["status"].as_str(),
-        Some("queued" | "searching" | "downloading" | "tagging" | "importing")
+        Some("queued" | "awaiting_access" | "searching" | "downloading" | "tagging" | "importing")
     )
 }
 
@@ -673,6 +673,15 @@ impl Ui {
         check_flac.set_tooltip_text(Some("Доступность и параметры FLAC до скачивания"));
         check_flac.set_widget_name("source-flac-preview");
         flac_row.append(&check_flac);
+        let connect_flac = button("Подключить RuTracker", None, "tonal");
+        connect_flac.set_visible(false);
+        let weak = Rc::downgrade(self);
+        connect_flac.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.download_preferences();
+            }
+        });
+        flac_row.append(&connect_flac);
         let payload = json!({"reference": track.reference, "artist": track.artist,
                              "title": track.title, "album": track.album_title,
                              "duration_s": track.duration_s.filter(|value| *value > 0.)});
@@ -716,7 +725,8 @@ impl Ui {
                 }
                 let determinate = active && item["torrent"]["phase"] == "transfer"
                     && item["torrent"]["received_bytes"].as_u64().unwrap_or_default() > 0;
-                let animated = (active || previewing) && !determinate && motion::enabled(u.motion_mode.get());
+                let animated = (active || previewing) && item["status"] != "awaiting_access"
+                    && !determinate && motion::enabled(u.motion_mode.get());
                 spinner.set_spinning(animated);
                 spinner.set_visible(animated);
                 icon.set_visible(!animated);
@@ -733,6 +743,7 @@ impl Ui {
                     _ if previewing => "Проверяем раздачу FLAC…".into(),
                     _ if item["ready_to_confirm"] == true => "Подтвердить скачивание FLAC".into(),
                     Some("done") => "FLAC скачан".into(),
+                    Some("awaiting_access") => "Ожидает доступа".into(),
                     Some("queued" | "searching" | "downloading" | "tagging" | "importing") => downloads::description(item),
                     Some("failed" | "needs_review" | "cancelled") => "Повторить загрузку FLAC".into(),
                     _ => "Скачать FLAC".into(),
@@ -871,11 +882,20 @@ impl Ui {
             }) {
                 let action = action.clone();
                 let on_map = on_map.clone();
+                let connect_flac = connect_flac.clone();
                 glib::spawn_future_local(async move {
                     if let (Ok(Ok(value)), Some(action)) = (receive.recv().await, action.upgrade())
-                        && value["enabled"] == true
+                        && value["can_queue_flac"].as_bool().or(value["enabled"].as_bool()) == Some(true)
                     {
                         action.set_visible(true);
+                        let access = value["access"].as_str();
+                        connect_flac.set_label(if access == Some("connect") {
+                            "Подключить RuTracker"
+                        } else {
+                            "Настройки RuTracker"
+                        });
+                        connect_flac.set_visible(value["manage_account"] == true
+                            && matches!(access, Some("connect" | "challenge" | "reauth")));
                         on_map(None);
                     }
                 });
@@ -930,16 +950,14 @@ impl Ui {
         let u = Rc::downgrade(self);
         download_flac.connect_clicked(move |_| {
             let Some(u) = u.upgrade() else { return };
-            let token = selection.borrow_mut().take();
-            let Some(token) = token else {
-                lookup_plan();
-                return;
+            let (endpoint, body) = match selection.borrow_mut().take() {
+                Some(token) => ("/api/downloads/rutracker/confirm", json!({"selection": token})),
+                None => ("/api/downloads/rutracker/auto", payload.clone()),
             };
             let api = u.api.clone();
             let (send, receive) = async_channel::bounded(1);
             if !u.net.run(move || {
-                let result = api.post_with_status("/api/downloads/rutracker/confirm",
-                                                  json!({"selection": token}), Duration::from_secs(8))
+                let result = api.post_with_status(endpoint, body, Duration::from_secs(8))
                     .map_err(|(_, message)| message);
                 let _ = send.send_blocking(result);
             }) {

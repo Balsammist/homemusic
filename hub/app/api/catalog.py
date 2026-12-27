@@ -77,6 +77,16 @@ async def album(ref: str, user: User = Depends(current_user), s: AsyncSession = 
     return (await annotate_albums(s, [a], user.id))[0]
 
 
+@router.get("/lastfm-artist")
+async def lastfm_artist(artist: str = Query(min_length=1, max_length=300),
+                        artist_ref: str | None = Query(None, pattern=r"^dz:[0-9]{1,24}$"),
+                        user: User = Depends(current_user)) -> dict:
+    """Keyless public artist metadata, verified against at least two distinct recording titles."""
+    from app.catalog.lastfm_public import lookup
+
+    return await lookup(artist, artist_ref)
+
+
 @router.get("/youtube-views")
 async def youtube_views(artist: str = Query(min_length=1, max_length=300),
                         title: str = Query(min_length=1, max_length=300),

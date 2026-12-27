@@ -1,0 +1,326 @@
+diff --git a/backend/internal/api/handlers/credlogin.go b/backend/internal/api/handlers/credlogin.go
+index e7c40c6..b2ca44d 100644
+--- a/backend/internal/api/handlers/credlogin.go
++++ b/backend/internal/api/handlers/credlogin.go
+@@ -45,6 +45,8 @@ func explainLoginFailure(err error) string {
+ 		// bound to the requesting address, so a solver behind a different VPN
+ 		// exit mints cookies Marauder cannot use.
+ 		return "blocked by Cloudflare — the solver's clearance was rejected. It must reach the internet from the same public IP as Marauder"
++	case errors.Is(err, registry.ErrTrackerRateLimited):
++		return "tracker returned HTTP 429"
+ 	case errors.Is(err, registry.ErrSessionExpired):
+ 		return "the stored session has expired — sign in again to refresh it"
+ 	// Order is load-bearing: a timeout is also a *net.OpError and so satisfies
+@@ -60,6 +62,9 @@ func explainLoginFailure(err error) string {
+ 		// sentence is the vagueness this function exists to avoid.
+ 		return "the tracker could not be reached (" + unreachableCause(err) + ") — check your network or the tracker's status"
+ 	}
++	if errors.Is(err, registry.ErrSessionCheckFailed) {
++		return "the tracker could not be reached during session verification"
++	}
+ 	return err.Error()
+ }
+ 
+diff --git a/backend/internal/api/handlers/rutracker_failure_test.go b/backend/internal/api/handlers/rutracker_failure_test.go
+new file mode 100644
+index 0000000..44f227c
+--- /dev/null
++++ b/backend/internal/api/handlers/rutracker_failure_test.go
+@@ -0,0 +1,22 @@
++package handlers
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"testing"
++
++	"github.com/artyomsv/marauder/backend/internal/plugins/registry"
++)
++
++func TestRuTrackerFailureCodes(t *testing.T) {
++	for err, want := range map[error]string{
++		registry.ErrSessionExpired: "session_expired", registry.ErrTrackerRateLimited: "rate_limited",
++		registry.ErrCloudflareChallenge: "cloudflare", registry.ErrCaptchaRequired: "captcha_required",
++		registry.ErrSessionCheckFailed: "failed", context.DeadlineExceeded: "timeout", errors.New("unclassified"): "",
++	} {
++		if got := rutrackerFailure(fmt.Errorf("wrapped: %w", err)); got != want {
++			t.Errorf("got %q, want %q", got, want)
++		}
++	}
++}
+diff --git a/backend/internal/api/handlers/rutracker_metainfo.go b/backend/internal/api/handlers/rutracker_metainfo.go
+index 00cc09e..3eb9a35 100644
+--- a/backend/internal/api/handlers/rutracker_metainfo.go
++++ b/backend/internal/api/handlers/rutracker_metainfo.go
+@@ -30,13 +30,21 @@ func (h *Trackers) RutrackerMetainfo(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	ctx, cancel := slowOperation(w, r, slowOperationBudget)
+ 	defer cancel()
+-	creds, _, _ := warmCredentials(ctx, h.Creds, h.Master, uid, tracker)
++	creds, _, loginErr := warmCredentials(ctx, h.Creds, h.Master, uid, tracker)
++	if reason := rutrackerFailure(loginErr); reason != "" {
++		problem.Write(w, r, h.BaseURL, problem.New(http.StatusServiceUnavailable, "tracker", "Tracker unavailable", reason))
++		return
++	}
+ 	if creds == nil {
+ 		problem.Write(w, r, h.BaseURL, problem.ErrUnprocessable("RuTracker account is not connected"))
+ 		return
+ 	}
+ 	topic := &domain.Topic{URL: "https://rutracker.org/forum/viewtopic.php?t=" + strconv.FormatUint(id, 10)}
+ 	payload, err := tracker.Download(ctx, topic, nil, creds)
++	if reason := rutrackerFailure(err); reason != "" {
++		problem.Write(w, r, h.BaseURL, problem.New(http.StatusServiceUnavailable, "tracker", "Tracker unavailable", reason))
++		return
++	}
+ 	if err != nil || payload == nil {
+ 		problem.Write(w, r, h.BaseURL, problem.ErrBadGateway("RuTracker metainfo unavailable"))
+ 		return
+diff --git a/backend/internal/api/handlers/trackers_search.go b/backend/internal/api/handlers/trackers_search.go
+index b5c49cd..04d9d55 100644
+--- a/backend/internal/api/handlers/trackers_search.go
++++ b/backend/internal/api/handlers/trackers_search.go
+@@ -43,6 +43,10 @@ const (
+ 	searchErrSolver        = "solver"
+ 	searchErrTimeout       = "timeout"
+ 	searchErrFailed        = "failed"
++	searchErrChallenge     = "cloudflare"
++	searchErrLimited       = "rate_limited"
++	searchErrExpired       = "session_expired"
++	searchErrCaptcha       = "captcha_required"
+ )
+ 
+ var searchErrMessages = map[string]string{
+@@ -52,6 +56,10 @@ var searchErrMessages = map[string]string{
+ 	searchErrSolver:        "the Cloudflare solver did not answer",
+ 	searchErrTimeout:       "search timed out",
+ 	searchErrFailed:        "search failed",
++	searchErrChallenge:     "site challenge",
++	searchErrLimited:       "tracker rate limit",
++	searchErrExpired:       "tracker session expired",
++	searchErrCaptcha:       "tracker captcha required",
+ }
+ 
+ // searchResultView is one row of GET /trackers/search — a registry result
+@@ -183,8 +191,16 @@ func (h *Trackers) Search(w http.ResponseWriter, r *http.Request) {
+ 					code = searchErrSolverMissing
+ 				case errors.Is(loginErr, registry.ErrClearanceUnavailable):
+ 					code = searchErrSolver
++				case name == "rutracker" && creds != nil:
++					// The search page itself returned the login shell.
++					code = searchErrExpired
+ 				case loginFailed:
+ 					code = searchErrLoginFailed
++					if name == "rutracker" {
++						if reason := rutrackerFailure(loginErr); reason != "" {
++							code = reason
++						}
++					}
+ 				}
+ 				metrics.TrackerSearchTotal.WithLabelValues(name, code).Inc()
+ 				outcomes[i] = outcome{errView: newSearchErrorView(ws, code)}
+@@ -200,6 +216,11 @@ func (h *Trackers) Search(w http.ResponseWriter, r *http.Request) {
+ 				case errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil:
+ 					code = searchErrTimeout
+ 				}
++				if name == "rutracker" && code == searchErrFailed {
++					if reason := rutrackerFailure(err); reason != "" {
++						code = reason
++					}
++				}
+ 				metrics.TrackerSearchTotal.WithLabelValues(name, "error").Inc()
+ 				log.Warn().Str("tracker", name).Err(err).Msg("tracker search failed")
+ 				outcomes[i] = outcome{errView: newSearchErrorView(ws, code)}
+@@ -251,3 +272,26 @@ func (h *Trackers) perTrackerBudget() time.Duration {
+ func warmCredentials(ctx context.Context, store credentialStore, master configDecryptor, uid uuid.UUID, t registry.Tracker) (*domain.TrackerCredential, bool, error) {
+ 	return trackercreds.Warm(ctx, store, master, uid, t)
+ }
++
++// rutrackerFailure returns only stable public codes, never upstream error text.
++func rutrackerFailure(err error) string {
++	switch {
++	case errors.Is(err, registry.ErrCloudflareChallenge):
++		return searchErrChallenge
++	case errors.Is(err, registry.ErrClearanceNotConfigured):
++		return searchErrSolverMissing
++	case errors.Is(err, registry.ErrClearanceUnavailable):
++		return searchErrSolver
++	case errors.Is(err, registry.ErrTrackerRateLimited):
++		return searchErrLimited
++	case errors.Is(err, registry.ErrSessionExpired):
++		return searchErrExpired
++	case errors.Is(err, registry.ErrCaptchaRequired):
++		return searchErrCaptcha
++	case errors.Is(err, context.DeadlineExceeded), isTimeout(err):
++		return searchErrTimeout
++	case errors.Is(err, registry.ErrSessionCheckFailed), isUnreachable(err):
++		return searchErrFailed
++	}
++	return ""
++}
+diff --git a/backend/internal/plugins/captchalogin/engine.go b/backend/internal/plugins/captchalogin/engine.go
+index 0c5d861..5b36be5 100644
+--- a/backend/internal/plugins/captchalogin/engine.go
++++ b/backend/internal/plugins/captchalogin/engine.go
+@@ -80,6 +80,9 @@ func (e *Engine) post(ctx context.Context, sess *forumcommon.Session, form url.V
+ 		return nil, err
+ 	}
+ 	defer resp.Body.Close()
++	if strings.EqualFold(resp.Header.Get("Cf-Mitigated"), "challenge") {
++		return nil, registry.ErrCloudflareChallenge
++	}
+ 	if resp.StatusCode != http.StatusOK {
+ 		return nil, fmt.Errorf("tracker returned HTTP %d", resp.StatusCode)
+ 	}
+diff --git a/backend/internal/plugins/captchalogin/status_test.go b/backend/internal/plugins/captchalogin/status_test.go
+new file mode 100644
+index 0000000..f347dc6
+--- /dev/null
++++ b/backend/internal/plugins/captchalogin/status_test.go
+@@ -0,0 +1,26 @@
++package captchalogin
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"testing"
++
++	"github.com/artyomsv/marauder/backend/internal/domain"
++	"github.com/artyomsv/marauder/backend/internal/plugins/registry"
++)
++
++func TestInteractiveSiteChallenge(t *testing.T) {
++	for _, marked := range []bool{false, true} {
++		e := testEngine(t, func(w http.ResponseWriter, _ *http.Request) {
++			if marked {
++				w.Header().Set("Cf-Mitigated", "challenge")
++			}
++			w.WriteHeader(http.StatusForbidden)
++		})
++		_, _, err := e.Begin(context.Background(), &domain.TrackerCredential{})
++		if err == nil || errors.Is(err, registry.ErrCloudflareChallenge) != marked {
++			t.Errorf("incorrect site challenge classification, marked=%v", marked)
++		}
++	}
++}
+diff --git a/backend/internal/plugins/registry/errors.go b/backend/internal/plugins/registry/errors.go
+index 99904d4..857052a 100644
+--- a/backend/internal/plugins/registry/errors.go
++++ b/backend/internal/plugins/registry/errors.go
+@@ -128,3 +128,9 @@ var ErrSearchRequiresCredentials = errors.New("search requires credentials")
+ // I did not check". Callers must surface that as its own state — never as
+ // success.
+ var ErrVerifyUnsupported = errors.New("this tracker plugin cannot verify credentials")
++
++// ErrSessionCheckFailed indicates an inconclusive verification of a saved session.
++var ErrSessionCheckFailed = errors.New("tracker session check failed")
++
++// ErrTrackerRateLimited distinguishes an upstream refusal from a local cooldown.
++var ErrTrackerRateLimited = errors.New("tracker returned HTTP 429")
+diff --git a/backend/internal/plugins/trackers/rutracker/rutracker.go b/backend/internal/plugins/trackers/rutracker/rutracker.go
+index ae4d696..22454a1 100644
+--- a/backend/internal/plugins/trackers/rutracker/rutracker.go
++++ b/backend/internal/plugins/trackers/rutracker/rutracker.go
+@@ -249,9 +249,18 @@ func (p *plugin) Login(ctx context.Context, creds *domain.TrackerCredential) err
+ 	// it sees logging in repeatedly. A dead stored session falls through to a
+ 	// fresh credential login rather than failing outright.
+ 	if len(creds.SessionEnc) > 0 {
+-		if err := p.restoreSession(ctx, creds); err == nil {
++		err := p.restoreSession(ctx, creds)
++		if err == nil {
+ 			return nil
+ 		}
++		// A failed verification request says nothing about session validity.
++		// In particular, never turn an outage or rate limit into a password POST.
++		if !errors.Is(err, registry.ErrSessionExpired) {
++			return fmt.Errorf("%w: %w", registry.ErrSessionCheckFailed, err)
++		}
++		if len(creds.SecretEnc) == 0 {
++			return err
++		}
+ 	}
+ 	_, err := retryOnChallenge(p, func() (struct{}, error) {
+ 		return struct{}{}, p.loginOnce(ctx, creds)
+@@ -301,6 +310,9 @@ func (p *plugin) loginOnce(ctx context.Context, creds *domain.TrackerCredential)
+ 	// would report a healthy account as "invalid credentials". Observed live
+ 	// while RuTracker's origin was serving 520s — the UI told the user their
+ 	// password was wrong when nothing was wrong with it.
++	if resp.StatusCode == http.StatusTooManyRequests {
++		return registry.ErrTrackerRateLimited
++	}
+ 	if resp.StatusCode != http.StatusOK {
+ 		return fmt.Errorf("rutracker login: tracker responded %d", resp.StatusCode)
+ 	}
+@@ -624,6 +636,9 @@ func (p *plugin) fetchOnce(ctx context.Context, creds *domain.TrackerCredential,
+ 	if cfclearance.IsChallenge(resp) {
+ 		return nil, fmt.Errorf("rutracker GET %s: %w", target, cfclearance.Cause(clearErr))
+ 	}
++	if resp.StatusCode == http.StatusTooManyRequests {
++		return nil, registry.ErrTrackerRateLimited
++	}
+ 	if resp.StatusCode != 200 {
+ 		return nil, fmt.Errorf("rutracker GET %s -> %d", target, resp.StatusCode)
+ 	}
+diff --git a/backend/internal/plugins/trackers/rutracker/session_outage_test.go b/backend/internal/plugins/trackers/rutracker/session_outage_test.go
+new file mode 100644
+index 0000000..bc84912
+--- /dev/null
++++ b/backend/internal/plugins/trackers/rutracker/session_outage_test.go
+@@ -0,0 +1,56 @@
++package rutracker
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"sync/atomic"
++	"testing"
++
++	"github.com/artyomsv/marauder/backend/internal/domain"
++	"github.com/artyomsv/marauder/backend/internal/plugins/registry"
++	"github.com/google/uuid"
++)
++
++func TestStoredSessionOutageDoesNotSubmitLogin(t *testing.T) {
++	for _, status := range []int{0, 403, 429, 503} {
++		t.Run(strconv.Itoa(status), func(t *testing.T) {
++			var posts atomic.Int32
++			var recovered atomic.Bool
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if r.Method != http.MethodGet {
++					posts.Add(1)
++					w.WriteHeader(http.StatusBadRequest)
++					return
++				}
++				if !recovered.Load() {
++					if status == 0 {
++						panic(http.ErrAbortHandler) // dropped connection
++					}
++					w.WriteHeader(status)
++					return
++				}
++				_, _ = w.Write([]byte(`<span id="logged-in-username"></span>`))
++			}))
++			defer srv.Close()
++			p := pluginFor(t, srv)
++			c := &domain.TrackerCredential{UserID: uuid.New(), Username: t.Name(), SessionEnc: []byte("{}")}
++			err := p.Login(context.Background(), c)
++			if !errors.Is(err, registry.ErrSessionCheckFailed) {
++				t.Fatal("failed session check lost its cause")
++			}
++			if status == 429 && !errors.Is(err, registry.ErrTrackerRateLimited) {
++				t.Fatal("lost upstream rate limit")
++			}
++			recovered.Store(true)
++			if err := p.Login(context.Background(), c); err != nil {
++				t.Fatal("saved session did not recover")
++			}
++			if n := posts.Load(); n != 0 {
++				t.Fatalf("unexpected login POST count %d", n)
++			}
++		})
++	}
++}

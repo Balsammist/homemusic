@@ -9,16 +9,17 @@ import hmac
 import json
 import logging
 import os
-import signal
 import secrets
+import signal
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, SecretStr
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import TorrentProgressOut, TorrentSourceOut
@@ -26,9 +27,11 @@ from app.auth import admin_user, current_user
 from app.catalog.cache import cache_delete, cache_get, cache_set
 from app.config import get_settings
 from app.db import get_session, session_scope
-from app.jobs.downloads import after_import, import_downloaded, meta_from_catalog, update_item
-from app.jobs.queue import enqueue, handler, notify, on_final_failure
+from app.events import bus
+from app.favorites import download_failed
 from app.jobs import torrent_seeding
+from app.jobs.downloads import after_import, import_downloaded, item_out, meta_from_catalog, update_item
+from app.jobs.queue import enqueue, handler, notify, on_final_failure
 from app.library import probe
 from app.library.importer import cleanup_dir, library_abs, staging_dir_for
 from app.library.owned import ACTIVE_STATUSES
@@ -37,13 +40,18 @@ from app.models import DownloadBatch, DownloadItem, Job, Track, User
 from app.providers.base import Candidate, TrackQuery
 from app.services import svc
 
-
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/downloads/rutracker", tags=["downloads"])
 JOB_KIND = "rutracker_track"
 RELEASE_JOB_KIND = "rutracker_release"
 account_lock = asyncio.Lock()
 AVAILABILITY_KEY = "rutracker:availability"
+WAITING = "awaiting_access"
+WAIT_POLL_SECONDS = 15
+WAIT_DEFAULT = "Временно недоступен сервер RuTracker."
+ADMIN_REASONS = {"connect", "reauth", "challenge", "upgrade"}
+access_changed = asyncio.Event()
+update_torrent_item = partial(update_item, preserve_cancelled=True)
 
 
 class CatalogIn(BaseModel):
@@ -109,9 +117,10 @@ class TorrentPreferencesPatch(BaseModel):
 
 
 class AccountIn(BaseModel):
-    action: Literal["login", "reauth", "answer", "refresh", "disconnect"]
+    action: Literal["login", "reauth", "answer", "refresh", "check", "disconnect"]
     username: str = Field(default="", max_length=128)
     password: SecretStr = Field(default=SecretStr(""), max_length=512)
+    confirmation: str = Field(default="", max_length=2048)
     challenge: str = Field(default="", max_length=2048)
     answer: str = Field(default="", max_length=128)
 
@@ -130,7 +139,11 @@ def ensure_available(user: User, codec: str = "flac"):
 
 
 class LookupFailed(ValueError):
-    pass
+    def __init__(self, message: str, *, unavailable=False, reason=None, retry_after=None):
+        super().__init__(message)
+        self.unavailable = unavailable
+        self.reason = reason
+        self.retry_after = retry_after
 
 
 class Cancelled(Exception):
@@ -195,9 +208,14 @@ async def run_worker(operation: str, payload: dict, stage: Path | None = None, p
                     raise LookupFailed("Процесс RuTracker завершился без результата.")
                 event = json.loads(line)
                 if event["event"] == "error":
+                    failure = LookupFailed(event["message"], unavailable=event.get("unavailable", False),
+                                           reason=event.get("reason"), retry_after=event.get("retry_after"))
+                    if failure.unavailable and operation not in {"account", "availability"}:
+                        async with account_lock:
+                            await cache_access(access_failure(failure), background_failure=True)
                     if progress and event.get("route_result"):
                         await progress({**event, "phase": "route_stopped"})
-                    raise LookupFailed(event["message"])
+                    raise failure
                 if event["event"] == "done":
                     return event["result"]
                 if progress:
@@ -227,24 +245,122 @@ async def lookup(operation, payload):
         raise HTTPException(502, str(exc)) from exc
 
 
+def access_failure(exc: LookupFailed) -> dict:
+    return {"available": False, "reason": exc.reason or "temporary", "message": str(exc),
+            "retry_after": exc.retry_after}
+
+
+async def cache_access(state: dict, *, background_failure=False) -> None:
+    now = time.time()
+    if background_failure:
+        previous = await cache_get(AVAILABILITY_KEY)
+        if isinstance(previous, dict) and not previous["available"]:
+            if previous.get("reason") in ADMIN_REASONS:
+                return
+            if previous.get("retry_until", 0) > now + (state.get("retry_after") or 0):
+                return
+    if state["available"]:
+        ttl = 180
+    elif state.get("reason") in ADMIN_REASONS:
+        ttl = 365 * 86400
+    else:
+        delay = state.get("retry_after") or 0
+        ttl = max(30, delay)
+        state = {**state, "retry_until": now + delay}
+    await cache_set(AVAILABILITY_KEY, state, ttl)
+
+
+async def access_state() -> dict:
+    async with account_lock:
+        cached = await cache_get(AVAILABILITY_KEY)
+        if isinstance(cached, dict):
+            return cached
+        if not configured():
+            return {"available": False, "reason": "upgrade", "message": "Загрузка с RuTracker не настроена в Hub."}
+        try:
+            state = await run_worker("availability", {})
+        except LookupFailed as exc:
+            state = access_failure(exc)
+        except (OSError, ValueError):
+            state = {"available": False, "reason": "temporary", "message": WAIT_DEFAULT}
+        await cache_access(state)
+        return state
+
+
 @router.get("/status")
 async def status(user: User = Depends(current_user)):
     options = preferences(user)
-    available = False
-    if configured() and options.enabled and (options.flac or options.mp3):
-        # All Hub users share the same tracker account and transfer route.
-        # Probe once for overlapping UI requests and invalidate on account changes.
-        async with account_lock:
-            cached = await cache_get(AVAILABILITY_KEY)
-            if cached is None:
-                try:
-                    available = (await run_worker("availability", {})).get("available") is True
-                except (LookupFailed, OSError, ValueError):
-                    available = False
-                await cache_set(AVAILABILITY_KEY, available, 180 if available else 30)
+    source = bool(configured() and options.enabled and (options.flac or options.mp3))
+    state = await access_state() if source else {"available": False}
+    ready = state["available"] is True
+    return {"enabled": ready and options.flac, "mp3": ready and options.mp3,
+            "can_queue_flac": source and options.flac, "can_queue_mp3": source and options.mp3,
+            "access": "ready" if ready else state.get("reason", "temporary" if source else "disabled"),
+            "message": state.get("message"), "manage_account": source and user.is_admin}
+
+
+async def resume_waiting() -> None:
+    async with session_scope() as s:
+        ids = (await s.scalars(select(DownloadItem.id).where(DownloadItem.status == WAITING))).all()
+    if not ids:
+        return
+    state = await access_state()
+    async with session_scope() as s:
+        # Acquire the write transaction before reading preferences and checking cancellation.
+        await s.execute(update(DownloadItem).where(DownloadItem.id == ids[0])
+                        .values(updated_at=DownloadItem.updated_at))
+        groups: dict[int, list[int]] = {}
+        changed = []
+        jobs = (await s.scalars(select(Job).where(
+            Job.kind.in_((JOB_KIND, RELEASE_JOB_KIND)), Job.status.in_(("queued", "running")),
+        ))).all()
+        busy_items = {item_id for job in jobs
+                      for item_id in (job.payload_json.get("item_ids") or [job.payload_json.get("item_id")])}
+        for item_id in ids:
+            item = await s.get(DownloadItem, item_id)
+            if not item or item.status != WAITING:
+                continue
+            user = await s.get(User, item.user_id)
+            options = preferences(user) if user else None
+            codec = (item.query_json.get("rutracker_auto") or {}).get("codec", "flac")
+            if not options or not (options.enabled and getattr(options, codec)):
+                item.status, item.error = "cancelled", f"Загрузка {codec.upper()} выключена в настройках."
+                await download_failed(s, item)
+            elif item.id in busy_items:
+                continue
+            elif not state["available"]:
+                reason = state.get("message") or WAIT_DEFAULT
+                if item.error == reason:
+                    continue
+                item.error = reason
             else:
-                available = cached is True
-    return {"enabled": available and options.flac, "mp3": available and options.mp3}
+                item.status, item.error = "queued", None
+                if item.query_json.get("rutracker_grouped"):
+                    groups.setdefault(item.batch_id, []).append(item.id)
+                else:
+                    await enqueue(s, JOB_KIND, {"item_id": item.id}, max_attempts=1, priority=-1)
+            changed.append(item)
+        for ids in groups.values():
+            await enqueue(s, RELEASE_JOB_KIND, {"item_ids": ids}, max_attempts=1, priority=-1)
+        await s.flush()
+        events = [(item.user_id, item_out(item).model_dump(mode="json")) for item in changed]
+    for user_id, event in events:
+        bus.publish(user_id, "download", event)
+    if state["available"] and events:
+        notify()
+
+
+async def access_loop() -> None:
+    while True:
+        access_changed.clear()
+        try:
+            await resume_waiting()
+        except Exception:
+            log.exception("RuTracker access check failed")
+        try:
+            await asyncio.wait_for(access_changed.wait(), WAIT_POLL_SECONDS)
+        except TimeoutError:
+            pass
 
 
 @router.get("/settings")
@@ -257,14 +373,33 @@ def settings_out(user: User):
             "manage_account": user.is_admin}
 
 
+def account_out(user: User, state: dict) -> dict:
+    result = state.copy()
+    credential_id = result.pop("credential_id", None)
+    if result["status"] == "captcha":
+        challenge = {"id": result["challenge_id"], "credential_id": credential_id}
+        return {"status": "captcha", "challenge": signed(user, "account", challenge),
+                "captcha_image": result["captcha_image"]}
+    if credential_id and result["status"] in {"connected", "expired"}:
+        result["confirmation"] = signed(user, "disconnect", {"id": credential_id})
+    return result
+
+
 @router.get("/account")
 async def account_status(user: User = Depends(admin_user)):
     if not configured():
         return {"status": "unconfigured", "message": "На этом сервере HomeMusic не настроен загрузчик RuTracker."}
-    try:
-        return await run_worker("account", {"action": "status"})
-    except LookupFailed as exc:
-        return {"status": "unavailable", "message": str(exc)}
+    async with account_lock:
+        try:
+            state = await run_worker("account", {"action": "status"})
+        except LookupFailed as exc:
+            state = {"status": "unavailable", "message": str(exc)}
+        cached = await cache_get(AVAILABILITY_KEY)
+        if state["status"] in {"connected", "disconnected", "expired"} and isinstance(cached, dict) and (
+            cached.get("reason") == "challenge"
+        ):
+            state.update(reason="challenge", message=cached.get("message"))
+    return account_out(user, state)
 
 
 @router.post("/account")
@@ -278,6 +413,10 @@ async def change_account(request: Request, user: User = Depends(admin_user)):
         if not body.username.strip() or not body.password.get_secret_value():
             raise HTTPException(400, "Введите логин и пароль RuTracker.")
         data.update(username=body.username.strip(), password=body.password.get_secret_value())
+    elif body.action == "disconnect":
+        if not body.confirmation:
+            raise HTTPException(400, "Обновите статус и подтвердите удаление сохранённого входа.")
+        data["credential_id"] = selected(user, "disconnect", body.confirmation)["id"]
     elif body.action in {"answer", "refresh"}:
         if body.action == "answer" and not body.answer.strip():
             raise HTTPException(400, "Введите код с картинки.")
@@ -285,14 +424,29 @@ async def change_account(request: Request, user: User = Depends(admin_user)):
         data.update(challenge_id=challenge["id"], credential_id=challenge.get("credential_id"),
                     answer=body.answer.strip())
     async with account_lock:
-        result = await lookup("account", data)
-        if result["status"] in {"connected", "disconnected"}:
+        try:
+            result = await lookup("account", data)
+        except HTTPException as exc:
+            failure = exc.__cause__
+            state = access_failure(failure) if isinstance(failure, LookupFailed) else {
+                "available": False, "message": WAIT_DEFAULT}
+            await cache_access(state)
+            raise
+        result_status = result["status"]
+        if result_status == "disconnected":
+            wait_message = result.get("message") or "Подключите RuTracker в настройках загрузок HomeMusic."
+        else:
+            wait_message = result.get("message")
+        if body.action == "check" or result_status != "connected":
+            await cache_access({"available": result_status == "connected" and result.get("available") is True,
+                                "message": wait_message, "retry_after": result.get("retry_after"),
+                                "reason": result.get("reason") or {
+                                    "disconnected": "connect", "expired": "reauth", "captcha": "reauth",
+                                }.get(result_status, "temporary")})
+        else:
             await cache_delete(AVAILABILITY_KEY)
-    if result["status"] == "captcha":
-        challenge = {"id": result["challenge_id"], "credential_id": result.get("credential_id")}
-        return {"status": "captcha", "challenge": signed(user, "account", challenge),
-                "captcha_image": result["captcha_image"]}
-    return result
+        access_changed.set()
+    return account_out(user, result)
 
 
 @router.post("/settings")
@@ -304,6 +458,7 @@ async def change_preferences(body: TorrentPreferencesPatch, user: User = Depends
     await s.commit()
     if not values["enabled"] or not values["seeding"]:
         await torrent_seeding.stop(user.id)
+    access_changed.set()
     return settings_out(row)
 
 
@@ -413,10 +568,14 @@ async def download(body: DownloadIn, user: User = Depends(current_user),
     if choice["cue_image"] and not body.accept_image:
         raise HTTPException(400, "Подтвердите загрузку всего FLAC-образа.")
     request_id = hashlib.sha256(body.selection.encode()).hexdigest()
+    batch = DownloadBatch(user_id=user.id, origin="rutracker", title=request_id)
+    s.add(batch)
+    await s.flush()
     previous = (await s.execute(select(DownloadItem.id).join(DownloadBatch)
                 .where(DownloadBatch.user_id == user.id, DownloadBatch.origin == "rutracker",
                        DownloadBatch.title == request_id).limit(1))).scalar_one_or_none()
     if previous:
+        await s.rollback()
         return {"item_id": previous}
     recording = choice["recording"]
     codes = recording.get("isrc") or []
@@ -430,9 +589,6 @@ async def download(body: DownloadIn, user: User = Depends(current_user),
                           artist=query.artist, title=query.title, page_url=choice["release"]["url"],
                           duration_s=query.duration_s, album=query.album,
                           extra={"torrent_path": choice["torrent_path"]})
-    batch = DownloadBatch(user_id=user.id, origin="rutracker", title=request_id)
-    s.add(batch)
-    await s.flush()
     item = DownloadItem(batch_id=batch.id, user_id=user.id, provider="rutracker",
                         chosen_candidate_json=candidate.model_dump(mode="json"),
                         query_json={"query": query.model_dump(), "meta": meta,
@@ -454,7 +610,7 @@ async def remembered_releases(s: AsyncSession, user_id: int, artist: str) -> lis
                    DownloadItem.status.in_(("importing", "done")), verification.is_not(None))
             .order_by(DownloadItem.id.desc()).limit(150))).all()
     releases = {}
-    recent = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=30)
+    recent = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=30)
     for data, updated in rows:
         report = data["rutracker_verification"]
         if report["status"] != "confirmed" or normalize_artist(report.get("recording", {}).get("artist")).text != target:
@@ -598,23 +754,27 @@ async def queue_automatic(s: AsyncSession, user: User, batch: DownloadBatch, bod
     if body.codec == "flac" and not selection:
         keys.append(hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest())
     # The caller already acquired the SQLite write lock by inserting the batch.
-    previous = (await s.execute(select(DownloadItem.id).join(DownloadBatch)
-                .where(DownloadBatch.user_id == user.id, DownloadBatch.origin == "rutracker",
-                       or_(DownloadBatch.title.in_(keys),
-                           func.json_extract(DownloadItem.query_json, "$.rutracker_key") == key),
-                       or_(DownloadItem.status.in_(ACTIVE_STATUSES),
-                           func.json_extract(DownloadItem.query_json, "$.rutracker_plan") == plan_key
-                           if plan_key else False))
-                .limit(1))).scalar_one_or_none()
-    if previous:
-        return previous, False
+    previous = await s.execute(
+        select(DownloadItem.id, DownloadItem.status, Track.path)
+        .join(DownloadBatch).outerjoin(Track, Track.id == DownloadItem.track_id)
+        .where(DownloadBatch.user_id == user.id, DownloadBatch.origin == "rutracker",
+               or_(DownloadBatch.title.in_(keys),
+                   func.json_extract(DownloadItem.query_json, "$.rutracker_key") == key),
+               or_(DownloadItem.status.in_((*ACTIVE_STATUSES, "done")),
+                   func.json_extract(DownloadItem.query_json, "$.rutracker_plan") == plan_key
+                   if plan_key else False))
+        .order_by(DownloadItem.id.desc())
+    )
+    for item_id, status, path in previous:
+        if status != "done" or (path and library_abs(path).is_file()):
+            return item_id, False
     query = TrackQuery(artist=artist, title=title, album=body.album,
                        duration_s=round(body.duration_s) if body.duration_s else None)
     data = {"query": query.model_dump(), "meta": {"album": body.album, "track_ref": body.reference or None},
             "rutracker_auto": body.model_dump(), "rutracker_key": key, "rutracker_plan": plan_key,
             "rutracker_batch_title": batch.title}
     if selection:
-        data.update(rutracker_selection=selection, rutracker_fixed=fixed,
+        data.update(rutracker_selection=selection, rutracker_fixed=fixed, rutracker_grouped=grouped,
                     torrent_progress={"phase": "confirmed", "candidate": candidate})
     item = DownloadItem(batch_id=batch.id, user_id=user.id, provider="rutracker", query_json=data)
     s.add(item)
@@ -726,7 +886,8 @@ async def execute_release(job: Job):
     async with session_scope() as s:
         rows = (await s.scalars(select(DownloadItem).where(DownloadItem.id.in_(ids)))).all()
         pending = {row.id: row.query_json for row in rows
-                   if row.status in {"queued", "searching", "downloading"}}
+                   if row.status in {"queued", "searching", "downloading", "tagging"}
+                   or (row.status == "importing" and row.track_id is None)}
         if not pending:
             return
         user = await s.get(User, rows[0].user_id)
@@ -746,7 +907,7 @@ async def execute_release(job: Job):
             raise Cancelled
         if not account or not preferences(account).enabled or not getattr(preferences(account), codec):
             for item_id in active:
-                await update_item(item_id, status="cancelled", error=f"Загрузка {codec.upper()} выключена в настройках.")
+                await update_torrent_item(item_id, status="cancelled", error=f"Загрузка {codec.upper()} выключена в настройках.")
             raise Cancelled
         if not event:
             return
@@ -764,11 +925,14 @@ async def execute_release(job: Job):
             else:
                 fraction = None
             data["torrent_progress"] = telemetry
-            await update_item(item_id, status="downloading" if fraction is not None else "searching",
+            await update_torrent_item(item_id, status="downloading" if fraction is not None else "searching",
                               query_json=dict(data), **({"progress": min(fraction, 1)} if fraction is not None else {}))
 
     try:
         await progress({"phase": "preparing", "message": "Готовим общую раздачу релиза…"})
+        state = await access_state()
+        if not state["available"]:
+            raise LookupFailed(state.get("message") or WAIT_DEFAULT, unavailable=True)
         result = await run_worker("release_download",
                                   {"codec": codec, **seed_arguments(user_id, options),
                                    "tracks": [{"id": item_id, "selection": data["rutracker_selection"]}
@@ -777,11 +941,7 @@ async def execute_release(job: Job):
         for item_id in pending:
             row = finished.get(item_id, {"error": "Загрузчик не вернул файл трека."})
             if row.get("error"):
-                async with session_scope() as s:
-                    current = await s.get(DownloadItem, item_id)
-                    cancelled = not current or current.status == "cancelled"
-                if not cancelled:
-                    await update_item(item_id, status="needs_review", error=row["error"][:500])
+                await update_torrent_item(item_id, status="needs_review", error=row["error"][:500])
             else:
                 try:
                     await execute(job, item_id=item_id, result=row, shared_stage=stage)
@@ -791,14 +951,22 @@ async def execute_release(job: Job):
     except Cancelled:
         return
     except LookupFailed as exc:
-        for item_id in pending:
-            async with session_scope() as s:
-                current = await s.get(DownloadItem, item_id)
-                cancelled = not current or current.status == "cancelled"
-            if not cancelled:
-                await update_item(item_id, status="needs_review", error=str(exc)[:500])
+        for item_id, data in pending.items():
+            if exc.unavailable:
+                await park_download(item_id, exc, data={**data, "rutracker_grouped": True})
+            else:
+                await update_torrent_item(item_id, status="needs_review", error=str(exc)[:500])
     finally:
         cleanup_dir(stage)
+
+
+async def park_download(item_id: int, exc: LookupFailed, *, data: dict) -> None:
+    telemetry = {**data.get("torrent_progress", {}), "phase": WAITING}
+    for field in ("download_rate", "upload_rate"):
+        telemetry.pop(field, None)
+    await update_torrent_item(item_id, status=WAITING, error=str(exc)[:500], progress=0,
+                              query_json={**data, "torrent_progress": telemetry})
+    access_changed.set()
 
 
 @handler(JOB_KIND)
@@ -806,7 +974,9 @@ async def execute(job: Job, *, item_id=None, result=None, shared_stage=None):
     item_id = item_id or int(job.payload_json["item_id"])
     async with session_scope() as s:
         item = await s.get(DownloadItem, item_id)
-        if item is None or item.status in {"done", "cancelled", "importing"}:
+        if item is None or item.status in {"done", "cancelled", WAITING} or (
+            item.status == "importing" and item.track_id is not None
+        ):
             return
         data, user_id = item.query_json, item.user_id
         user = await s.get(User, user_id)
@@ -816,7 +986,7 @@ async def execute(job: Job, *, item_id=None, result=None, shared_stage=None):
         candidate = Candidate(**item.chosen_candidate_json) if item.chosen_candidate_json else None
     codec = (data.get("rutracker_auto") or {}).get("codec", "flac")
     if not options.enabled or not getattr(options, codec):
-        await update_item(item_id, status="cancelled", error=f"Загрузка {codec.upper()} выключена в настройках.")
+        await update_torrent_item(item_id, status="cancelled", error=f"Загрузка {codec.upper()} выключена в настройках.")
         return
     stage = shared_stage or staging_dir_for("rutracker", item_id)
     seeding_args = seed_arguments(user_id, options)
@@ -827,8 +997,9 @@ async def execute(job: Job, *, item_id=None, result=None, shared_stage=None):
     if result is not None:
         telemetry.update(previous)
     if result is None:
-        await update_item(item_id, status="searching", progress=0,
-                          query_json={**data, "torrent_progress": telemetry})
+        if not await update_torrent_item(item_id, status="searching", progress=0, error=None,
+                                         query_json={**data, "torrent_progress": telemetry}):
+            return
 
     async def progress(event):
         async with session_scope() as s:
@@ -838,7 +1009,7 @@ async def execute(job: Job, *, item_id=None, result=None, shared_stage=None):
             account = await s.get(User, user_id)
             active_options = preferences(account) if account else None
         if active_options is None or not active_options.enabled or not getattr(active_options, codec):
-            await update_item(item_id, status="cancelled", error=f"Загрузка {codec.upper()} выключена в настройках.")
+            await update_torrent_item(item_id, status="cancelled", error=f"Загрузка {codec.upper()} выключена в настройках.")
             raise Cancelled
         if not event:
             return
@@ -865,7 +1036,7 @@ async def execute(job: Job, *, item_id=None, result=None, shared_stage=None):
         if phase == "transfer" and event.get("total_bytes"):
             fraction = event["received_bytes"] / event["total_bytes"]
         state = "downloading" if phase in {"transfer", "connecting", "checking"} or fraction is not None else "searching"
-        await update_item(item_id, status=state, progress=fraction if fraction is not None else (0 if phase == "connecting" else current.progress),
+        await update_torrent_item(item_id, status=state, progress=fraction if fraction is not None else (0 if phase == "connecting" else current.progress),
                           query_json={**data, "torrent_progress": dict(telemetry)})
 
     try:
@@ -875,19 +1046,27 @@ async def execute(job: Job, *, item_id=None, result=None, shared_stage=None):
         if auto:
             query, extra = await current_track_metadata(auto["reference"], query)
             data["meta"] = {**data["meta"], **extra}
-        if result is None and auto:
-            if not selection and codec == "flac" and (own := await owned_flac(query, data["meta"])):
-                await progress(None)
-                track_id, linked = own
-                await update_item(item_id, status="done" if linked else "importing", progress=1,
-                                  track_id=track_id, warnings=["FLAC уже есть в библиотеке"])
+        if result is None and auto and not selection and codec == "flac" and (
+            own := await owned_flac(query, data["meta"])
+        ):
+            await progress(None)
+            track_id, linked = own
+            updated = await update_torrent_item(item_id, status="done" if linked else "importing", progress=1,
+                                                track_id=track_id, warnings=["FLAC уже есть в библиотеке"])
+            if updated:
                 await after_import(user_id, linked)
-                return
+            return
+        if result is None:
+            state = await access_state()
+            if not state["available"]:
+                raise LookupFailed(state.get("message") or WAIT_DEFAULT, unavailable=True)
+            await progress(None)
+        if result is None and auto:
             async with session_scope() as s:
                 remembered = await remembered_releases(s, user_id, query.artist) if options.reuse else []
             result = await run_worker("automatic", {**auto, **query.model_dump(), "remembered": remembered,
                                                     "selection": selection,
-                                                    "fallback": options.fallback and not data.get("rutracker_fixed"),
+                                                    "fallback": options.fallback and not selection,
                                                     **seeding_args}, stage, progress)
         elif result is None:
             result = await run_worker("download", {**data["rutracker"], **seeding_args}, stage, progress)
@@ -900,10 +1079,10 @@ async def execute(job: Job, *, item_id=None, result=None, shared_stage=None):
         telemetry.update(phase="verified", message=None, download_rate=None, upload_rate=None)
         data = {**data, "torrent_progress": telemetry}
         if report["status"] != "confirmed":
-            await update_item(item_id, query_json={**data, "rutracker_verification": report},
+            await update_torrent_item(item_id, query_json={**data, "rutracker_verification": report},
                               status="needs_review", error=" · ".join(report["checks"]))
             return
-        path = Path(result["file"]).resolve(strict=True)
+        path = await asyncio.to_thread(Path(result["file"]).resolve, strict=True)
         if not path.is_relative_to(stage.resolve()) or path.suffix.casefold() != f".{codec}":
             raise LookupFailed("Результат RuTracker вне рабочей папки загрузки.")
         if auto:
@@ -914,19 +1093,21 @@ async def execute(job: Job, *, item_id=None, result=None, shared_stage=None):
             data["meta"] = {"album": recording["album"], "track_no": recording["track"],
                             "disc_no": recording["disc"],
                             **{key: value for key, value in data["meta"].items() if value is not None}}
+            if selection:
+                data["meta"].update(album=recording["album"], track_no=recording["track"], disc_no=recording["disc"])
             candidate = Candidate(provider="rutracker", provider_id=report["sha256"],
                                   artist=query.artist, title=query.title, page_url=report["release"]["url"],
                                   duration_s=query.duration_s, album=query.album,
                                   extra={"torrent_path": report["torrent_path"]})
         if candidate is None:
             raise LookupFailed(f"Не найден источник подтверждённого {codec.upper()}.")
-        await update_item(item_id, query_json={**data, "rutracker_verification": report},
+        await update_torrent_item(item_id, query_json={**data, "rutracker_verification": report},
                           chosen_candidate_json=candidate.model_dump(mode="json"))
         cfg = get_settings().cfg
         checked = await probe.postcheck(path, query.duration_s, cfg.matching.duration_tolerance_s,
                                         cfg.postcheck.silence_warn_s)
         if not checked.ok or not checked.info or checked.info.codec != codec:
-            await update_item(item_id, status="needs_review", error=checked.reason or "Формат файла не совпал.")
+            await update_torrent_item(item_id, status="needs_review", error=checked.reason or "Формат файла не совпал.")
             return
         await progress(None)
         await import_downloaded(item_id, user_id, query, data["meta"], candidate, path, checked, False,
@@ -934,7 +1115,10 @@ async def execute(job: Job, *, item_id=None, result=None, shared_stage=None):
     except Cancelled:
         return
     except LookupFailed as exc:
-        await update_item(item_id, status="needs_review", error=str(exc)[:500])
+        if exc.unavailable:
+            await park_download(item_id, exc, data={**data, "torrent_progress": telemetry})
+        else:
+            await update_torrent_item(item_id, status="needs_review", error=str(exc)[:500])
     finally:
         if shared_stage is None:
             cleanup_dir(stage)
@@ -947,7 +1131,7 @@ async def mark_failed(item_id: int, reason: str):
             return
         if item.status == "importing" and item.track_id is not None:
             return
-    await update_item(item_id, status="failed", error=reason)
+    await update_torrent_item(item_id, status="failed", error=reason)
 
 
 @on_final_failure(RELEASE_JOB_KIND)

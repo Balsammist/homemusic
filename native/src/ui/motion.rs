@@ -359,6 +359,8 @@ mod stage {
 
     #[derive(Default)]
     pub struct Stage {
+        pub(super) swipe: Cell<f32>,
+        pub(super) swipe_revision: Cell<u64>,
         pub(super) last: RefCell<Option<gtk::gsk::RenderNode>>,
         pub(super) active: RefCell<Option<Passage>>,
         pub(super) frame_gaps: RefCell<Vec<i64>>,
@@ -383,6 +385,8 @@ mod stage {
     impl WidgetImpl for Stage {
         fn unmap(&self) {
             self.active.take();
+            self.swipe.set(0.);
+            self.swipe_revision.set(self.swipe_revision.get().wrapping_add(1));
             self.last.take();
             self.obj().finish_transition();
             self.parent_unmap();
@@ -398,6 +402,13 @@ mod stage {
                 self.last.replace(Some(node.clone()));
             } else {
                 self.last.take();
+            }
+            if self.swipe.get() != 0. && self.obj().settings().is_gtk_enable_animations() {
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(self.swipe.get(), 0.));
+                snapshot.append_node(&node);
+                snapshot.restore();
+                return;
             }
             let active = self.active.borrow();
             let Some(passage) = active
@@ -666,8 +677,31 @@ impl Stage {
         }
     }
 
+    pub(super) fn drag_page(&self, offset: f32) {
+        let imp = self.imp();
+        imp.swipe_revision.set(imp.swipe_revision.get().wrapping_add(1));
+        imp.swipe.set(offset);
+        self.queue_draw();
+    }
+
+    pub(super) fn cancel_swipe(&self) {
+        let start = self.imp().swipe.get();
+        if start == 0. { return; }
+        let revision = self.imp().swipe_revision.get().wrapping_add(1);
+        self.imp().swipe_revision.set(revision);
+        let began = glib::monotonic_time();
+        self.add_tick_callback(move |stage, clock| {
+            if stage.imp().swipe_revision.get() != revision { return glib::ControlFlow::Break; }
+            let t = ((clock.frame_time() - began) as f32 / 160_000.).clamp(0., 1.);
+            stage.imp().swipe.set(start * (1. - ease_out(t)));
+            stage.queue_draw();
+            if t >= 1. { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+        });
+    }
+
     fn interrupt(&self) {
         let imp = self.imp();
+        self.drag_page(0.);
         imp.active.take();
         imp.origin.set(None);
         imp.bounds.set(None);
@@ -686,6 +720,12 @@ impl Stage {
         if matches!(pattern, Transition::Content) && imp.active.borrow().is_some() {
             return;
         }
+        let swipe = imp.swipe.get();
+        if swipe != 0. && matches!(pattern, Transition::Content) { return; }
+        self.drag_page(0.);
+        let pattern = if swipe != 0. {
+            Transition::Lateral(if swipe > 0. { -1 } else { 1 })
+        } else { pattern };
         self.finish_transition();
         imp.home_bounds.set(None);
         if let Some(layer) = imp.home_layer.upgrade() {
@@ -734,13 +774,15 @@ impl Stage {
             _ => None,
         });
         let started_us = glib::monotonic_time();
+        let fraction = (swipe.abs() / self.width().max(1) as f32).clamp(0., 1.);
+        let initial = 1. - (1. - fraction).cbrt();
         imp.active.replace(Some(Passage {
             previous,
             pattern,
-            progress: 0.,
+            progress: initial,
             duration_us,
             started_us,
-            timeline_us: started_us,
+            timeline_us: started_us - (initial * duration_us) as i64,
             last_frame_us: None,
         }));
         imp.frame_gaps.borrow_mut().clear();

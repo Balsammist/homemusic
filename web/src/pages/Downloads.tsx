@@ -179,12 +179,13 @@ function DownloadRow({
               {w}
             </div>
           ))}
+          {item.status === 'awaiting_access' && item.error && <div className="mt-1 text-xs text-muted">{item.error}</div>}
           {problem && item.error && <div className="mt-1 line-clamp-2 text-xs text-danger">{item.error}</div>}
           {item.status === 'needs_review' && <div className="mt-1 text-xs font-medium text-warn">Нажмите, чтобы выбрать файл вручную</div>}
         </div>
       </Link>
       <div className="flex shrink-0 flex-col items-center">
-        {active ? (
+        {active && (item.provider !== 'rutracker' || item.status !== 'importing') ? (
           <IconButton icon="x" label="Отменить" busy={busy} onClick={onCancel} className="text-muted" />
         ) : problem || item.status === 'cancelled' ? (
           <IconButton icon="refresh" label="Повторить" busy={busy} onClick={onRetry} className="text-muted" />

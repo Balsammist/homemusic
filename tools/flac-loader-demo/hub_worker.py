@@ -13,7 +13,7 @@ import sqlite3
 import sys
 import tempfile
 
-from rutracker import (FlacSearch, Query, Recording, Release, TrackerLoginRequired, album_title, audit, automatic,
+from rutracker import (FlacSearch, Query, Recording, Release, TrackerLoginRequired, TrackerUnavailable, album_title, audit, automatic,
                        candidate_sidecar, cleanup_log, contains, cue_image_tracks, disc_rip_position,
                        identity_receipt, matching_cue, norm, read_cue, release_candidates, title_parts,
                        version_detail)
@@ -166,7 +166,7 @@ def preview(job, body, *, transfer=fetch_files):
         for search in ([False, True] if remembered else [True]):
             try:
                 choices = discover(job, row, remembered if not search else [], search=search, codec=codec)
-            except TrackerLoginRequired:
+            except TrackerUnavailable:
                 raise
             except ValueError as error:
                 if job.cancel.is_set():
@@ -333,7 +333,7 @@ def release_preview(job, body, *, transfer=fetch_files):
             try:
                 choices = job.find_releases(valid[0], status, exhaustive=True, remembered=remembered,
                                             search=search, codec=codec, inspect_recordings=valid)
-            except TrackerLoginRequired:
+            except TrackerUnavailable:
                 raise
             except ValueError:
                 if job.cancel.is_set():
@@ -415,7 +415,7 @@ def auto_download(job, body, retain=None):
         for cached in ([True, False] if remembered else [False]):
             try:
                 candidates = discover(job, row, remembered if cached else [], search=not cached, codec=codec)
-            except TrackerLoginRequired:
+            except TrackerUnavailable:
                 raise
             except ValueError as exc:
                 if not cached:
@@ -553,7 +553,25 @@ def run(job, operation, body):
         job.route().verify()
         return {"available": True}
     if operation == "account":
-        return job.api.account(body["action"], body)
+        result = job.api.account(body["action"], body)
+        if body["action"] == "check" and result["status"] == "connected":
+            try:
+                verified = job.api.account("verify", {})["available"]
+                result.update(session_verified=verified, transport_ready=False)
+                if verified:
+                    torrent_library()
+                    job.route().verify()
+                    result.update(available=True, transport_ready=True, message="Вход и маршрут BitTorrent проверены.")
+                else:
+                    result.update(available=False, message="Не удалось подтвердить сеанс. Обновите вход.")
+            except TrackerLoginRequired as exc:
+                result.update(status="expired", available=False, session_verified=False, message=str(exc), reason=exc.reason)
+            except (ValueError, OSError, RuntimeError) as exc:
+                result.update(available=False, message=str(exc) if isinstance(exc, ValueError)
+                              else "Не удалось проверить подключение.",
+                              reason=getattr(exc, "reason", "temporary"),
+                              retry_after=getattr(exc, "retry_after", None))
+        return result
     if operation == "catalog":
         return {"recordings": [{"label": row.label, "recording": asdict(row)}
                                for row in job.catalog.lookup(Query.parse(body["query"]))]}
@@ -612,5 +630,7 @@ if __name__ == "__main__":
         details = getattr(exc.__cause__, "details", getattr(exc, "details", {}))
         route = details.get("route", details)
         emit(event="error", message=str(exc) if isinstance(exc, ValueError) else "RuTracker недоступен.",
-             route_result=route.get("result"))
+             route_result=route.get("result"), unavailable=isinstance(exc, TrackerUnavailable)
+             or route.get("result") in STOP_ROUTE_RESULTS - {"cancelled"} or sys.argv[1] == "availability",
+             reason=getattr(exc, "reason", "temporary"), retry_after=getattr(exc, "retry_after", None))
         sys.exit(1)

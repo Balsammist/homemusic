@@ -246,10 +246,10 @@ async def test_slow_listen_releases_auth_connection_before_resolving_and_allows_
 
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def choose(ref):
+    async def choose(ref, **kwargs):
         entered.set()
         await release.wait()
-        return Choice(ref=ref, kind="preview", artist="QA", title="Song", duration_s=214)
+        return Choice(ref=ref, kind="full", artist="QA", title="Song", duration_s=214)
 
     monkeypatch.setattr(api, "_choose", choose)
     pending = asyncio.create_task(env["client"].get("/api/listen", params={"ref": "dz:100"}))
@@ -280,6 +280,24 @@ async def test_file_that_does_not_open_moves_to_the_next(env):
     r = await c.get("/api/listen", params={"ref": "dz:100"})
     assert (r.json()["provider"], r.json()["page_url"]) == ("hitmos_fm", "https://hitmos_fm.test/song/7")
     assert hm.searched == 2 and fm.searched == 2
+
+
+async def test_failed_stream_retries_only_full_sources(env):
+    from app.services import svc
+
+    c = env["client"]
+    env["hm"].cands = [cand("1", "https://cdn.test/dead.mp3")]
+    pick = await c.get("/api/listen", params={"ref": "dz:100"})
+    assert pick.json()["provider"] == "hitmoz"
+    response = await c.get(pick.json()["stream_url"])
+    assert response.status_code == 503, response.text[:100]
+    svc.providers["soundcloud"] = FakeProvider("soundcloud", [
+        cand("full", "https://cdn.test/good.mp3", provider="soundcloud"),
+    ], client=env["hm"].client)
+    response = await c.get(pick.json()["stream_url"])
+    assert response.status_code == 200 and response.content == AUDIO
+    assert response.headers["X-HomeMusic-Listen-Kind"] == "full"
+    assert not any(call.request.url.host == "preview.test" for call in env["mock"].calls)
 
 
 async def test_all_sources_are_searched_at_once(env):
@@ -535,36 +553,80 @@ async def test_seek_far_past_the_server_copy_goes_to_the_source(env, monkeypatch
     gate.set()
 
 
-async def test_deezer_preview_when_no_source_has_it(env):
-    c = env["client"]
-    r = await c.get("/api/listen", params={"ref": "dz:100"})
-    assert r.status_code == 200, r.text
-    assert r.json()["kind"] == "preview" and r.json()["duration_s"] == 30 and r.json()["provider"] is None
-    r = await c.get(r.json()["stream_url"], headers={"Range": "bytes=0-"})
-    assert r.status_code == 206 and r.content == AUDIO
+async def test_explicit_preview_is_independent_of_the_full_pick(env):
+    from app import listen
     from app.services import svc
 
-    assert svc.deezer.previews >= 1  # a fresh signed link, not the cached catalog one
-
-
-async def test_full_song_request_never_plays_a_preview(env):
     c = env["client"]
-    assert (await c.get("/api/listen", params={"ref": "dz:100"})).json()["kind"] == "preview"
-    response = await c.get("/api/listen/stream", params={"ref": "dz:100", "full": "1"})
-    assert response.status_code == 503, response.text
-    assert "Полная версия" in response.json()["detail"]
+    env["hm"].cands = [cand("full", "https://cdn.test/good.mp3")]
+    normal = await c.get("/api/listen", params={"ref": "dz:100"})
+    assert normal.json()["kind"] == "full"
+    r = await c.get("/api/listen", params={"ref": "dz:100", "preview": 1})
+    assert r.status_code == 200, r.text
+    assert r.json()["kind"] == "preview" and r.json()["duration_s"] == 30 and r.json()["provider"] is None
+    assert r.json()["stream_url"].endswith("&preview=1")
+    r = await c.get(r.json()["stream_url"], headers={"Range": "bytes=0-"})
+    assert r.status_code == 206 and r.content == AUDIO
+    assert r.headers["X-HomeMusic-Listen-Kind"] == "preview"
+    assert svc.deezer.previews == 1  # a fresh signed link, not the cached catalog one
+    assert await listen.listened_candidate("dz:100") is None
+    assert (await c.get("/api/listen", params={"ref": "dz:100"})).json() == normal.json()
+    assert env["hm"].searched == 1
+
+
+@pytest.mark.parametrize("endpoint", ["/api/listen", "/api/listen/stream"])
+async def test_preview_requires_a_deezer_ref_and_cannot_override_full(env, endpoint):
+    from app.services import svc
+
+    c = env["client"]
+    for params in ({"ref": "dz:100", "full": 1}, {"ref": "file:hitmoz:1"}, {"ref": "nd:song"}):
+        r = await c.get(endpoint, params={**params, "preview": 1})
+        assert r.status_code == 400, r.text
+    svc.deezer = FakeDeezer(preview=None)
+    r = await c.get(endpoint, params={"ref": "dz:100", "preview": 1})
+    assert r.status_code == 404, r.text
+    assert env["hm"].searched == 0
+
+
+@pytest.mark.parametrize("params", [{}, {"full": 1}, {"full": 0}, {"q": "mobile"}])
+async def test_full_song_request_never_plays_a_preview(env, params):
+    from app import listen
+
+    c = env["client"]
+    for endpoint in ("/api/listen", "/api/listen/stream"):
+        response = await c.get(endpoint, params={"ref": "dz:100", **params})
+        assert response.status_code == 503, response.text[:100]
+        assert "Полная версия" in response.json()["detail"]
+    assert "dz:100" not in listen._choices
     assert not any(call.request.url.host == "preview.test" for call in env["mock"].calls)
 
 
-async def test_full_song_replaces_a_cached_preview_with_the_download_fallback(env):
+async def test_prefetch_never_opens_a_preview_and_does_not_block_retry(env):
+    from app import listen
+
+    c = env["client"]
+    assert (await c.post("/api/listen/prefetch", json={"refs": ["dz:100"]})).json()["queued"] == 1
+    await settled(lambda: "dz:100" in listen._missed)
+    assert not any(call.request.url.host == "preview.test" for call in env["mock"].calls)
+    env["hm"].cands = [cand("full", "https://cdn.test/good.mp3")]
+    assert (await c.get("/api/listen", params={"ref": "dz:100"})).json()["kind"] == "full"
+
+
+@pytest.mark.parametrize("in_memory", [False, True])
+async def test_full_song_replaces_a_cached_preview_with_the_download_fallback(env, in_memory):
+    from app import listen
+    from app.catalog.cache import cache_set
     from app.services import svc
 
     c = env["client"]
-    assert (await c.get("/api/listen", params={"ref": "dz:100"})).json()["kind"] == "preview"
+    old = listen.Choice("dz:100", "preview", "QA", "Song", 30)
+    await cache_set("listen:dz:100", listen._payload(old), 86400)
+    if in_memory:
+        listen._choices[old.ref] = old
     svc.providers["soundcloud"] = FakeProvider("soundcloud", [
         cand("full", "https://cdn.test/good.mp3", provider="soundcloud"),
     ], client=env["hm"].client)
-    response = await c.get("/api/listen/stream", params={"ref": "dz:100", "full": "1"},
+    response = await c.get("/api/listen/stream", params={"ref": "dz:100"},
                            headers={"Range": "bytes=0-"})
     assert response.status_code == 206, response.text
     assert response.headers["X-HomeMusic-Listen-Kind"] == "full"
@@ -596,29 +658,26 @@ async def test_optional_name_lookup_cannot_delay_playback(env, monkeypatch):
     assert response.json()["kind"] == "full" and response.json()["provider"] == "hitmoz"
 
 
-async def test_a_full_request_joining_browser_resolution_does_not_play_the_preview(env, monkeypatch):
+async def test_preview_does_not_join_or_replace_an_inflight_full_request(env, monkeypatch):
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def search(q, limit=10):
         entered.set()
         await release.wait()
-        return []
+        return [cand("full", "https://cdn.test/good.mp3")]
 
     monkeypatch.setattr(env["hm"], "search", search)
-    browser = asyncio.create_task(env["client"].get("/api/listen", params={"ref": "dz:100"}))
-    native = None
+    c = env["client"]
+    full = asyncio.create_task(c.get("/api/listen", params={"ref": "dz:100"}))
     try:
         await asyncio.wait_for(entered.wait(), 1)
-        native = asyncio.create_task(env["client"].get("/api/listen/stream", params={"ref": "dz:100", "full": "1"}))
-        await asyncio.sleep(0)
-        release.set()
-        assert (await asyncio.wait_for(browser, 1)).json()["kind"] == "preview"
-        response = await asyncio.wait_for(native, 1)
-        assert response.status_code == 503, response.text
-        assert not any(call.request.url.host == "preview.test" for call in env["mock"].calls)
+        clip = await asyncio.wait_for(c.get("/api/listen", params={"ref": "dz:100", "preview": 1}), 1)
+        assert clip.json()["kind"] == "preview"
+        assert not full.done()
     finally:
         release.set()
-        await asyncio.gather(*(t for t in [browser, native] if t is not None), return_exceptions=True)
+        result = await asyncio.wait_for(full, 1)
+    assert result.json()["kind"] == "full"
 
 
 async def test_import_finishing_during_resolution_replaces_the_preview(env, monkeypatch):
@@ -653,21 +712,16 @@ async def test_import_finishing_during_resolution_replaces_the_preview(env, monk
     assert response.content == AUDIO
 
 
-async def test_preview_picked_while_a_source_is_down_is_not_remembered(env):
-    import time
-
+async def test_source_failure_does_not_poison_retry_with_a_preview(env):
     from app import listen
 
     c, hm, fm = env["client"], env["hm"], env["fm"]
-    hm.down = fm.down = True  # e.g. the Hub's network dropped for a minute
+    hm.down = fm.down = True
     r = await c.get("/api/listen", params={"ref": "dz:100"})
-    assert r.json()["kind"] == "preview"
-    hit = listen._choices["dz:100"]
-    assert hit.transient
-    # back online: the preview isn't kept for long, and nothing was remembered
+    assert r.status_code == 503
+    assert "dz:100" not in listen._choices
     hm.down = fm.down = False
     hm.cands = [cand("1", "https://cdn.test/good.mp3")]
-    hit.at = time.monotonic() - listen.TRANSIENT_TTL_S - 1
     assert (await c.get("/api/listen", params={"ref": "dz:100"})).json()["kind"] == "full"
     await listen.reset()
     assert (await c.get("/api/listen", params={"ref": "dz:100"})).json()["kind"] == "full"
@@ -696,10 +750,11 @@ async def test_nothing_to_play(env):
 
 async def test_owned_track_plays_the_library_file(env, monkeypatch):
     from unittest.mock import AsyncMock
-    from app.services import svc
+
     from app.db import session_scope
     from app.matching.normalize import fingerprint
     from app.models import Track
+    from app.services import svc
 
     rel = "Кино/1988 - Группа крови/1-01 - Группа крови.mp3"
     f = env["music"] / "library" / rel

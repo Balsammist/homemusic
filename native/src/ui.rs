@@ -31,6 +31,7 @@ mod taste;
 mod timeline;
 mod tray;
 mod sources;
+mod swipe;
 mod ux_probe;
 mod workspace;
 mod wave_presets;
@@ -1592,6 +1593,7 @@ pub fn build(app: &gtk::Application, present: bool) {
 
     {
         let u = ui.clone();
+        swipe::install(&ui);
         back.connect_clicked(move |_| u.history_step(-1));
     }
     {
@@ -3080,7 +3082,7 @@ impl Ui {
             let mut r = if selected.starts_with("local-file:") {
                 audio_sources::resolve_local(selected)
             } else {
-                api.query("/api/listen", &[("ref", selected)])
+                api.query("/api/listen", &[("ref", selected), ("full", "1")])
             };
             if r.is_err() && !checked && track.playback_ref.is_some() && selected.starts_with("file:") {
                 if let Some(provider) = selected.split(':').nth(1) {
@@ -3095,7 +3097,7 @@ impl Ui {
                                     == selected
                             })
                         }) {
-                            r = api.query("/api/listen", &[("ref", selected)]);
+                            r = api.query("/api/listen", &[("ref", selected), ("full", "1")]);
                         }
                     }
                 }
@@ -4223,6 +4225,7 @@ impl Ui {
                 let paused = self.resolving_pause.take().unwrap_or(false);
                 match result {
                     Err(e) => self.notice(&e, true),
+                    Ok(v) if v["kind"] == "preview" => self.notice("Доступно только превью. Выберите другой источник.", true),
                     Ok(v) => {
                         if let Some(path) = v["local_path"].as_str() {
                             let buffer = read_pref("audio_buffer").as_u64().unwrap_or(0);
@@ -4234,9 +4237,7 @@ impl Ui {
                             }
                         } else if let Some(path) = v["stream_url"].as_str() {
                             let mut url = format!("{}{path}", self.api.base);
-                            let require_full = self.current.borrow().as_ref()
-                                .is_some_and(|track| track.require_full_audio);
-                            if require_full && path.starts_with("/api/listen/stream?") {
+                            if path.starts_with("/api/listen/stream?") {
                                 url.push_str("&full=1");
                             }
                             if path.starts_with("/api/listen/stream?")
@@ -4248,10 +4249,7 @@ impl Ui {
                             let loaded = self.player.load(&url, &self.api.cookie(), paused, buffer);
                             if loaded {
                                 self.receive_audio_source(&v);
-                                self.notice(
-                                    if v["kind"] == "preview" && !require_full { "Доступно превью 30 секунд" } else { "" },
-                                    false,
-                                );
+                                self.notice("", false);
                                 let refs: Vec<_> = self
                                     .queue
                                     .borrow()
@@ -4504,6 +4502,37 @@ impl Ui {
         }
     }
 
+    fn bind_queue_cover(self: &Rc<Self>, source: &str, picture: &gtk::Picture) {
+        let id = picture.as_ptr() as usize;
+        self.deferred_covers.borrow_mut().remove(&id);
+        if !source.is_empty() {
+            let key = format!("{}|{source}", Self::cover_size(picture));
+            if let Some((_, texture)) = self.cover_cache.borrow().iter().find(|(k, _)| k == &key) {
+                self.cover_bindings.borrow_mut().insert(id, (picture.downgrade(), key));
+                self.set_loaded_cover(picture, texture);
+                return;
+            }
+            if picture.paintable().is_some() && self.cover_bindings.borrow().get(&id)
+                .is_some_and(|(_, previous)| previous == &key)
+            {
+                return;
+            }
+        }
+        self.load_cover("", picture);
+        if !source.is_empty() {
+            self.defer_cover(source, picture);
+        }
+    }
+
+    fn cover_size(picture: &gtk::Picture) -> i32 {
+        match (picture.width_request(), picture.scale_factor() > 1) {
+            (161.., _) | (65..=160, true) => 384,
+            (65..=160, false) => 192,
+            (..=64, true) => 128,
+            _ => 96,
+        }
+    }
+
     fn load_cover(self: &Rc<Self>, source: &str, picture: &gtk::Picture) {
         if picture == &self.page_cover {
             self.page_art.borrow_mut().replace_range(.., source);
@@ -4515,15 +4544,9 @@ impl Ui {
             picture.set_paintable(None::<&gdk::Texture>);
             return;
         }
-        let hi_dpi = picture.scale_factor() > 1;
-        let size = match (picture.width_request(), hi_dpi) {
-            (161.., _) | (65..=160, true) => 384,
-            (65..=160, false) => 192,
-            (..=64, true) => 128,
-            _ => 96,
-        };
+        let size = Self::cover_size(picture);
         let url = source.to_owned();
-        let key = format!("{size}|{url}");
+        let key = format!("{size}|{source}");
         self.cover_bindings.borrow_mut().insert(
             picture.as_ptr() as usize,
             (picture.downgrade(), key.clone()),

@@ -79,7 +79,7 @@ fn rows(value: &Value, group: u32, collapsed: &HashSet<u64>) -> Vec<Item> {
 }
 
 pub(super) fn active(item: &Value) -> bool {
-    matches!(item["status"].as_str(), Some("queued" | "searching" | "downloading" | "tagging" | "importing"))
+    matches!(item["status"].as_str(), Some("queued" | "awaiting_access" | "searching" | "downloading" | "tagging" | "importing"))
 }
 
 pub(super) fn torrent_source(source: &Value) -> String {
@@ -120,6 +120,7 @@ pub(super) fn failure_summary(error: &str) -> &str {
 pub(super) fn description(item: &Value) -> String {
     let status = match item["status"].as_str() {
         Some("queued") => "В очереди",
+        Some("awaiting_access") => "Ожидает доступа",
         Some("searching") => "Поиск источника",
         Some("downloading") => "Скачивание",
         Some("tagging") => "Добавление метаданных",
@@ -131,6 +132,9 @@ pub(super) fn description(item: &Value) -> String {
         _ => "Статус неизвестен",
     };
     if let Some(error) = item["error"].as_str().filter(|error| !error.is_empty()) {
+        if item["status"] == "awaiting_access" {
+            return format!("{status} · {error}");
+        }
         if item["provider"] == "rutracker" {
             return failure_summary(error).into();
         }
@@ -565,7 +569,7 @@ impl Ui {
         let ids = self.download_snapshot.borrow().as_array().into_iter().flatten()
             .filter(|item| item["batch_id"].as_u64() == Some(batch))
             .filter(|item| if action == "retry" { failed(item) } else {
-                matches!(item["status"].as_str(), Some("queued" | "searching" | "downloading"))
+                matches!(item["status"].as_str(), Some("queued" | "awaiting_access" | "searching" | "downloading"))
             })
             .filter_map(|item| item["id"].as_u64()).collect::<Vec<_>>();
         let count = ids.len();
@@ -1042,7 +1046,15 @@ impl Ui {
                             reference = Some(format!("file:{provider}:{key}"));
                         }
                         let reference = reference.unwrap_or(track_ref);
-                        worker_api.query_with_timeout("/api/listen", &[("ref", &reference), ("compare", "1")], Duration::from_secs(8))
+                        let selected = worker_api.query_with_timeout("/api/listen",
+                            &[("ref", &reference), ("compare", "1")], Duration::from_secs(8));
+                        // This is a deliberate click on the preview control. Never replace a specific file.
+                        if selected.is_err() && reference.starts_with("dz:") {
+                            worker_api.query_with_timeout("/api/listen",
+                                &[("ref", &reference), ("preview", "1")], Duration::from_secs(8))
+                        } else {
+                            selected
+                        }
                     })();
                     let _ = send.send_blocking(result);
                 }) { return; }
@@ -1663,7 +1675,7 @@ impl Ui {
                             }
                             state.set_text(&description(&item));
                             retry.set_visible(failed(&item));
-                            cancel.set_visible(matches!(item["status"].as_str(), Some("queued" | "searching" | "downloading")));
+                            cancel.set_visible(matches!(item["status"].as_str(), Some("queued" | "awaiting_access" | "searching" | "downloading")));
                             let candidate = &item["torrent"]["candidate"];
                             if let Some(source) = source.upgrade() {
                                 source.set_visible(candidate.is_object());

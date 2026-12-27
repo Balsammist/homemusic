@@ -80,7 +80,7 @@ class Fixture:
         self.seed_paused = False
         self.plans = {}
         self.confirmed_batch = []
-        self.torrent_settings = dict(configured=True, enabled=True, flac=True, mp3=True, fallback=True, reuse=True, seeding=False)
+        self.torrent_settings = dict(manage_account=True, configured=True, enabled=True, flac=True, mp3=True, fallback=True, reuse=True, seeding=False)
         self.torrent_source = dict(source='https://rutracker.org/forum/viewtopic.php?t=12',
                                    release='Fixture discography', size_bytes=8720001, reported_seeds=14,
                                    format='FLAC', cue_image=False, declared_bits=24, declared_sample_rate_hz=96000,
@@ -109,6 +109,13 @@ class Fixture:
             return 200, [{'label': 'Ночной маршрут · CD2/01.flac', 'selection': 'fixture-flac', 'auto': True}]
         if method == 'POST' and path == '/api/downloads/rutracker':
             return 200, {'item_id': 710}
+        if path == '/api/downloads/rutracker/account':
+            if method == 'GET':
+                return 200, dict(status='connected', username='fixture', confirmation='fixture-confirmation')
+            if body == {'action': 'check'}:
+                return 200, dict(status='connected', username='fixture', confirmation='fixture-confirmation',
+                                 available=False, message='Маршрут BitTorrent недоступен.')
+            return 400, {'detail': 'Unexpected account mutation'}
         if path == '/api/downloads/rutracker/settings':
             with self.lock:
                 if method == 'POST':
@@ -116,7 +123,8 @@ class Fixture:
                 return 200, dict(self.torrent_settings)
         if path == '/api/downloads/rutracker/status':
             ready = self.torrent_settings['configured'] and self.torrent_settings['enabled']
-            return 200, {'enabled': ready and self.torrent_settings['flac'], 'mp3': ready and self.torrent_settings['mp3']}
+            return 200, {'enabled': ready and self.torrent_settings['flac'], 'mp3': ready and self.torrent_settings['mp3'],
+                         'can_queue_flac': ready and self.torrent_settings['flac'], 'access': 'ready' if ready else 'disabled'}
         if path == '/api/downloads/rutracker/seeding':
             enabled = self.torrent_settings['seeding']
             return 200, {'enabled': enabled, 'size_bytes': 9850000, 'limit_bytes': 4*1024**3, 'torrents': [

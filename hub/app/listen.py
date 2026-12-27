@@ -12,7 +12,7 @@ search + rank). Picking it is what takes seconds, so it is kept off the tap:
   the track. The stream itself opens the file; when it does not open, the next candidate takes over.
 Hitmoz track pages supply version and bitrate for automatic ranking. Once the user has listened, the Hub checks
 any remaining unverified choice in the background; a download of that ref tries the heard file first if it fits.
-Owned tracks play from the library; when no source has the track, Deezer's 30 s preview plays (`kind="preview"`).
+Owned tracks play from the library. Deezer clips require an explicit preview request, separate from full picks.
 
 A provider's file found in the Files tab of the search is listened to the same way, by its ref "file:<provider>:<id>"
 (`remember_files`): no pick, the file itself, prefetched while on screen. A source that has no plain HTTP audio
@@ -49,7 +49,7 @@ from sqlalchemy import select
 from app import light
 from app.catalog.cache import cache_delete, cache_get, cache_set, cache_set_many
 from app.catalog.deezer import CatalogNotFound
-from app.catalog.models import split_ref
+from app.catalog.models import CatalogTrack, split_ref
 from app.catalog.yandex import russian_original
 from app.config import get_settings
 from app.db import session_scope
@@ -61,8 +61,8 @@ from app.jobs.downloads import (
     search_provider,
 )
 from app.library.owned import find_existing
-from app.models import Track
 from app.matching.select import rank_candidates
+from app.models import Track
 from app.net import Priority, in_background, make_client, priority_context
 from app.providers.base import FILE_REF, Candidate, StreamSource, TrackQuery, file_ref
 from app.providers.hitmoz import HitmozProvider
@@ -73,10 +73,8 @@ log = logging.getLogger(__name__)
 MEM_TTL_S = 3 * 3600  # a pick in memory (with the upstream link it opened), since its last use
 MEM_MAX = 2000
 KEEP_S = 30 * 86400  # a remembered pick
-KEEP_PREVIEW_S = 86400  # "no source has it" is looked at again the next day
 MISS_TTL_S = 30 * 60  # the prefetch skips a track that was not found for this long
-# A source failed (network, site down): a preview picked meanwhile is not remembered and is kept in memory this long
-TRANSIENT_TTL_S = 60
+TRANSIENT_TTL_S = 60  # prefetch retries a temporary source failure after a minute
 PREVIEW_S = 30
 # YouTube Music can look up each result separately when its API fails.
 SEARCH_LIMIT = 4
@@ -128,11 +126,10 @@ class Choice:
     heard: bool = False  # the user has listened to it
     verified: bool = False  # "full": the candidate passed the track-page check (or needs none)
     checking: asyncio.Task | None = None  # the check after the first listen
-    transient: bool = False  # picked while a source failed: not remembered, soon looked at again
     at: float = field(default_factory=time.monotonic)
 
     def fresh(self) -> bool:
-        return time.monotonic() - self.at < (TRANSIENT_TTL_S if self.transient else MEM_TTL_S)
+        return time.monotonic() - self.at < MEM_TTL_S
 
 
 @dataclass
@@ -201,18 +198,18 @@ _http: httpx.AsyncClient | None = None  # Deezer preview CDN
 _media: httpx.AsyncClient | None = None
 
 
-async def choose(ref: str, *, background: bool = False, stale: Choice | None = None, full_only: bool = False) -> Choice:
+async def choose(ref: str, *, background: bool = False, stale: Choice | None = None) -> Choice:
     """The pick for `ref`: in memory, remembered or found now. Concurrent callers share one resolution, which
     also survives the caller going away (the next tap finds it ready). `background`: a prefetch, which yields to
     user requests (a user request joining it lifts it). `stale`: this pick did not open, find another."""
     hit = _choices.get(ref)
-    if hit and hit is not stale and hit.fresh() and _usable(hit) and not (full_only and hit.kind == "preview"):
+    if hit and hit is not stale and hit.fresh() and _usable(hit):
         hit.at = time.monotonic()
         return hit
     job = _inflight.get(ref)
     if job is None:
         prio = Priority(background)
-        coro = _resolve(ref, probe=background or stale is not None, remembered=stale is None, full_only=full_only)
+        coro = _resolve(ref, probe=background or stale is not None, remembered=stale is None)
         job = _Job(asyncio.create_task(coro, context=priority_context(prio)), prio)
         _inflight[ref] = job
 
@@ -224,28 +221,24 @@ async def choose(ref: str, *, background: bool = False, stale: Choice | None = N
         job.task.add_done_callback(done)
     elif not background:
         job.prio.foreground()
-    choice = await asyncio.shield(job.task)
-    if full_only and choice.kind == "preview":
-        # A foreground request may have joined an older browser/prefetch resolution.
-        return await choose(ref, background=background, stale=choice, full_only=True)
-    return choice
+    return await asyncio.shield(job.task)
 
 
 def _usable(c: Choice) -> bool:
     # an owned file Navidrome hadn't scanned yet is looked up again: its song id makes ♥ work
-    return c.path is None or (c.path.is_file() and bool(c.nd_song_id))
+    return c.kind != "preview" and (c.path is None or (c.path.is_file() and bool(c.nd_song_id)))
 
 
 MOBILE = "mobile"  # the quality of a stream for a metered network (`light`)
 
 
 async def open_media(ref: str, range_header: str | None, *, ahead: bool = False, quality: str | None = None,
-                     full_only: bool = False, comparison: bool = False) -> Media:
+                     preview: bool = False, comparison: bool = False) -> Media:
     """The audio for the client's Range: the library file, a local copy, the server copy of the picked file (a
     preview: the upstream). `ahead`: the app loads a track of its queue ahead; its server copy waits for those of
     played tracks. `quality` "mobile": the light variant when the file is heavy (`app.light`). A pick none of whose
     files opens is replaced by a new one (once)."""
-    c = await choose(ref, background=ahead, full_only=full_only)
+    c = await choose_preview(ref) if preview else await choose(ref, background=ahead)
     lite = quality == MOBILE
     for retry in (False, True):
         if c.kind == "library":
@@ -257,7 +250,7 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
             except ListenError:
                 if retry or not c.pquery:
                     raise
-                c = await choose(ref, background=ahead, stale=c, full_only=full_only)
+                c = await choose(ref, background=ahead, stale=c)
                 continue
             if not comparison:
                 _heard(c)
@@ -286,7 +279,7 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
             break
         if retry:
             raise cp.failed
-        c = await choose(ref, background=ahead, stale=c, full_only=full_only)
+        c = await choose(ref, background=ahead, stale=c)
     resp, src = await open_stream(c, range_header)
     if not comparison:
         _heard(c)
@@ -615,7 +608,7 @@ def _spawn(coro: Coroutine[Any, Any, Any], *, background: bool = False, prio: Pr
 # --- resolution ------------------------------------------------------------------------------------------------
 
 
-async def _resolve(ref: str, *, probe: bool, remembered: bool, full_only: bool = False) -> Choice:
+async def _resolve(ref: str, *, probe: bool, remembered: bool) -> Choice:
     """`probe`: sources one by one, each pick opened before it is taken (background, or a pick that failed);
     otherwise all sources at once and nothing opened (the stream opens it). `remembered`: a remembered pick
     may be used."""
@@ -628,25 +621,21 @@ async def _resolve(ref: str, *, probe: bool, remembered: bool, full_only: bool =
         return await _resolve_file(ref, probe=probe, remembered=remembered)
     if src == "nd":
         return await _resolve_song(ref, id_)
-    if not (src == "dz" and svc.deezer is not None or src == "hm" and "hitmoz" in svc.providers):
+    if not ((src == "dz" and svc.deezer is not None) or (src == "hm" and "hitmoz" in svc.providers)):
         raise ListenError(400, "Этот трек нельзя послушать")
     choice = await _remembered(ref) if remembered else None
-    if choice is not None and full_only and choice.kind == "preview":
-        choice = None
     how = "remembered"
     if choice is not None and probe and choice.kind == "full" and not await _opens_bounded(choice):
         choice = None  # the remembered file is gone
     if choice is None:
         if not remembered:
             await cache_delete(_key(ref))
-        choice = await (_resolve_deezer(ref, id_, probe, full_only=full_only) if src == "dz" else _resolve_hitmoz(ref, id_, probe))
+        choice = await (_resolve_deezer(ref, id_, probe) if src == "dz" else _resolve_hitmoz(ref, id_, probe))
         how = "probed" if probe else "searched"
-        if full_only and choice.kind == "preview":
-            raise ListenError(503, "Полная версия пока недоступна. Повторите позже или выберите другой источник.")
         await _save(choice)
     _prune()
     _choices[ref] = choice
-    what = choice.candidate.page_url if choice.candidate else choice.path or "deezer preview"
+    what = choice.candidate.page_url if choice.candidate else choice.path
     log.info("listen %s: %s %s (%s, %.1f s)", ref, choice.kind, what, how, time.monotonic() - t0)
     return choice
 
@@ -688,14 +677,29 @@ async def _resolve_song(ref: str, song_id: str) -> Choice:
     return choice
 
 
-async def _resolve_deezer(ref: str, id_: str, probe: bool, *, full_only: bool = False) -> Choice:
+async def _deezer_track(id_: str) -> CatalogTrack:
     assert svc.deezer is not None
     try:
-        t = await svc.deezer.get_track(id_)
+        return await svc.deezer.get_track(id_)
     except CatalogNotFound as e:
         raise ListenError(404, "Трек не найден в каталоге") from e
     except Exception as e:
         raise ListenError(502, f"Каталог недоступен: {e}") from e
+
+
+async def choose_preview(ref: str) -> Choice:
+    """Clips bypass the playback cache and jobs, even when the full recording is being resolved."""
+    src, _, id_ = ref.partition(":")
+    if src != "dz" or not id_ or svc.deezer is None:
+        raise ListenError(400, "Для превью нужна ссылка на трек Deezer")
+    t = await _deezer_track(id_)
+    if not t.preview_url:
+        raise ListenError(404, "У этого трека нет превью")
+    return Choice(ref, "preview", t.artist, t.title, PREVIEW_S)
+
+
+async def _resolve_deezer(ref: str, id_: str, probe: bool) -> Choice:
+    t = await _deezer_track(id_)
     q = query_from_track(t)
     query = {**q.model_dump(), "deezer_track_id": t.id}
     # An owned song never waits for optional album/name metadata from external services.
@@ -745,9 +749,8 @@ async def _resolve_deezer(ref: str, id_: str, probe: bool, *, full_only: bool = 
     path, nd_song_id = await _library_file(query)
     if path:
         return Choice(ref, "library", q.artist, q.title, q.duration_s, path=path, nd_song_id=nd_song_id, query=query)
-    choice = Choice(ref, "preview", q.artist, q.title, PREVIEW_S, query=query, transient=bool(trouble))
-    if t.preview_url and (full_only or not probe or await _opens_bounded(choice)):
-        return choice
+    if t.preview_url:
+        raise ListenError(503, "Полная версия пока недоступна. Повторите позже или выберите другой источник.")
     if trouble:
         raise ListenError(502, "Источники недоступны: " + "; ".join(trouble))
     raise ListenError(404, "Трек не нашёлся ни в одном источнике")
@@ -1252,9 +1255,8 @@ def _key(ref: str) -> str:
 
 
 async def _save(c: Choice) -> None:
-    if c.kind == "library" or c.transient:
-        return
-    await cache_set(_key(c.ref), _payload(c), KEEP_S if c.kind == "full" else KEEP_PREVIEW_S)
+    if c.kind == "full":
+        await cache_set(_key(c.ref), _payload(c), KEEP_S)
 
 
 def _payload(c: Choice) -> dict:
@@ -1292,7 +1294,7 @@ async def _remembered(ref: str, *, library: bool = True) -> Choice | None:
     """The remembered pick (without an opened link); an owned track plays from the library instead."""
     try:
         d = await cache_get(_key(ref))
-        if not d:
+        if not d or d.get("kind") != "full":  # older Hubs also persisted Deezer previews
             return None
         if ref.startswith("dz:") and d.get("selection_version") != SELECTION_VERSION:
             return None

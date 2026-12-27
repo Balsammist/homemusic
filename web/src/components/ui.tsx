@@ -199,6 +199,7 @@ const CHIP: Record<string, string> = {
   done: 'bg-accent/15 text-accent',
   failed: 'bg-danger/15 text-danger',
   needs_review: 'bg-warn/15 text-warn',
+  awaiting_access: 'bg-warn/15 text-warn',
   cancelled: 'bg-fg/5 text-dim',
 };
 

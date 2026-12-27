@@ -269,7 +269,12 @@ export const api = {
     cachedGet<AlbumOut>(`/api/catalog/album/${enc(ref)}`, signal, fresh),
 
   // listening before download: picks the file (may take seconds), `stream_url` plays it
-  listen: (ref: string, signal?: AbortSignal) => request<ListenOut>('GET', withQuery('/api/listen', { ref }), { signal }),
+  listen: async (ref: string, signal?: AbortSignal) => {
+    const info = await request<ListenOut>('GET', withQuery('/api/listen', { ref, full: 1 }), { signal });
+    // Older Hubs may still report a clip for an ordinary lookup.
+    if (info.kind === 'preview') throw new ApiError(503, 'Полная версия пока недоступна.');
+    return info;
+  },
   // the catalog tracks on screen, top first: the Hub picks their files in the background (replaces the last list)
   listenPrefetch: (refs: string[]) => request<{ queued: number }>('POST', '/api/listen/prefetch', { json: { refs } }),
 
@@ -423,6 +428,7 @@ export const libraryCoverUrl = (albumId: number, size = 300, bust?: string | num
   withQuery(`/api/library/albums/${albumId}/cover`, { size, v: bust });
 
 /** Audio of a catalog track for `<audio src>`; the Hub picks the file on the first request if needed. */
-export const listenStreamUrl = (ref: string) => withQuery('/api/listen/stream', { ref });
+export const listenStreamUrl = (ref: string) => withQuery('/api/listen/stream', { ref, full: 1 });
+export const previewStreamUrl = (ref: string) => withQuery('/api/listen/stream', { ref, preview: 1 });
 
 export const uploadCoverUrl = (uploadId: number) => `/api/uploads/${uploadId}/cover`;

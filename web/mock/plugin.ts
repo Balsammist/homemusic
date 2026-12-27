@@ -693,7 +693,7 @@ function listenPick(ref: string): Promise<Json | null> {
         bitrate_kbps: preview || t.owned ? null : yt ? 130 : 320,
         page_url: null,
         nd_song_id: t.owned ? t.nd_song_id : null,
-        stream_url: `/api/listen/stream?ref=${encodeURIComponent(ref)}`,
+        stream_url: `/api/listen/stream?ref=${encodeURIComponent(ref)}${preview ? '&preview=1' : ''}`,
       };
     });
     listenPicks.set(ref, pick);
@@ -1164,6 +1164,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
     if (!/^dz:\d+$/.test(ref) && !ref.startsWith('file:')) return send(res, 400, { detail: 'Неверная ссылка на трек' }), true;
     const pick = await listenPick(ref);
     if (!pick) return send(res, 404, { detail: ref.startsWith('file:') ? 'Файл не найден: повторите поиск' : 'Трек не нашёлся ни в одном источнике' }), true;
+    if (pick.kind === 'preview' && url.searchParams.get('preview') !== '1')
+      return send(res, 503, { detail: 'Полная версия пока недоступна. Повторите позже или выберите другой источник.' }), true;
     if (p === '/api/listen') return send(res, 200, pick), true;
     let audio = listenAudio.get(ref);
     if (!audio) listenAudio.set(ref, (audio = wav(Number(pick.duration_s) || 30, String(pick.title))));

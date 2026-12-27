@@ -12,6 +12,7 @@ import {
   hasPrev,
   moveInQueue,
   next,
+  playPreview,
   playQueueAt,
   prev,
   recommendationEvent,
@@ -33,6 +34,7 @@ export function PlayerPage() {
   const phase = useListen((s) => s.phase);
   const info = useListen((s) => s.info);
   const error = useListen((s) => s.error);
+  const previewAvailable = useListen((s) => s.previewAvailable);
   const position = useListen((s) => s.position);
   const duration = useListen((s) => s.duration);
   const shuffle = useListen((s) => s.shuffle);
@@ -151,12 +153,18 @@ export function PlayerPage() {
         />
         <div className="flex justify-between pt-1 text-xs tabular-nums text-muted">
           <span>{fmtDuration(shownPos) || '0:00'}</span>
-          <span className={cx('truncate px-2', phase === 'error' && 'text-danger')}>
+          <span className={cx('px-2', phase === 'error' ? 'text-center text-danger' : 'truncate')}>
             {phase === 'error' ? error : phase === 'resolving' && !info ? 'Ищу файл…' : waiting ? 'Загрузка…' : source}
           </span>
           <span>{fmtDuration(duration) || '–:––'}</span>
         </div>
       </div>
+
+      {phase === 'error' && previewAvailable && (
+        <div className="flex justify-center pt-3">
+          <Button small icon="play" onClick={playPreview}>Слушать превью · 30 сек</Button>
+        </div>
+      )}
 
       <div className="flex items-center justify-between px-4 pt-3">
         <IconButton

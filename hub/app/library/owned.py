@@ -17,7 +17,7 @@ from app.catalog.models import CatalogAlbum, CatalogTrack, split_ref
 from app.matching.normalize import fingerprint, normalize_artist, normalize_title
 from app.models import Album, DownloadItem, Track
 
-ACTIVE_STATUSES = ("queued", "searching", "downloading", "tagging", "importing")
+ACTIVE_STATUSES = ("queued", "awaiting_access", "searching", "downloading", "tagging", "importing")
 
 
 def star_only(query_json: dict[str, Any] | None) -> bool:

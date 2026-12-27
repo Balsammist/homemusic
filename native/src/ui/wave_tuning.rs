@@ -450,7 +450,7 @@ impl Ui {
                     let result = if requested.starts_with("local-file:") {
                         audio_sources::resolve_local(&requested)
                     } else {
-                        api.query_with_timeout("/api/listen", &[("ref", &requested)],
+                        api.query_with_timeout("/api/listen", &[("ref", &requested), ("full", "1")],
                             remaining(deadline).min(Duration::from_secs(5)))
                     };
                     let _ = send.send_blocking(result);
@@ -467,6 +467,10 @@ impl Ui {
                     continue;
                 }
                 let resolved = match result {
+                    Ok(value) if value["kind"] == "preview" => {
+                        last_error = "Для записей волны доступны только превью.".into();
+                        continue;
+                    }
                     Ok(value) => value,
                     Err(message) => { last_error = message; continue; }
                 };
@@ -478,8 +482,7 @@ impl Ui {
                     let Some(path) = resolved["stream_url"].as_str() else { return false };
                     let mut url = format!("{}{path}", ui.api.base);
                     if path.starts_with("/api/listen/stream?") {
-                        url.push_str("&compare=1");
-                        if selected.require_full_audio { url.push_str("&full=1"); }
+                        url.push_str("&compare=1&full=1");
                         if read_pref("audio_quality") == "mobile" { url.push_str("&q=mobile"); }
                     }
                     player.load(&url, &ui.api.cookie(), true, buffer)

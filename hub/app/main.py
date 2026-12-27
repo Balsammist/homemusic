@@ -39,6 +39,7 @@ async def lifespan(app: FastAPI):
     db.init_engine()
 
     from app import listen
+    from app.api.rutracker import access_loop
     from app.catalog.lyrics_language import enrichment_loop
     from app.housekeeping import scheduler_loop
     from app.jobs.downloads import playlist_adds_loop
@@ -58,6 +59,7 @@ async def lifespan(app: FastAPI):
         if n:
             log.info("re-queued %s interrupted jobs", n)
         pool.start()
+        tasks.append(asyncio.create_task(access_loop(), name="rutracker-access"))
         tasks.append(asyncio.create_task(scheduler_loop(), name="scheduler"))
         tasks.append(asyncio.create_task(scrobbles_loop(), name="scrobbles"))
         tasks.append(asyncio.create_task(schedule_loop(), name="mixes"))

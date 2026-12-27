@@ -1,0 +1,329 @@
+diff --git a/backend/internal/api/handlers/rutracker_metainfo.go b/backend/internal/api/handlers/rutracker_metainfo.go
+--- a/backend/internal/api/handlers/rutracker_metainfo.go
++++ b/backend/internal/api/handlers/rutracker_metainfo.go
+@@ -32,6 +32,9 @@
+ 	defer cancel()
+ 	creds, _, loginErr := warmCredentials(ctx, h.Creds, h.Master, uid, tracker)
+ 	if reason := rutrackerFailure(loginErr); reason != "" {
++		if retry := trackerRetryAfter(loginErr); retry != "" {
++			w.Header().Set("Retry-After", retry)
++		}
+ 		problem.Write(w, r, h.BaseURL, problem.New(http.StatusServiceUnavailable, "tracker", "Tracker unavailable", reason))
+ 		return
+ 	}
+@@ -42,6 +45,9 @@
+ 	topic := &domain.Topic{URL: "https://rutracker.org/forum/viewtopic.php?t=" + strconv.FormatUint(id, 10)}
+ 	payload, err := tracker.Download(ctx, topic, nil, creds)
+ 	if reason := rutrackerFailure(err); reason != "" {
++		if retry := trackerRetryAfter(err); retry != "" {
++			w.Header().Set("Retry-After", retry)
++		}
+ 		problem.Write(w, r, h.BaseURL, problem.New(http.StatusServiceUnavailable, "tracker", "Tracker unavailable", reason))
+ 		return
+ 	}
+@@ -60,3 +66,38 @@
+ 	}
+ 	problem.Write(w, r, h.BaseURL, problem.ErrBadGateway("invalid RuTracker metainfo"))
+ }
++
++func (h *Trackers) RutrackerSessionMetainfo(w http.ResponseWriter, r *http.Request) {
++	h.RutrackerMetainfo(w, r.WithContext(registry.StoredSessionOnly(r.Context())))
++}
++
++func (h *Trackers) RutrackerSession(w http.ResponseWriter, r *http.Request) {
++	uid, perr := currentUserID(r)
++	if perr != nil {
++		problem.Write(w, r, h.BaseURL, perr)
++		return
++	}
++	tracker := registry.GetTracker("rutracker")
++	if tracker == nil {
++		problem.Write(w, r, h.BaseURL, problem.ErrNotFound("RuTracker plugin unavailable"))
++		return
++	}
++	ctx, cancel := slowOperation(w, r, defaultSearchPerTrackerBudget)
++	defer cancel()
++	creds, failed, err := warmCredentials(registry.StoredSessionOnly(ctx), h.Creds, h.Master, uid, tracker)
++	if creds == nil {
++		reason := rutrackerFailure(err)
++		if reason == "" {
++			reason = searchErrNoCredentials
++			if failed {
++				reason = searchErrFailed
++			}
++		}
++		if retry := trackerRetryAfter(err); retry != "" {
++			w.Header().Set("Retry-After", retry)
++		}
++		problem.Write(w, r, h.BaseURL, problem.New(http.StatusServiceUnavailable, "tracker", "Tracker unavailable", reason))
++		return
++	}
++	writeJSON(w, http.StatusOK, map[string]bool{"verified": true})
++}
+diff --git a/backend/internal/api/handlers/trackers_search.go b/backend/internal/api/handlers/trackers_search.go
+--- a/backend/internal/api/handlers/trackers_search.go
++++ b/backend/internal/api/handlers/trackers_search.go
+@@ -78,6 +78,7 @@
+ 	TrackerDisplayName string `json:"tracker_display_name"`
+ 	Code               string `json:"code"`
+ 	Error              string `json:"error"`
++	RetryAfter         string `json:"retry_after,omitempty"`
+ }
+ 
+ func newSearchErrorView(ws registry.WithSearch, code string) *searchErrorView {
+@@ -203,7 +204,14 @@
+ 					}
+ 				}
+ 				metrics.TrackerSearchTotal.WithLabelValues(name, code).Inc()
+-				outcomes[i] = outcome{errView: newSearchErrorView(ws, code)}
++				view := newSearchErrorView(ws, code)
++				if registry.RequiresStoredSession(ctx) {
++					if reason := rutrackerFailure(loginErr); reason != "" {
++						view = newSearchErrorView(ws, reason)
++					}
++					view.RetryAfter = trackerRetryAfter(loginErr)
++				}
++				outcomes[i] = outcome{errView: view}
+ 			case err != nil:
+ 				// The same three-way split as above, for a searcher that fails
+ 				// outright rather than by reporting missing credentials.
+@@ -223,7 +231,9 @@
+ 				}
+ 				metrics.TrackerSearchTotal.WithLabelValues(name, "error").Inc()
+ 				log.Warn().Str("tracker", name).Err(err).Msg("tracker search failed")
+-				outcomes[i] = outcome{errView: newSearchErrorView(ws, code)}
++				view := newSearchErrorView(ws, code)
++				view.RetryAfter = trackerRetryAfter(err)
++				outcomes[i] = outcome{errView: view}
+ 			default:
+ 				metrics.TrackerSearchTotal.WithLabelValues(name, "ok").Inc()
+ 				views := make([]searchResultView, 0, len(results))
+@@ -295,3 +305,18 @@
+ 	}
+ 	return ""
+ }
++
++func trackerRetryAfter(err error) string {
++	var limit registry.TrackerRateLimit
++	if errors.As(err, &limit) {
++		return limit.RetryAfter
++	}
++	return ""
++}
++
++func (h *Trackers) RutrackerSessionSearch(w http.ResponseWriter, r *http.Request) {
++	query := r.URL.Query()
++	query.Set("trackers", "rutracker")
++	r.URL.RawQuery = query.Encode()
++	h.Search(w, r.WithContext(registry.StoredSessionOnly(r.Context())))
++}
+diff --git a/backend/internal/api/router.go b/backend/internal/api/router.go
+--- a/backend/internal/api/router.go
++++ b/backend/internal/api/router.go
+@@ -190,6 +190,9 @@
+ 			r.Get("/trackers/preview", trackersH.Preview)
+ 			r.Get("/trackers/search", trackersH.Search)
+ 			r.Get("/trackers/rutracker/metainfo/{id}", trackersH.RutrackerMetainfo)
++			r.Get("/trackers/rutracker/session", trackersH.RutrackerSession)
++			r.Get("/trackers/rutracker/session/search", trackersH.RutrackerSessionSearch)
++			r.Get("/trackers/rutracker/session/metainfo/{id}", trackersH.RutrackerSessionMetainfo)
+ 
+ 			r.Get("/topics", topicsH.List)
+ 			r.Post("/topics", topicsH.Create)
+diff --git a/backend/internal/plugins/registry/errors.go b/backend/internal/plugins/registry/errors.go
+--- a/backend/internal/plugins/registry/errors.go
++++ b/backend/internal/plugins/registry/errors.go
+@@ -1,6 +1,9 @@
+ package registry
+ 
+-import "errors"
++import (
++	"context"
++	"errors"
++)
+ 
+ // ErrNoPendingEpisodes is returned by per-episode trackers (currently
+ // LostFilm) from Download when there are no more pending episodes to
+@@ -134,3 +137,22 @@
+ 
+ // ErrTrackerRateLimited distinguishes an upstream refusal from a local cooldown.
+ var ErrTrackerRateLimited = errors.New("tracker returned HTTP 429")
++
++// StoredSessionOnly marks a caller that may verify existing credentials but
++// must stop before password login or an attempt to clear a site challenge.
++type storedSessionOnlyKey struct{}
++
++func StoredSessionOnly(ctx context.Context) context.Context {
++	return context.WithValue(ctx, storedSessionOnlyKey{}, true)
++}
++
++func RequiresStoredSession(ctx context.Context) bool {
++	enabled, _ := ctx.Value(storedSessionOnlyKey{}).(bool)
++	return enabled
++}
++
++// TrackerRateLimit carries the upstream Retry-After value with the stable error.
++type TrackerRateLimit struct{ RetryAfter string }
++
++func (e TrackerRateLimit) Error() string { return ErrTrackerRateLimited.Error() }
++func (e TrackerRateLimit) Unwrap() error { return ErrTrackerRateLimited }
+diff --git a/backend/internal/plugins/trackers/rutracker/rutracker.go b/backend/internal/plugins/trackers/rutracker/rutracker.go
+--- a/backend/internal/plugins/trackers/rutracker/rutracker.go
++++ b/backend/internal/plugins/trackers/rutracker/rutracker.go
+@@ -262,6 +262,9 @@
+ 			return err
+ 		}
+ 	}
++	if registry.RequiresStoredSession(ctx) {
++		return registry.ErrSessionExpired
++	}
+ 	_, err := retryOnChallenge(p, func() (struct{}, error) {
+ 		return struct{}{}, p.loginOnce(ctx, creds)
+ 	})
+@@ -514,6 +517,8 @@
+ 			// login/error page that dl.php returns on a dead session.
+ 			torrent, ferr := p.fetchBytes(ctx, topic, creds, dlURL)
+ 			switch {
++			case ferr != nil && registry.RequiresStoredSession(ctx):
++				return nil, ferr
+ 			case ferr != nil:
+ 				// Fail-open: a degraded magnet still beats a hard failure,
+ 				// but log it — the operator-visible symptom of a dead
+@@ -597,6 +602,9 @@
+ 
+ // fetchBytes GETs target, re-minting once if the clearance turns out to be dead.
+ func (p *plugin) fetchBytes(ctx context.Context, _ *domain.Topic, creds *domain.TrackerCredential, target string) ([]byte, error) {
++	if registry.RequiresStoredSession(ctx) {
++		return p.fetchOnce(ctx, creds, target)
++	}
+ 	return retryOnChallenge(p, func() ([]byte, error) {
+ 		return p.fetchOnce(ctx, creds, target)
+ 	})
+@@ -620,7 +628,11 @@
+ 	}
+ 
+ 	sess := p.session(creds)
+-	clearance, clearErr := p.applyClearance(ctx, sess, u)
++	var clearance registry.Clearance
++	var clearErr error
++	if !registry.RequiresStoredSession(ctx) {
++		clearance, clearErr = p.applyClearance(ctx, sess, u)
++	}
+ 
+ 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+ 	if err != nil {
+@@ -634,10 +646,13 @@
+ 	}
+ 	defer resp.Body.Close()
+ 	if cfclearance.IsChallenge(resp) {
++		if registry.RequiresStoredSession(ctx) {
++			return nil, registry.ErrCloudflareChallenge
++		}
+ 		return nil, fmt.Errorf("rutracker GET %s: %w", target, cfclearance.Cause(clearErr))
+ 	}
+ 	if resp.StatusCode == http.StatusTooManyRequests {
+-		return nil, registry.ErrTrackerRateLimited
++		return nil, registry.TrackerRateLimit{RetryAfter: resp.Header.Get("Retry-After")}
+ 	}
+ 	if resp.StatusCode != 200 {
+ 		return nil, fmt.Errorf("rutracker GET %s -> %d", target, resp.StatusCode)
+diff --git a/backend/internal/plugins/trackers/rutracker/session_outage_test.go b/backend/internal/plugins/trackers/rutracker/session_outage_test.go
+--- a/backend/internal/plugins/trackers/rutracker/session_outage_test.go
++++ b/backend/internal/plugins/trackers/rutracker/session_outage_test.go
+@@ -54,3 +54,49 @@
+ 		})
+ 	}
+ }
++
++func TestSessionOnlyStopsOnChallengeAndHonorsRateLimit(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		status int
++		want   error
++	}{
++		{"expired", http.StatusOK, registry.ErrSessionExpired},
++		{"challenge", http.StatusForbidden, registry.ErrCloudflareChallenge},
++		{"rate_limited", http.StatusTooManyRequests, registry.ErrTrackerRateLimited},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var requests atomic.Int32
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				requests.Add(1)
++				if r.Method != http.MethodGet {
++					t.Error("stored-session check submitted credentials")
++				}
++				if tc.status == http.StatusForbidden {
++					w.Header().Set("cf-mitigated", "challenge")
++				}
++				if tc.status == http.StatusTooManyRequests {
++					w.Header().Set("Retry-After", "90")
++				}
++				w.WriteHeader(tc.status)
++			}))
++			defer srv.Close()
++			credentials := &domain.TrackerCredential{UserID: uuid.New(), Username: "fixture",
++				SecretEnc: []byte("fixture password"), SessionEnc: []byte("{}")}
++			ctx := registry.StoredSessionOnly(context.Background())
++			err := pluginFor(t, srv).Login(ctx, credentials)
++			if !errors.Is(err, tc.want) {
++				t.Fatalf("session check error = %v, want %v", err, tc.want)
++			}
++			if tc.status == http.StatusTooManyRequests {
++				var limit registry.TrackerRateLimit
++				if !errors.As(err, &limit) || limit.RetryAfter != "90" {
++					t.Fatalf("Retry-After missing: %v", err)
++				}
++			}
++			if requests.Load() != 1 {
++				t.Fatalf("got %d requests, want one", requests.Load())
++			}
++		})
++	}
++}
+diff --git a/backend/internal/trackercreds/session.go b/backend/internal/trackercreds/session.go
+--- a/backend/internal/trackercreds/session.go
++++ b/backend/internal/trackercreds/session.go
+@@ -130,9 +130,17 @@
+ 		return slot.last.err
+ 	}
+ 	if slot.owner == fp {
+-		if live, err := wc.Verify(ctx, creds); err == nil && live {
++		live, err := wc.Verify(ctx, creds)
++		if err == nil && live {
+ 			slot.settle(ctx, fp, nil)
+ 			return nil
++		}
++		if registry.RequiresStoredSession(ctx) {
++			if err == nil {
++				err = registry.ErrSessionExpired
++			}
++			slot.settle(ctx, fp, err)
++			return err
+ 		}
+ 	}
+ 	err := wc.Login(ctx, creds)
+diff --git a/backend/internal/trackercreds/warm.go b/backend/internal/trackercreds/warm.go
+--- a/backend/internal/trackercreds/warm.go
++++ b/backend/internal/trackercreds/warm.go
+@@ -63,11 +63,16 @@
+ 	}
+ 	// Decrypt secret + session like the credentials handler's Test does —
+ 	// session-cookie trackers validate the session blob, not the password.
+-	plain, err := master.Decrypt(stored.SecretEnc, stored.SecretNonce)
+-	if err != nil {
+-		log.Warn().Str("tracker", t.Name()).Err(err).
+-			Msg("tracker credential decrypt failed; continuing anonymously")
+-		return nil, true, err
++	var plain []byte
++	if !registry.RequiresStoredSession(ctx) {
++		plain, err = master.Decrypt(stored.SecretEnc, stored.SecretNonce)
++		if err != nil {
++			log.Warn().Str("tracker", t.Name()).Err(err).
++				Msg("tracker credential decrypt failed; continuing anonymously")
++			return nil, true, err
++		}
++	} else if stored.SessionExpiredAt != nil || len(stored.SessionEnc) == 0 {
++		return nil, true, registry.ErrSessionExpired
+ 	}
+ 	transient := &domain.TrackerCredential{
+ 		ID:          stored.ID,

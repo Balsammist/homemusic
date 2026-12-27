@@ -73,9 +73,16 @@ pub(super) fn lookup(
     mut on_improved: impl FnMut(&Match),
 ) -> Result<Match, String> {
     let prefer_words = prefs["lyrics_prefer_words"].as_bool().unwrap_or(true);
-    let order = provider_order(prefs);
+    let mut order = provider_order(prefs);
     if order.is_empty() {
         return Err("Включите хотя бы один источник текста в настройках.".into());
+    }
+    // SimpMusic cannot search by artist/title. A skipped adapter is not a successful lookup.
+    if youtube_id(track).is_none() {
+        order.retain(|&provider| provider != 3);
+        if order.is_empty() {
+            return Err("Для SimpMusic нужен идентификатор YouTube. Включите другой источник текста.".into());
+        }
     }
     let mut best = None;
     let mut succeeded = false;
@@ -204,8 +211,11 @@ pub(super) fn lookup_one(agent: &ureq::Agent, track: &Track, provider: usize) ->
     if crate::config::test() {
         return Err(format!("{name}: внешний поиск отключён для изолированной проверки."));
     }
+    if provider == 3 && youtube_id(track).is_none() {
+        return Err("Для SimpMusic нужен идентификатор YouTube. Выберите другой источник текста.".into());
+    }
     from_provider(agent, track, provider)
-        .map_err(|_| format!("{name}: не удалось загрузить текст."))?
+        .map_err(|_| format!("{name}: источник недоступен. Проверьте подключение и прокси."))?
         .ok_or_else(|| format!("{name}: текст для этой записи не найден."))
 }
 
@@ -535,6 +545,9 @@ fn body(request: ureq::RequestBuilder<ureq::typestate::WithoutBody>) -> Result<O
         Err(ureq::Error::StatusCode(404 | 204)) => return Ok(None),
         Err(_) => return Err(()),
     };
+    if response.status().as_u16() == 204 {
+        return Ok(None);
+    }
     response
         .body_mut()
         .with_config()
@@ -660,6 +673,16 @@ fn timestamp(value: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_youtube_provider_is_not_an_empty_response() {
+        let mut prefs = serde_json::json!({});
+        for (i, (_, _, key)) in PROVIDERS.iter().enumerate() {
+            prefs[*key] = Value::Bool(i == 3);
+        }
+        let result = lookup(&ureq::Agent::new_with_defaults(), &Track::default(), &prefs, |_| {});
+        assert!(matches!(result, Err(message) if message.contains("YouTube")));
+    }
 
     #[test]
     fn enhanced_lrc_retains_utf8_ranges_and_absolute_word_intervals() {

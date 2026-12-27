@@ -8,6 +8,10 @@ plugins="$(dirname -- "$native_dir")/cache/gstreamer/plugins"
 if [[ -d "$plugins" && ":${GST_PLUGIN_PATH_1_0:-}:" != *":$plugins:"* ]]; then
     export GST_PLUGIN_PATH_1_0="$plugins${GST_PLUGIN_PATH_1_0:+:$GST_PLUGIN_PATH_1_0}"
 fi
+# The software renderer needs no GPU contexts. Avoid loading multiple drivers on X11.
+if [[ "${GSK_RENDERER:-}" == cairo ]]; then
+    export GDK_DISABLE="${GDK_DISABLE:+$GDK_DISABLE,}gl,egl,glx,vulkan"
+fi
 binary="${CARGO_TARGET_DIR:-$native_dir/target}/release/homemusic-native"
 if [[ ! -x "$binary" ]]; then
     printf 'Build first: cargo build --release --locked --manifest-path "%s/Cargo.toml"\n' "$native_dir" >&2

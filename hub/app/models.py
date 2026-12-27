@@ -216,7 +216,7 @@ class DownloadBatch(Base):
 
 
 ITEM_STATUSES = (
-    "queued", "searching", "downloading", "tagging", "importing", "done", "failed", "needs_review", "cancelled",
+    "queued", "awaiting_access", "searching", "downloading", "tagging", "importing", "done", "failed", "needs_review", "cancelled",
 )
 
 

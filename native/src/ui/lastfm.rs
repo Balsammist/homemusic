@@ -68,6 +68,26 @@ pub(super) fn key() -> Option<String> {
         .find(|key| !key.is_empty())
 }
 
+/// Public artist metadata is authenticated only to our Hub. It verifies two recordings
+/// against the catalog or library before returning any page content.
+pub(super) fn public_artist(api: &crate::api::Api, track: &crate::api::Track) -> Result<Entry, Failure> {
+    let mut params = vec![("artist", track.artist.as_str())];
+    if let Some(reference) = track.artist_ref.as_deref().filter(|r| r.starts_with("dz:")) {
+        params.push(("artist_ref", reference));
+    }
+    let value = api.query_with_timeout("/api/catalog/lastfm-artist", &params, Duration::from_secs(6))
+        .map_err(|_| Failure::Unavailable)?;
+    parse_public_artist(&value, &track.artist)
+}
+
+fn parse_public_artist(value: &Value, artist: &str) -> Result<Entry, Failure> {
+    match value["status"].as_str() {
+        Some("ok") => parse_response(value, "artist", artist, artist),
+        Some("mismatch") => Err(Failure::IdentityMismatch),
+        _ => Err(Failure::Unavailable),
+    }
+}
+
 pub(super) fn lookup(
     agent: &ureq::Agent,
     key: &str,
@@ -157,7 +177,7 @@ fn parse(value: &Value, entity: &str, name: &str, artist: &str) -> Option<Entry>
         stats,
         duration_s: (entity == "track").then(|| count(&value["duration"])).flatten()
             .filter(|ms| *ms > 0).map(|ms| ms as f64 / 1000.),
-        tags: value["toptags"]["tag"].as_array().into_iter().flatten()
+        tags: value[if entity == "artist" { "tags" } else { "toptags" }]["tag"].as_array().into_iter().flatten()
             .filter_map(|tag| tag["name"].as_str()).take(6).map(str::to_owned).collect(),
         published: value["wiki"]["published"].as_str().filter(|date| !date.trim().is_empty())
             .map(str::to_owned),
@@ -265,6 +285,24 @@ mod tests {
         }});
         assert!(parse_response(&artist_without_bio, "artist", "Kate Bush", "Kate Bush")
             .is_ok_and(|entry| entry.summary.is_none()));
+    }
+
+    #[test]
+    fn public_artist_requires_a_verified_matching_name_and_keeps_artist_tags() {
+        use super::{Failure, parse_public_artist};
+        use serde_json::json;
+
+        let page = json!({"status": "ok", "artist": {
+            "name": "Test Band", "url": "https://www.last.fm/music/Test+Band",
+            "bio": {"summary": "Описание группы"}, "stats": {"listeners": 55, "playcount": 125},
+            "tags": {"tag": [{"name": "rock"}]}
+        }});
+        let entry = parse_public_artist(&page, "Test Band").unwrap();
+        assert_eq!(entry.stats.unwrap().listeners, Some(55));
+        assert_eq!(entry.tags, ["rock"]);
+        assert!(matches!(parse_public_artist(&page, "Other"), Err(Failure::IdentityMismatch)));
+        assert!(matches!(parse_public_artist(&json!({"status": "mismatch"}), "Test Band"), Err(Failure::IdentityMismatch)));
+        assert!(matches!(parse_public_artist(&json!({"status": "unavailable"}), "Test Band"), Err(Failure::Unavailable)));
     }
 
     #[test]

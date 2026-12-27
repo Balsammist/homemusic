@@ -110,8 +110,15 @@ def item_ref(item: DownloadItem) -> str | None:
     return file_ref(c["provider"], c["provider_id"]) if c else None
 
 
-async def update_item(item_id: int, **fields: Any) -> DownloadItem | None:
+async def update_item(item_id: int, *, preserve_cancelled: bool = False, **fields: Any) -> DownloadItem | None:
     async with session_scope() as s:
+        if preserve_cancelled:
+            # Serialize the state transition with cancellation before reading current item data.
+            locked = await s.execute(update(DownloadItem).where(
+                DownloadItem.id == item_id, DownloadItem.status != "cancelled",
+            ).values(updated_at=DownloadItem.updated_at))
+            if not locked.rowcount:
+                return None
         item = await s.get(DownloadItem, item_id)
         if item is None:
             return None
@@ -510,7 +517,9 @@ async def try_candidates(item_id: int, user_id: int, q: TrackQuery, meta: dict[s
 
 async def import_downloaded(item_id: int, user_id: int, q: TrackQuery, meta: dict[str, Any], cand: Candidate,
                             path: Path, check: Any, force: bool, *, warning: str | None = None) -> None:
-    await update_item(item_id, status="tagging", progress=1)
+    preserve_cancelled = cand.provider == "rutracker"
+    if not await update_item(item_id, status="tagging", progress=1, preserve_cancelled=preserve_cancelled):
+        return
     cover = await fetch_cover(meta.get("cover_url") or cand.cover_url)
     release_date = _parse_date(meta.get("release_date"))
     single = not meta.get("album")
@@ -544,10 +553,14 @@ async def import_downloaded(item_id: int, user_id: int, q: TrackQuery, meta: dic
         added_by=user_id,
         force=force,
     )
-    await update_item(item_id, status="importing")
+    if not await update_item(item_id, status="importing", preserve_cancelled=preserve_cancelled):
+        return
     async with session_scope() as s:
         track = await import_file(s, path, spec)
         track_id = track.id
+        if preserve_cancelled:
+            await s.execute(update(DownloadItem).where(DownloadItem.id == item_id)
+                            .values(track_id=track_id, warnings=spec.warnings, error=None))
     await update_item(item_id, track_id=track_id, warnings=spec.warnings, error=None)
     bus.publish(user_id, "library", {"kind": "imported", "track_id": track_id})
     if meta.get("track_ref"):

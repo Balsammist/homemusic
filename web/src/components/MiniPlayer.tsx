@@ -1,13 +1,13 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { fmtDuration, providerLabel } from '../lib/format';
-import { downloadRef, hasNext, hasPrev, next, prev, seek, setVolume, stopListening, toggle, useListen } from '../lib/listen';
+import { downloadRef, hasNext, hasPrev, next, playPreview, prev, seek, setVolume, stopListening, toggle, useListen } from '../lib/listen';
 import { STANDALONE } from '../lib/embedded';
 import { addRec, hideRec } from '../lib/smartShuffle';
 import { Link, enc } from '../lib/router';
 import { Icon } from './Icon';
 import { LikeButton } from './LikeButton';
 import { TrackMenuButton } from './TrackMenu';
-import { Cover, IconButton, Spinner, cx } from './ui';
+import { Button, Cover, IconButton, Spinner, cx } from './ui';
 
 /** Listening to a catalog track before downloading it: sits above the tab bar (inside the app: at the bottom of
  * the Hub page, which the app keeps above its own player). Publishes its height as `--player-h`.
@@ -19,6 +19,7 @@ export function MiniPlayer() {
   const phase = useListen((s) => s.phase);
   const info = useListen((s) => s.info);
   const error = useListen((s) => s.error);
+  const previewAvailable = useListen((s) => s.previewAvailable);
   const position = useListen((s) => s.position);
   const duration = useListen((s) => s.duration);
   const volume = useListen((s) => s.volume);
@@ -52,7 +53,7 @@ export function MiniPlayer() {
   const owned = info?.kind === 'library';
   const status =
     phase === 'error'
-      ? error
+      ? previewAvailable ? null : error
       : phase === 'resolving' && !info
         ? 'Ищу файл…'
         : waiting
@@ -81,7 +82,6 @@ export function MiniPlayer() {
           <div className={cx('text-[13px] leading-tight', phase === 'error' ? 'line-clamp-2 text-danger' : 'truncate text-muted')}>{status}</div>
         ) : (
           <div className="flex items-center gap-1.5 text-[13px] leading-tight text-muted">
-            {/* the preview is all there is: no source has the full track */}
             {onWave && (
               <span title="Моя волна" className="shrink-0 text-accent">
                 <Icon name="wave" size={14} />
@@ -152,6 +152,12 @@ export function MiniPlayer() {
           )}
           <IconButton icon="x" label="Закрыть плеер" onClick={stopListening} size={18} className="w-9 text-muted" />
         </div>
+        {phase === 'error' && previewAvailable && (
+          <div className="flex flex-col items-center gap-2 px-4 py-1 text-center">
+            <span className="text-xs text-danger" role="status">{error}</span>
+            <Button small icon="play" onClick={playPreview}>Слушать превью · 30 сек</Button>
+          </div>
+        )}
         {track.rec && (
           <div className="flex items-center gap-1 border-t border-line/60 py-0.5 pl-3 pr-1" role="group" aria-label="Рекомендация">
             <Icon name="sparkle" size={14} className="shrink-0 text-accent" />

@@ -5,11 +5,14 @@ import hashlib
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+from itertools import chain
 
 from app.catalog.models import split_ref
 from app.mixes import build, embedder, genres, personal_select, vocal
 from app.mixes.taste import TasteTrack, artist_key
 from app.services import svc
+
+DIRECTION_BUDGET_S = 29
 
 
 def group_tracks(profile, *, day_key=None, supermix=True):
@@ -116,6 +119,55 @@ def recurring_series(directions: list[Direction], previous: dict[str, dict]) -> 
     return assigned
 
 
+async def direction_candidates(catalog, artist_id, slots):
+    """Use a bounded mix of top tracks and artist radio within one direction.
+
+    Thirteen top lists alone can supply only 26 tracks at the default artist cap.
+    Spend four of the same thirteen requests on broader radio recommendations.
+    Keep completed batches if a slow peer consumes the remaining time.
+    """
+    batches = {}
+
+    async def fetch(key, radio):
+        try:
+            async with slots:
+                if radio:
+                    rows = await catalog.get_artist_radio(key)
+                else:
+                    rows = await catalog.get_artist_top(key, limit=4)
+        except Exception:
+            return
+        batches[key, radio] = rows
+
+    async def related_ids():
+        try:
+            async with slots:
+                related = await catalog.get_artist_related(artist_id)
+        except Exception:
+            return []
+        return [a.id for a in related if a.id != artist_id]
+
+    ids = [artist_id]
+    try:
+        async with asyncio.timeout(DIRECTION_BUDGET_S), asyncio.TaskGroup() as tasks:
+            tasks.create_task(fetch(artist_id, True))
+            tasks.create_task(fetch(artist_id, False))
+            ids.extend(dict.fromkeys(await related_ids()))
+            for key in ids[1:4]:
+                tasks.create_task(fetch(key, True))
+            for key in ids[1:9]:
+                tasks.create_task(fetch(key, False))
+    except TimeoutError:
+        pass
+    # Stable ordering even when provider responses finish out of order.
+    ordered = [batches[key, radio] for key in ids for radio in (False, True) if (key, radio) in batches]
+    unique = {}
+    for track in build._interleave(ordered):
+        if track.ref and track.artist and track.title:
+            unique.setdefault(track.ref, track)
+    return list(unique.values())
+
+
 async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | None = None
                      ) -> tuple[str, list[Direction]]:
     from sqlalchemy import select
@@ -181,19 +233,7 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
             artist = await build.artist_by_name(member.artist)
         if not artist or svc.deezer is None:
             return []
-        async with related_slots:
-            related = await svc.deezer.get_artist_related(split_ref(artist)[1])
-
-        async def top(artist_id):
-            async with related_slots:
-                try:
-                    return await svc.deezer.get_artist_top(artist_id, limit=4)
-                except Exception:
-                    return []
-
-        tracks = await asyncio.gather(*(top(artist_id) for artist_id in
-                                        dict.fromkeys([split_ref(artist)[1], *(a.id for a in related[:12])])))
-        return [track for batch in tracks for track in batch]
+        return await direction_candidates(svc.deezer, split_ref(artist)[1], related_slots)
 
     for index, group in enumerate(groups):
         sources[f"direction_{index}"] = lambda member=group["members"][0]: direction_radio(member)
@@ -248,7 +288,12 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
             kept.append(candidate)
     kept.sort(key=lambda c: (-c.score, c.track.ref))
     supplements = [c for c in kept if c.track.ref not in primary_refs]
-    kept = [c for c in kept if c.track.ref in primary_refs][:600]
+    primary = [c for c in kept if c.track.ref in primary_refs]
+    kept = primary[:600]
+    # A common score cutoff can starve small directions. Keep their own radio
+    # results available without increasing the embedding or supermix budget.
+    reserve = [c for c in primary[600:] if any(g.startswith("direction_") for g in c.gens)]
+    all_candidates = [*kept, *reserve, *supplements]
 
     vectors = {}
     if profile.geometry is not None and embedder.configured():
@@ -257,7 +302,7 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
                 vectors = (await client.vectors_v2([c.key for c in kept], profile.geometry)).vectors
         except embedder.EmbedderDown:
             pass
-    refs = set().union(*(personal_select.refs(c) for c in [*kept, *supplements]))
+    refs = set().union(*(personal_select.refs(c) for c in all_candidates))
     occupied = refresh.occupied if refresh else []
     occupied_refs = set().union(*(personal_select.refs(c) for c in occupied))
     async with session_scope() as s:
@@ -268,7 +313,7 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
             rows = await s.execute(select(Track.nd_song_id, Track.album, Track.album_artist, Track.isrc).where(
                 Track.nd_song_id.in_(local_ids[offset:offset + 500])).order_by(Track.id))
             local_metadata.update((song, (album, artist, isrc)) for song, album, artist, isrc in rows)
-    for candidate in [*kept, *supplements, *occupied]:
+    for candidate in [*all_candidates, *occupied]:
         song_id = candidate.nd_song_id or (candidate.track.id if candidate.track.source == "nd" else None)
         if song_id:
             candidate.nd_song_id = song_id
@@ -302,14 +347,15 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
         langs = Counter(code for t in group["members"] if (code := language(hydrated[t.key].ref, t.nd_song_id)))
         preferred = langs.most_common(1)[0][0] if langs and max(langs.values()) * 2 > sum(langs.values()) else None
         ranked = []
-        for c in kept:
+        direction = f"direction_{index}"
+        for c in chain(kept, (pick for pick in reserve if direction in pick.gens)):
             if own_direction.get(c.track.ref, index) != index:
                 continue
             measured = similarities.get(c.key, {})
             sim = measured.get(group["id"], 0)
             best_match = sim >= .35 and sim >= max(measured.values(), default=0) - .08
             member = c.track.ref in members
-            related = f"direction_{index}" in c.gens
+            related = direction in c.gens
             if not (member or related or c.artist in artists or best_match):
                 continue
             evidence = language(c.track.ref, c.nd_song_id)

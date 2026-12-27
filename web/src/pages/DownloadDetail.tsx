@@ -73,7 +73,7 @@ export function DownloadDetailPage({ id }: { id: number }) {
           <div className="text-sm text-muted">
             {[item.artist, item.album].filter(Boolean).join(' · ')}
           </div>
-          {item.error && <Notice kind="error">{item.error}</Notice>}
+          {item.error && (item.status === 'awaiting_access' ? <Notice>{item.error}</Notice> : <Notice kind="error">{item.error}</Notice>)}
           {(item.warnings ?? []).map((w, i) => (
             <Notice key={i}>{warningText(w)}</Notice>
           ))}
@@ -84,12 +84,12 @@ export function DownloadDetailPage({ id }: { id: number }) {
             <Notice kind="info">Загрузка по ♥: песня попадёт в «Понравившиеся», когда файл скачается.</Notice>
           )}
           <div className="flex flex-wrap gap-2 pt-1">
-            {active ? (
+            {active && (item.provider !== 'rutracker' || item.status !== 'importing') ? (
               <Button small variant="danger" icon="x" busy={busy === 'cancel'} onClick={() => run('cancel', () => api.cancel(item.id))}>
                 Отменить
               </Button>
             ) : (
-              item.status !== 'done' && (
+              !active && item.status !== 'done' && (
                 <Button small icon="refresh" busy={busy === 'retry'} onClick={() => run('retry', () => api.retry(item.id))}>
                   Повторить поиск
                 </Button>

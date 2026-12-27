@@ -39,7 +39,11 @@ In HomeMusic, open **Settings → Downloads → RuTracker** as an administrator.
 with the RuTracker login and password and enter the code if the tracker asks for one.
 Marauder stores the resulting account and uses it for the server's searches and downloads.
 Choose **Refresh login** when the saved RuTracker session is no longer accepted.
-Choose **Disconnect account** before switching to another RuTracker account.
+Use **Check access** to diagnose the connection. With no active account, the Hub checks
+the login page anonymously. A Cloudflare challenge at this step says nothing about the
+password. With a connected account, the check tests the saved session and transfer route.
+**Delete login…** asks for confirmation and removes the shared login for all users of
+this Hub. Keep the saved login during a network outage or site challenge.
 
 The BitTorrent transfer still uses the configured direct IPv4 interface
 (`HOMEMUSIC_TORRENT_INTERFACE`). Signing in checks the RuTracker account. The worker

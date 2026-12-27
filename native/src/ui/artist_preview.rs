@@ -127,7 +127,7 @@ impl ArtistCard {
             {
                 return;
             }
-            let preview = details::artist_preview(&data, needs_image);
+            let preview = details::artist_preview(&api, &data, needs_image);
             let image = if needs_image {
                 preview.as_ref().and_then(|preview| preview.image.as_deref())
                     .and_then(|url| decode_artwork(&api, url, 384).ok())

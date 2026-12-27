@@ -20,6 +20,14 @@ pub(super) struct QueuePresentation {
     source: Option<String>,
 }
 
+fn queue_track(item: &glib::WeakRef<gtk::ListItem>) -> Option<Track> {
+    let object = item.upgrade()?.item().and_downcast::<glib::BoxedAnyObject>()?;
+    match &*object.borrow::<QueueRow>() {
+        QueueRow::Track(_, track) => Some(track.clone()),
+        QueueRow::LoadMore => None,
+    }
+}
+
 fn history_track(item: &glib::WeakRef<gtk::ListItem>) -> Option<Track> {
     let object = item.upgrade()?.item().and_downcast::<glib::BoxedAnyObject>()?;
     let track = object.borrow::<Track>().clone();
@@ -482,22 +490,13 @@ impl Ui {
             let title = label("", "track-title");
             title.set_ellipsize(gtk::pango::EllipsizeMode::End);
             title.set_widget_name("queue-track-title");
-            title.set_can_target(false);
+            let weak = item.downgrade();
+            u.link_track_title(&title, move || queue_track(&weak));
             let artist = label("", "small muted");
             artist.set_widget_name("queue-track-artist");
             artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
             let weak = item.downgrade();
-            u.link_track_field(&artist, move || {
-                let object = weak
-                    .upgrade()?
-                    .item()?
-                    .downcast::<glib::BoxedAnyObject>()
-                    .ok()?;
-                match &*object.borrow::<QueueRow>() {
-                    QueueRow::Track(_, track) => Some(track.clone()),
-                    QueueRow::LoadMore => None,
-                }
-            }, true);
+            u.link_track_field(&artist, move || queue_track(&weak), true);
             texts.append(&title);
             texts.append(&artist);
             row.append(&texts);
@@ -650,11 +649,9 @@ impl Ui {
             let artist = child(&texts, 1).downcast::<gtk::Label>().unwrap();
             artist.set_text(&track.artist);
             artist.set_visible(!track.artist.is_empty());
-            u.load_cover("", &picture);
-            let cover = track.cover();
-            if !cover.is_empty() {
-                u.defer_cover(&cover, &picture);
-            }
+            // Rebinding a moved row must not show a blank frame before the next viewport flush.
+            // Use the in-memory texture synchronously, deferring only actual misses.
+            u.bind_queue_cover(&track.cover(), &picture);
         });
         let list = gtk::ListView::new(Some(selection), Some(factory));
         list.add_css_class("queue-list");

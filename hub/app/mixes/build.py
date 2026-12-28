@@ -49,6 +49,7 @@ GENERATOR_TITLES = {
     "yandex_similar": "Незнакомое: похожие Яндекса", "similar_artists": "Незнакомое: похожие исполнители",
     "new_releases": "Новинки", "yandex_wave": "Моя волна Яндекса",
     "listenbrainz": "Похожие исполнители по ListenBrainz",
+    "mood_library": "Настроение в библиотеке",
     "mood_playlist": "Плейлисты по настроению",
 }
 BANNED_VERSIONS = {"karaoke", "instrumental", "cover", "slowed", "sped up", "8d", "bass boosted", "remix", "live"}
@@ -76,6 +77,7 @@ class Cand:
     # analytics of a mix's song (INSIGHTS.md 6.6), set by `build`: the parts of its score, what the profile knew of it
     parts: dict[str, Any] | None = None
     known: dict[str, Any] | None = None
+    mood_evidence: dict[str, Any] | None = None
 
     @property
     def key(self) -> str:
@@ -92,7 +94,7 @@ class Cand:
         return max(self.gens, key=lambda g: w.get(g, 0.5) / math.log2(self.gens[g] + 2))
 
     def features(self) -> dict[str, Any]:
-        return {"track": self.track.model_dump(mode="json"), "generators": self.gens, "sim": self.sim,
+        return {"track": self.track.model_dump(mode="json"), "mood_evidence": self.mood_evidence, "generators": self.gens, "sim": self.sim,
                 "rank": self.track.rank, "familiar": self.familiar, "score_parts": self.parts, "profile": self.known}
 
 

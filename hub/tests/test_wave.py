@@ -864,6 +864,8 @@ async def test_personal_worker_publishes_stable_snapshots_with_local_identity(en
                              artist=f"Catalog artist {index}", album_title=f"Catalog album {index}", duration_s=200)
                 for index in range(90)]
 
+    p.artists.update({artist_key(f"Catalog artist {i}"): 1. for i in (0, 1)})
+
     async def evidence(refs):
         return {ref: {"ambient"} for ref in refs & {"hm:0", "hm:1"}}
 

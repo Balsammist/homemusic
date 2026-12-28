@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from itertools import chain
 
 from app.catalog.models import split_ref
-from app.mixes import build, embedder, genres, personal_select, vocal
+from app.mixes import build, embedder, genres, moods, personal_select, vocal
 from app.mixes.taste import TasteTrack, artist_key
 from app.services import svc
 
@@ -261,11 +261,12 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
             candidates.setdefault(c.track.ref, c)
     # Keep supplemental picks out of the main ranking and its 600-track budget.
     primary_refs = set(candidates)
-    themes = defaultdict(set)
+    if requested in (None, "mood"):
+        for track in await moods.library_candidates():
+            candidates.setdefault(track.ref, build.Cand(track, {"mood_library": 0}))
     for result in results:
         if result.name.startswith("mood_"):
             for pos, track in enumerate(result.tracks):
-                themes[track.ref].add(result.name.removeprefix("mood_"))
                 candidates.setdefault(track.ref, build.Cand(track, {"mood_playlist": pos}))
     await build.link_library(candidates)
     anchor_refs = {t.ref for t in hydrated.values()} | prior_refs
@@ -294,7 +295,8 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
     # A common score cutoff can starve small directions. Keep their own radio
     # results available without increasing the embedding or supermix budget.
     reserve = [c for c in primary[600:] if any(g.startswith("direction_") for g in c.gens)]
-    all_candidates = [*kept, *reserve, *supplements]
+    # Mood admission must also see rare matches below the general ranking cutoff.
+    all_candidates = [*primary, *supplements] if requested in (None, "mood") else [*kept, *reserve]
 
     vectors = {}
     if profile.geometry is not None and embedder.configured():
@@ -324,7 +326,7 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
                                                         "album_artist": track.album_artist or artist,
                                                         "isrc": track.isrc or isrc})
     labels = await vocal.observations(user.id, refs)
-    tagged = await genres.evidence(refs)
+    tagged = await genres.evidence(refs) if requested in (None, "mood") else {}
 
     def language(ref, nd_song_id=None):
         label = labels.get(ref) or labels.get(f"nd:{nd_song_id}") or vocal.UNKNOWN
@@ -376,21 +378,34 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
         }, ranked, size, mode, preferred_artists, required_lead=refresh is not None))
 
     if requested in (None, "mood"):
+        assessments = await moods.resolve(all_candidates, tagged, verified)
+        if facets and embedder.configured():
+            missing = [c.key for c in all_candidates if c.key not in vectors and
+                       (assessments[c.track.ref].energy or assessments[c.track.ref].tone)]
+            if missing:
+                try:
+                    async with embedder.EmbedderClient() as client:
+                        extra = (await client.vectors_v2(missing[:300], profile.geometry)).vectors
+                    for key, vector in extra.items():
+                        similarities[key] = {facet: build._cos(center, vector) for facet, center in facets.items()}
+                    vectors.update(extra)
+                except embedder.EmbedderDown:
+                    pass
         for mood, title in genres.MOOD_TITLES.items():
             if refresh and refresh.anchors["mood"] != mood:
                 continue
-            desired = genres.MOOD_GENRES[mood]
-            opposing = genres.MOOD_GENRES[genres.MOOD_OPPOSITES[mood]]
             ranked = []
-            for candidate in [*kept, *supplements]:
-                evidence = genres.expand(set().union(*(tagged.get(ref, set()) for ref in personal_select.refs(candidate))))
-                matches = themes.get(candidate.track.ref, set())
-                if evidence & opposing or genres.MOOD_OPPOSITES[mood] in matches:
+            for candidate in all_candidates:
+                result = assessments[candidate.track.ref]
+                if not result.accepts(mood):
                     continue
-                if evidence & desired or mood in matches:
-                    affinity = min(1., max(0., profile.artists.get(candidate.artist, 0)))
-                    bonus = affinity + float(bool(evidence & desired))
-                    ranked.append(replace(candidate, score=candidate.score + bonus))
+                similarity = max(similarities.get(candidate.key, {}).values(), default=0.)
+                reason, bonus = moods.affinity(candidate, profile, similarity)
+                if not reason:
+                    continue
+                evidence = dict(result.details(), affinity=reason, bonus=bonus)
+                ranked.append(replace(candidate, score=candidate.score + bonus, mood_evidence=evidence,
+                                      parts=build.score_parts(candidate, cfg.weights, profile)))
             drafts.append(personal_select.Draft(title, {"tracks": [], "artists": [], "mood": mood},
                                                ranked, min(size, 30), mode))
     if requested in (None, "supermix"):

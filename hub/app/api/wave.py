@@ -128,13 +128,15 @@ async def track_outs(s: AsyncSession, cands: list, user_id: int,
 async def wave_out(s: AsyncSession, b: wave.Batch, user_id: int) -> WaveOut:
     tracks = await track_outs(s, b.tracks, user_id, b.language_observations,
                               strict_language=b.language_policy is not None and b.language_policy.mode == "strict",
-                              lock_genre=b.strict_genre)
+                              lock_genre=b.strict_genre or bool(b.mood))
     offer_id = f"{b.session_id}:{b.buffer_revision}"
     for track in tracks:
         features = b.features.get(track.ref, {})
         reasons = [track.generator_title]
         if features.get("language_match") == 1 and track.generator != wave.LANGUAGE_LIBRARY:
             reasons.append("Подходит по языку вокала")
+        if b.mood:
+            reasons.append("Подходит по настроению")
         if features.get("genre_match") == 1:
             reasons.append("Подходит по выбранному жанру")
         if (features.get("session_similarity") or 0.) > 0.35:
@@ -152,7 +154,7 @@ async def wave_out(s: AsyncSession, b: wave.Batch, user_id: int) -> WaveOut:
                 await offers.execute(text("BEGIN IMMEDIATE"))
                 await offer_store.remember(offers, user_id=user_id, offer_id=offer_id, session_id=b.session_id,
                                            request_id=tracks[0].offer.request_id, policy_version=b.ranker_version,
-                                           strict_filter=b.strict_genre or bool(
+                                           strict_filter=b.strict_genre or bool(b.mood) or bool(
                                                b.language_policy and b.language_policy.mode == "strict"),
                                            candidates=[
                                                offer_store.OfferCandidate(

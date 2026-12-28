@@ -191,6 +191,15 @@ async def test_strict_wave_finds_matching_local_tracks_outside_the_radios(env, m
     assert data["deficit"] == "language_candidates_exhausted"
 
 
+@pytest.fixture
+def sad_recordings(monkeypatch):
+    async def evidence(refs):
+        return {ref: {"melancholy"} for ref in refs}
+
+    monkeypatch.setattr(wave.genres, "evidence", evidence)
+
+
+@pytest.mark.usefixtures("sad_recordings")
 async def test_strict_wave_verifies_new_radio_tracks_in_background(env, monkeypatch):
     from app.catalog import lyrics_language
     from app.catalog.cache import cache_set
@@ -223,6 +232,7 @@ async def test_strict_wave_verifies_new_radio_tracks_in_background(env, monkeypa
 
 
 @pytest.mark.parametrize("append", [False, True])
+@pytest.mark.usefixtures("sad_recordings")
 async def test_strict_wave_exhaustion_preserves_uniqueness_and_recent_history(env, monkeypatch, append):
     c = env["client"]
     await history(env["admin"])
@@ -259,6 +269,7 @@ async def test_strict_wave_exhaustion_preserves_uniqueness_and_recent_history(en
     assert fresh["tracks"] == []
 
 
+@pytest.mark.usefixtures("sad_recordings")
 async def test_related_artist_refill_continues_strict_wave_after_three_tracks(env, monkeypatch):
     from app.catalog import lyrics_language
     from app.catalog.cache import cache_set
@@ -342,7 +353,7 @@ async def test_track_anchor_composes_with_strict_language_and_mood_across_refill
         s.add_all([
             Track(uid=f"mood-{i}", path=f"{i}.flac", nd_song_id=f"mood-{i}", deezer_track_id=str(i),
                   artist=f"Артист {i}", title=f"Песня {i}", fingerprint=f"track-{i}", duration_s=200,
-                  genre="Ambient" if i < 5003 else "Dance", vocal_language_tags=["ru"] if i != 5007 else ["en"])
+                  genre="Ambient" if i < 5003 else "Dance; Energetic", vocal_language_tags=["ru"] if i != 5007 else ["en"])
             for i in range(5000, 5008)
         ])
     await label(c, "dz:100", "vocal", "en")
@@ -363,7 +374,7 @@ async def test_track_anchor_composes_with_strict_language_and_mood_across_refill
     assert follow.status_code == 200, follow.text
     assert follow.json()["mood"] == "energetic"
     assert all(t["vocal_language"]["vocal_languages"] == ["ru"] for t in follow.json()["tracks"])
-    assert {t["ref"] for t in data["tracks"] + follow.json()["tracks"]} == {f"dz:{i}" for i in range(5000, 5007)}
+    assert {t["ref"] for t in data["tracks"] + follow.json()["tracks"]} == {f"dz:{i}" for i in range(5003, 5007)}
     assert wave._rt[sid].state.anchor_key == "dz:100"
 
 

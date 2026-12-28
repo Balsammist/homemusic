@@ -38,6 +38,10 @@ async def test_wave_pins_preset_and_buffer_retries_do_not_advance_twice(env, mon
     client = env["client"]
     fake_sources(monkeypatch, [tr(i) for i in range(5000, 5020)])
     monkeypatch.setattr(wave, "_refill", lambda *args: None)
+    async def evidence(refs):
+        return {ref: {"calm"} for ref in refs}
+
+    monkeypatch.setattr(wave.genres, "evidence", evidence)
     options = {"seed": {"ref": "dz:100"}, "seed_as_anchor": True, "mood": "calm"}
     created = await client.post("/api/wave/presets", json={"name": "Вечер", "options": options})
     preset_id = created.json()["id"]
@@ -142,7 +146,7 @@ async def test_strict_wave_starts_without_waiting_for_remote_sources(env, monkey
         for i in range(10):
             session.add(Track(uid=f"fast-{i}", path=f"fast-{i}.flac", nd_song_id=f"fast-{i}",
                               artist=f"Артист {i}", title=f"Песня {i}", fingerprint=f"fast-{i}",
-                              duration_s=200, genre="Art Rock" if i < 7 else "Jazz",
+                              duration_s=200, genre="Art Rock; Sad" if i < 7 else "Jazz; Sad",
                               vocal_language_tags=["ru"] if i >= 2 else ["en"]))
     try:
         result = await asyncio.wait_for(client.post("/api/wave/start", json=options), timeout=3)

@@ -152,6 +152,9 @@ async def personal(user: User = Depends(current_user),
                              title=series.custom_title or f"Микс дня №{number}")
             if kind == "mood":
                 group["mood"] = series.anchors["mood"]
+                count = len(group["tracks"])
+                if count < 30:
+                    group["description"] = f"Подходит треков — {count}" if count else "Пока нет подходящих треков"
             groups.append(group)
         order = {"supermix": 0, "daily": 1, "new_releases": 2, "mood": 3}
         groups.sort(key=lambda g: (order[g["kind"]], g.get("series_number", 0), g.get("mood", "")))

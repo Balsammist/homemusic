@@ -997,7 +997,7 @@ class WaveSeedIn(BaseModel):
         return self
 
 
-WaveMood = Literal["calm", "energetic", "happy", "sad"]
+WaveMood = Literal["calm", "energetic", "happy", "sad", "calm_sad"]
 
 
 class WaveTuning(BaseModel):
@@ -1117,7 +1117,7 @@ class WaveOut(BaseModel):
     recorded: PlayEventsOut | None = None  # what became of `played` (next only)
     language_policy: LanguagePolicy | None = None
     mood: WaveMood | None = None
-    deficit: Literal["language_candidates_exhausted", "genre_candidates_exhausted"] | None = None
+    deficit: Literal["language_candidates_exhausted", "genre_candidates_exhausted", "mood_candidates_exhausted"] | None = None
 
 
 # --- smart shuffle (MIXES.md 8) ------------------------------------------------------------------------------------

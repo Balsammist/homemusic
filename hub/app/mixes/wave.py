@@ -46,7 +46,7 @@ from app.db import session_scope
 from app.jobs.queue import enqueue, notify
 from app.library.owned import ACTIVE_STATUSES
 from app.matching.normalize import fingerprint, has_cyrillic
-from app.mixes import build, embedder, feedback, genres, sources, vocal
+from app.mixes import build, embedder, feedback, genres, moods, sources, vocal
 from app.mixes.resolve import catalog_track, library_track
 from app.mixes.taste import EARLY_SKIP_S, Profile, TasteTrack, artist_key, build_profile, skip_weight
 from app.mixes.taste_math import V2Profile, recommended, saturation, self_selected
@@ -68,7 +68,6 @@ SKIP_ARTIST_PENALTY = 0.6  # per early skip of the artist in this session
 SOUND_WEIGHT = 1.0  # × (closeness to the session's likes − to its skips)
 CONTINUITY_WEIGHT = 0.20  # modest measured sound continuity, below queued retention bonus
 ANCHOR_WEIGHT = 0.45
-MOOD_BONUS = 0.55
 QUEUED_BONUS = 0.3  # a track the client has queued already is not swapped for a hair better one
 SESSION_RADIO = "session_radio"
 ARTIST_SONGS = "artist_songs"
@@ -101,12 +100,12 @@ class WaveError(Exception):
 
 
 def cand_json(c: build.Cand) -> dict[str, Any]:
-    return {"track": c.track.model_dump(mode="json"), "gens": c.gens, "familiar": c.familiar,
+    return {"track": c.track.model_dump(mode="json"), "mood_evidence": c.mood_evidence, "gens": c.gens, "familiar": c.familiar,
             "nd_song_id": c.nd_song_id, "library_track_id": c.library_track_id, "sim": c.sim, "score": c.score}
 
 
 def cand_of(d: dict[str, Any]) -> build.Cand:
-    return build.Cand(track=CatalogTrack.model_validate(d["track"]), gens=dict(d.get("gens") or {}),
+    return build.Cand(track=CatalogTrack.model_validate(d["track"]), mood_evidence=d.get("mood_evidence"), gens=dict(d.get("gens") or {}),
                       familiar=bool(d.get("familiar")), nd_song_id=d.get("nd_song_id"),
                       library_track_id=d.get("library_track_id"), sim=d.get("sim"), score=d.get("score", 0.0))
 
@@ -247,7 +246,7 @@ class State:
 
     @property
     def strict_filters(self) -> bool:
-        return self.strict_language or bool(self.tuning and self.tuning.strict_genre)
+        return self.mood is not None or self.strict_language or bool(self.tuning and self.tuning.strict_genre)
 
     @property
     def repeat_days(self) -> int:
@@ -255,7 +254,7 @@ class State:
 
     @property
     def preserve_recordings(self) -> bool:
-        return self.strict_language or self.tuning is not None or self.preset_id is not None
+        return self.mood is not None or self.strict_language or self.tuning is not None or self.preset_id is not None
 
     def selection_key(self, candidate: build.Cand) -> str:
         playback = playback_ref(candidate)
@@ -974,18 +973,6 @@ def _disliked(c: build.Cand, p: Profile) -> bool:
                       artist_ref=t.artist_ref)
 
 
-def _mood_preferences(mood: WaveMood, candidates: list[build.Cand], tags: dict[str, set[str]]) -> dict[str, float]:
-    desired = genres.MOOD_GENRES[mood]
-    opposing = genres.MOOD_GENRES[genres.MOOD_OPPOSITES[mood]]
-    preferences = {}
-    for c in candidates:
-        evidence = genres.expand(tags.get(playback_ref(c), set()))
-        direction = bool(evidence & desired) - bool(evidence & opposing)
-        if direction:
-            preferences[c.track.ref] = MOOD_BONUS * direction
-    return preferences
-
-
 async def _vectors(rt: Runtime, eligible: list[build.Cand] | None = None) -> dict[str, list[float]]:
     """Vectors of the best candidates and of the session's likes and skips (asked once, missing ones again a minute
     later)."""
@@ -1288,7 +1275,11 @@ def _batch(sid: str, rt: Runtime, seed: dict[str, Any] | None, tracks: list[buil
     ) else None
     if rt.state.tuning and rt.state.tuning.strict_genre and len(tracks) < BATCH and not pending:
         deficit = "genre_candidates_exhausted"
+    if rt.state.mood and len(tracks) < BATCH and not pending:
+        deficit = "mood_candidates_exhausted"
     rule_version = "v3-wave-1" if rt.state.tuning or rt.state.preset_id or policy or rt.state.mood else rt.state.taste_model
+    if rt.state.mood:
+        rule_version = moods.VERSION
     return Batch(sid, title_of(seed), rt.mode, seed, tracks, pending, recorded, policy, observations, deficit,
                  rt.state.mood, rt.state.buffer_revision, rt.state.preset_id, rt.state.preset_revision,
                  rule_version, rt.state.last_request_id, bool(rt.state.tuning and rt.state.tuning.strict_genre),
@@ -1465,6 +1456,8 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
             local = [track for track in local if genres.expand(tags.get(track.ref, set())) & wanted]
         else:
             local = await genres.library_candidates(wanted)
+    if mood and not seed and not strict and not (tuning and tuning.strict_genre):
+        local = await moods.library_candidates(mood)
     state = State(taste_model=taste_model, language_policy=language_policy, mood=mood,
                   preset_id=preset_id, preset_revision=preset_revision, tuning=tuning,
                   unique_recordings=True, search_continuation=search,
@@ -1494,7 +1487,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         if not seeds and not strict and not local_first and not profile.empty:
             seeds = [t for t in profile.tracks.values()
                      if t.nd_song_id and t.score > 0 and t.artist and t.title][:cfg.seeds]
-        if (profile.empty or not seeds) and not strict and not local_first:
+        if (profile.empty or not seeds) and not strict and not local_first and not mood:
             raise WaveError(409, "Волне не от чего оттолкнуться: послушайте что-нибудь или выберите исполнителей")
     sid = uuid.uuid4().hex[:16]
     rt.state.seeds_used = [t.key for t in seeds]
@@ -1511,7 +1504,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         if seed_track is not None:
             first = build.Cand(track=seed_track, gens={"seed": 0})
             await build.link_library({seed_track.ref: first})
-            if language_policy is not None or seed_as_anchor or search:
+            if language_policy is not None or mood or seed_as_anchor or search:
                 explicit_ref = (seed or {}).get("ref") or ""
                 explicit_nd = (seed or {}).get("nd_song_id") or (explicit_ref[3:] if explicit_ref.startswith("nd:") else None)
                 if explicit_nd:
@@ -1546,7 +1539,8 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         _rt[sid] = rt
         started = time.perf_counter()
         if local_first:
-            await absorb(rt, [build.GenResult(LANGUAGE_LIBRARY if strict else GENRE_LIBRARY, local)])
+            source = LANGUAGE_LIBRARY if strict else GENRE_LIBRARY if tuning and tuning.strict_genre else "mood_library"
+            await absorb(rt, [build.GenResult(source, local)])
         if seeds or seed_track is not None or seed_artist is not None:
             await _gather(sid, rt, list(generators(profile, seed_track, seed_artist, seeds).items()),
                           lambda: (not strict or local_first) and len(rt.state.pool) >= BATCH,
@@ -1562,9 +1556,9 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         log.debug("wave retrieval model=%s pool=%d pending=%d elapsed_ms=%.2f",
                   taste_model, len(rt.state.pool), len(rt.tasks), (time.perf_counter() - started) * 1000)
         tracks = await _hand_out(sid, rt, set(), first)
-        if strict:
+        if rt.state.strict_filters:
             rt.strict_short = len(tracks) < BATCH
-        if (strict and rt.verified_ahead < WAVE_AHEAD) or search or (seed_as_anchor and len(tracks) < BATCH):
+        if (strict and rt.verified_ahead < WAVE_AHEAD) or search or ((seed_as_anchor or mood) and len(tracks) < BATCH):
             _refill(sid, rt)
         return _batch(sid, rt, seed_json, tracks)
 
@@ -1576,7 +1570,7 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
     strict = st.strict_language
     pending = {task for task in rt.tasks if not task.done()}
     current_revision = buffer_revision is None or buffer_revision == st.buffer_revision
-    waiting_for_candidates = rt.strict_short if strict else not st.pool
+    waiting_for_candidates = rt.strict_short if st.strict_filters else not st.pool
     if not st.retired and current_revision and pending and waiting_for_candidates:
         await asyncio.wait(pending, timeout=get_settings().wave_wait_s, return_when=asyncio.FIRST_COMPLETED)
     async with rt.lock:
@@ -1601,6 +1595,11 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
                 tags = await genres.evidence({playback_ref(track) for track in tracks})
                 wanted = {genres.normalize(tag) for tag in st.tuning.genres}
                 tracks = [track for track in tracks if genres.expand(tags.get(playback_ref(track), set())) & wanted]
+            if st.mood:
+                tags = await genres.evidence({playback_ref(c) for c in tracks})
+                results = await moods.resolve(tracks, tags, st.verified_recordings)
+                profile = await _profile(rt, user)
+                tracks = [c for c in tracks if results[c.track.ref].accepts(st.mood) and not _disliked(c, profile)]
             return _batch(sid, rt, seed_json, tracks, recorded)
         if buffer_revision is not None and buffer_revision != st.buffer_revision:
             raise WaveError(409, "wave_buffer_changed")
@@ -1616,12 +1615,12 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
                 row.next_calls = (row.next_calls or 0) + 1
         await _profile(rt, user)  # Must follow the event transaction, including external state changes.
         await learn(sid, rt, events)
-        if not strict and not st.search_continuation and len(st.pool) < POOL_LOW:
+        if not strict and not st.search_continuation and (len(st.pool) < POOL_LOW or (st.mood and rt.strict_short)):
             _refill(sid, rt)
         tracks = await _hand_out(sid, rt, {q for q in queued if q in st.out},
                                  excluded=set(queued) if append else frozenset(), append=append,
                                  advance=True, request_id=request_id)
-        if strict:
+        if rt.state.strict_filters:
             rt.strict_short = len(tracks) < BATCH
         if (strict and rt.verified_ahead < WAVE_AHEAD) or (st.search_continuation and len(tracks) + (len(queued) if append else 0) < WAVE_AHEAD):
             _refill(sid, rt)
@@ -1672,7 +1671,21 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     tuning = st.tuning
     tagged = candidates if first is None else [*candidates, first]
     tags = await genres.evidence({playback_ref(c) for c in tagged}) if st.mood or (tuning and tuning.genres) else {}
-    preferences = _mood_preferences(st.mood, tagged, tags) if st.mood else {}
+    preferences = {}
+    if st.mood:
+        assessments = await moods.resolve(tagged, tags, st.verified_recordings)
+        rejected = {ref for ref, result in assessments.items() if not result.accepts(st.mood)}
+        excluded |= rejected
+        if first and first.track.ref in rejected:
+            first = None
+        for c in tagged:
+            result = assessments[c.track.ref]
+            c.mood_evidence = result.details()
+            if c.track.ref not in rejected:
+                reason, bonus = moods.affinity(c, rt.profile)
+                preferences[c.track.ref] = bonus
+                c.mood_evidence.update(affinity=reason, bonus=bonus)
+        log.debug("mood=%s checked=%d rejected=%d", st.mood, len(assessments), len(rejected))
     genre_matches = {}
     if tuning and tuning.genres:
         wanted = {genres.normalize(genre) for genre in tuning.genres}

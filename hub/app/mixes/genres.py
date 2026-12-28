@@ -26,17 +26,8 @@ PARENT = {
     "downtempo": "electronic", "house": "electronic", "dance pop": "pop", "synthpop": "pop",
     "bebop": "jazz", "smooth jazz": "jazz",
 }
-MOOD_GENRES = {
-    "calm": {"ambient", "chill", "chillout", "downtempo", "lo-fi", "lounge", "sleep", "relaxation",
-             "эмбиент", "лаунж"},
-    "energetic": {"dance", "dance pop", "drum and bass", "hard rock", "hardcore", "metal", "punk",
-                  "techno", "thrash metal", "танцевальная музыка", "метал", "панк", "техно"},
-    "happy": {"happy", "feel good", "party", "disco", "funk", "power pop", "диско", "фанк"},
-    "sad": {"sad", "melancholy", "melancholic", "sadcore", "slowcore", "dark ambient", "меланхолия"},
-}
 MOOD_TITLES = {"calm": "Спокойное", "energetic": "Энергичное", "happy": "Радостное", "sad": "Меланхоличное"}
 MOOD_PLAYLISTS = {"calm": "Chill Hits", "energetic": "Workout Hits", "happy": "Feel Good", "sad": "Sad Songs"}
-MOOD_OPPOSITES = {"calm": "energetic", "energetic": "calm", "happy": "sad", "sad": "happy"}
 NOISE = {"music", "favorite", "favorites", "seen live", "all", "unknown", "00s", "90s", "80s"}
 
 

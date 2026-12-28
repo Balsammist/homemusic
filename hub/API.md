@@ -347,9 +347,11 @@ when the queue item's catalog reference is different. Queue item identity and ev
 
 `wave_composition_v1` adds explicit soft language preference and two optional fields to the start body.
 `seed_as_anchor: true` requires a track seed and uses it to select similar tracks while omitting it from
-the queue. The anchor can have a different language than the strict policy. `mood` accepts `calm` or
-`energetic` and changes ranking when recognized library genres or cached tags for the verified recording
-provide a signal. Candidates with missing or contradictory mood metadata receive a neutral score.
+the queue. The anchor can have a different language than the strict policy. `mood` accepts `calm`, `energetic`, `happy`, `sad` or
+`calm_sad` (both low energy and melancholic tone). An explicit mood requires recording evidence
+for each selected axis before ranking. Use `wave_playback_ref` for playback. A short or empty
+batch with `pending: false` reports `mood_candidates_exhausted`. Offer the user a new start
+without `mood` to broaden the selection. Never relax the other filters automatically.
 The response echoes `mood`, and both settings persist for subsequent batches.
 
 ### Wave presets and buffer revisions

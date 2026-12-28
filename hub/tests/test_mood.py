@@ -1,4 +1,5 @@
 """Fixed recording-level acceptance set. Never fetch providers or use the listener's profile."""
+# ruff: noqa: F811
 import time
 
 import pytest
@@ -19,8 +20,8 @@ CASES = [
     (5002, {"rock"}, None, None),
     (5003, {"rock", "calm", "melancholic"}, "calm", "sad"),
     *[(i, {"ambient", "sad"}, "calm", "sad") for i in range(5004, 5015)],
-    (5015, {"dance", "happy"}, "energetic", "happy"),
-    (5016, {"dance", "sad"}, "energetic", "sad"),
+    (5015, {"dance", "energetic", "happy"}, "energetic", "happy"),
+    (5016, {"dance", "energetic", "sad"}, "energetic", "sad"),
     (5017, {"ambient", "happy"}, "calm", "happy"),
 ]
 
@@ -57,7 +58,7 @@ async def test_fixed_wave(env, monkeypatch, mood):
         batch = (await client.post(f"/api/wave/{sid}/next", json={"append": True})).json()
     print("wave", mood, elapsed, batches)
     expected = {i for i, _, energy, tone in CASES if mood in (energy, tone)}
-    actual = sum(batches, [])
+    actual = [i for batch_ids in batches for i in batch_ids]
     assert len(actual) == len(set(actual)) and set(actual) == expected
     assert batch["deficit"] == "mood_candidates_exhausted"
 
@@ -83,3 +84,69 @@ async def test_published_mood(env, monkeypatch, mood):
         refs = (await s.scalars(select(MixItem.ref).order_by(MixItem.position))).all()
     print("mix", mood, refs)
     assert set(refs) == {f"dz:{i}" for i, _, energy, tone in CASES if mood in (energy, tone) and i != 5014}
+
+
+def test_recording_axes_and_disputed_tags():
+    from app.mixes.moods import assess
+
+    # Radiohead – Man of War, studio recording. A mistag cannot override the annotation.
+    for ref in ("dz:373746231", "nd:studio"):
+        assert not assess(ref, {"alternative"}, isrc="GBBKS1700120").accepts("happy")
+        assert not assess(ref, {"happy"}, isrc="GBBKS1700120").accepts("happy")
+    assert assess("nd:different", {"happy"}, isrc="USABC1234567").accepts("happy")
+    assert not assess("nd:different", {"happy"}, mismatch=True).accepts("happy")
+    assert not assess("nd:quiet", {"rock", "sad"}).accepts("calm_sad")
+    assert assess("nd:quiet", {"rock", "sad"}, energy="calm").accepts("calm_sad")
+    assert not assess("nd:loud", {"ambient", "sad"}, energy="energetic").accepts("calm_sad")
+    assert not assess("nd:unknown", {"funk", "pop"}).accepts("happy")
+
+
+async def test_seed_and_retried_delivery_must_still_match_both_axes(env, monkeypatch):
+    tracks = pool(monkeypatch)
+    fake_sources(monkeypatch, tracks)
+    monkeypatch.setattr(wave, "_refill", lambda *args: None)
+    c = env["client"]
+    result = await c.post("/api/wave/start", json={"seed": {"ref": "dz:100"}, "mood": "calm_sad"})
+    batch = result.json()
+    assert batch["tracks"][0]["ref"] == "dz:5003"
+    path = f"/api/wave/{batch['session_id']}/next"
+    payload = {"append": True, "request_id": "repeat", "buffer_revision": 1}
+    following = (await c.post(path, json=payload)).json()
+    assert following["tracks"]
+    await wave.reset()
+
+    async def corrected(refs):
+        return {ref: {"melancholy", "hard rock"} for ref in refs}
+
+    monkeypatch.setattr(genres, "evidence", corrected)
+    retried = (await c.post(path, json=payload)).json()
+    assert retried["tracks"] == [] and retried["deficit"] == "mood_candidates_exhausted"
+
+
+async def test_mood_before_taste_and_quota(env, monkeypatch):
+    from tests.test_wave import cand, profile, state
+
+    good, unknown, loud = cand(5003, score=.01), cand(5002, score=30), cand(5000, score=50, familiar=True)
+    pool(monkeypatch)
+    st = state(loud, unknown, good)
+    st.mood = "calm_sad"
+    rt = wave.Runtime(env["admin"], "favorites", st, profile())
+    assert await wave._hand_out("isolated", rt, set()) == [good]
+    assert good.mood_evidence["energy"] == "calm"
+    assert good.mood_evidence["tone"] == "sad"
+
+
+async def test_audio_cache_is_local_versioned_and_bounded(env, monkeypatch):
+    from app.mixes import mood_audio, moods
+    from app.models import Track
+
+    async with session_scope() as s:
+        for i in range(6):
+            s.add(Track(uid=str(i), nd_song_id=str(i), title=str(i), artist="Artist", path=f"{i}.wav",
+                        duration_s=100, fingerprint=str(i), genre="Rock; Sad"))
+    monkeypatch.setattr(mood_audio, "measure", lambda *_: {"energy": "calm"})
+    assert not await moods.library_candidates("calm_sad")
+    assert await mood_audio.enrich() == 4
+    assert len(await moods.library_candidates("calm_sad")) == 4
+    assert await mood_audio.enrich() == 2
+    assert await mood_audio.enrich() == 0

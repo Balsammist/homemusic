@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { ApiError, api } from '../api/client';
-import type { PlayEventIn, WaveLanguagePolicy, WaveOrigin, WaveOut, WavePreset, WaveSeedIn, WaveTrackOut } from '../api/types';
+import type { PlayEventIn, WaveLanguagePolicy, WaveOptions, WaveOrigin, WaveOut, WavePreset, WaveSeedIn, WaveTrackOut } from '../api/types';
 import { EMBEDDED } from './embedded';
 import { getListenState, listen, listenAll, replaceUpcoming, type ListenTrack } from './listen';
 import { canPlayAll, canPlayWave, NATIVE_PLAYING_EVENT, playHubItems, playWave } from './player';
@@ -30,7 +30,14 @@ const RETRY_MS = 4000;
 const LANGUAGE_UNSUPPORTED = 'Сервер не подтвердил выбор языка. Выберите «Любой язык» или попробуйте ещё раз.';
 const LANGUAGE_EMPTY = 'Не нашлось треков с выбранным языком. Можно выбрать другой язык или снять ограничение.';
 
+export function deficitMessage(deficit: WaveOut['deficit']) {
+  if (deficit === 'mood_candidates_exhausted') return 'Мало треков с подтверждённым настроением. Выберите «Любое настроение» или измените фильтры.';
+  if (deficit === 'genre_candidates_exhausted') return 'Мало треков выбранного жанра. Измените жанр или снимите ограничение.';
+  return LANGUAGE_EMPTY;
+}
+
 interface Session {
+  mood?: WaveOptions['mood'];
   id: string;
   title: string;
   context: string;
@@ -54,7 +61,7 @@ const SESSION_KEY = 'hm-wave-session:';
 const PERSONAL_LANGUAGE_KEY = 'hm-wave-language:';
 let personalLanguage: WaveLanguagePolicy | null = null;
 let launchGeneration = 0;
-window.addEventListener(NATIVE_PLAYING_EVENT, () => { launchGeneration++; });
+window.addEventListener(NATIVE_PLAYING_EVENT, () => { launchGeneration++; starting = null; emit(); });
 let starting: string | null = null; // the seed being started ('' — the user's own wave)
 const subscribers = new Set<() => void>();
 let snapshot: { title: string | null; starting: string | null; languagePolicy: WaveLanguagePolicy | null; personalLanguage: WaveLanguagePolicy | null; deficit: WaveOut['deficit'] } =
@@ -73,7 +80,7 @@ function persistWave() {
     const key = SESSION_KEY + sessionAccount;
     if (!session) localStorage.removeItem(key);
     else localStorage.setItem(key, JSON.stringify({ id: session.id, title: session.title,
-      languagePolicy: session.languagePolicy, deficit: session.deficit,
+      languagePolicy: session.languagePolicy, mood: session.mood, deficit: session.deficit,
       bufferRevision: session.bufferRevision, requestId: session.requestId,
       refs: [...session.refs], songs: [...session.songs], pending: [...session.inFlight, ...session.pending] }));
   } catch { /* The current wave can still play without storage. */ }
@@ -99,11 +106,11 @@ export function restoreWave(account: number | null) {
   if (account !== null && !canPlayAll() && st.track && st.context.startsWith('wave:')) {
     const id = st.context.slice('wave:'.length);
     let saved: { id?: string; title?: string; refs?: string[]; songs?: string[]; pending?: PlayEventIn[];
-      languagePolicy?: WaveLanguagePolicy | null; deficit?: WaveOut['deficit'];
+      mood?: WaveOptions['mood']; languagePolicy?: WaveLanguagePolicy | null; deficit?: WaveOut['deficit'];
       bufferRevision?: number; requestId?: string } | null = null;
     try { saved = JSON.parse(localStorage.getItem(SESSION_KEY + account) ?? 'null'); } catch { /* rebuild from the queue */ }
     if (saved?.id !== id) saved = null;
-    if (!saved?.languagePolicy && st.queue.some((t) => t.playback_ref)) {
+    if (!saved?.languagePolicy && !saved?.mood && st.queue.some((t) => t.playback_ref)) {
       // The audio queue can survive its wave snapshot, for example after a second tab starts another wave.
       // Without a saved policy, the remaining pinned tracks can play out and the browser stops asking for more.
       emit(false);
@@ -112,7 +119,7 @@ export function restoreWave(account: number | null) {
     session = { id, title: typeof saved?.title === 'string' ? saved.title : 'Моя волна', context: st.context,
       refs: new Set([...(Array.isArray(saved?.refs) ? saved.refs.filter((r) => typeof r === 'string') : []), ...st.queue.map((t) => t.ref)]),
       songs: new Set(Array.isArray(saved?.songs) ? saved.songs.filter((r) => typeof r === 'string') : []),
-      languagePolicy: saved?.languagePolicy ?? null, deficit: saved?.deficit ?? null,
+      languagePolicy: saved?.languagePolicy ?? null, mood: saved?.mood, deficit: saved?.deficit ?? null,
       bufferRevision: saved?.bufferRevision, requestId: saved?.requestId,
       pending: Array.isArray(saved?.pending) ? saved.pending.filter((e) => e && typeof e.event_id === 'string') : [],
       inFlight: [], busy: false, again: false };
@@ -197,9 +204,11 @@ function confirmsPolicy(w: WaveOut, requested: WaveLanguagePolicy): boolean {
 /** Starts the user's own wave, or one from a track or an artist («Волна по треку»). `origin` — where it was started
  * (INSIGHTS.md 6.3: analytics only, the Hub keeps it with the session). */
 export async function startWave(seed: WaveSeedIn | null | undefined, origin: WaveOrigin,
-  languagePolicy: WaveLanguagePolicy | null = null, preset?: WavePreset): Promise<boolean> {
+  languagePolicy: WaveLanguagePolicy | null = null, preset?: WavePreset, options?: WaveOptions): Promise<boolean> {
+  const mood = preset?.options.mood ?? options?.mood;
+  if (options) languagePolicy = options.language_policy?.mode === 'strict' ? options.language_policy : null;
   if (preset) languagePolicy = preset.options.language_policy?.mode === 'strict' ? preset.options.language_policy : null;
-  if (starting !== null || (languagePolicy && (EMBEDDED || canPlayWave()))) return false;
+  if ((starting !== null && !options && !preset) || (languagePolicy && (EMBEDDED || canPlayWave()))) return false;
   const launch = ++launchGeneration;
   const account = sessionAccount;
   const previous = !seed && session?.title === 'Моя волна'
@@ -209,11 +218,17 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
   try {
     let w = await api.waveStart({ origin, client: EMBEDDED ? 'pwa-app' : 'pwa',
       ...(preset ? { preset_id: preset.id, preset_revision: preset.revision }
-        : { seed: seed ?? null, ...(languagePolicy ? { language_policy: languagePolicy } : {}) }) });
-    if (preset && (w.preset_id !== preset.id || w.preset_revision !== preset.revision)) return false;
-    if (languagePolicy) {
+        : options ?? { seed: seed ?? null, ...(languagePolicy ? { language_policy: languagePolicy } : {}) }) });
+    if (sessionAccount !== account || launch !== launchGeneration ||
+        (preset && (w.preset_id !== preset.id || w.preset_revision !== preset.revision))) {
+      void api.retireWave(w.session_id).catch(() => undefined);
+      return false;
+    }
+    if (languagePolicy || mood || options?.tuning?.strict_genre || preset?.options.tuning?.strict_genre) {
       const id = w.session_id;
-      while (confirmsPolicy(w, languagePolicy) && !w.tracks.length && w.pending) {
+      const deadline = Date.now() + 20000;
+      const confirmed = () => (!languagePolicy || confirmsPolicy(w, languagePolicy)) && (!mood || w.mood === mood);
+      while (confirmed() && !w.tracks.length && w.pending && Date.now() < deadline) {
         await new Promise<void>((resolve) => setTimeout(resolve, RETRY_MS));
         if (sessionAccount !== account || launch !== launchGeneration) {
           void api.retireWave(id).catch(() => undefined);
@@ -221,8 +236,9 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
         }
         w = await api.waveNext(id, { played: [], queued: [], buffer_revision: w.buffer_revision });
       }
-      if (w.session_id !== id || !confirmsPolicy(w, languagePolicy)) {
-        toast(LANGUAGE_UNSUPPORTED, 'error');
+      if (w.session_id !== id || !confirmed()) {
+        void api.retireWave(id).catch(() => undefined);
+        toast(mood && w.mood !== mood ? 'Сервер не подтвердил выбранное настроение.' : LANGUAGE_UNSUPPORTED, 'error');
         return false;
       }
     }
@@ -230,8 +246,9 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
       void api.retireWave(w.session_id).catch(() => undefined);
       return false;
     }
-    if (!w.tracks.length && !previous) {
-      toast(w.deficit ? LANGUAGE_EMPTY : 'Волна пока пустая: попробуйте чуть позже', 'error');
+    if (!w.tracks.length && (!previous || w.pending || mood)) {
+      void api.retireWave(w.session_id).catch(() => undefined);
+      toast(w.deficit ? deficitMessage(w.deficit) : 'Волна пока пустая: попробуйте чуть позже', 'error');
       return false;
     }
     if (canPlayWave()) {
@@ -240,7 +257,7 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
       return true;
     }
     const s: Session = { id: w.session_id, title: w.title, context: `wave:${w.session_id}`, refs: new Set(), songs: new Set(),
-      languagePolicy, bufferRevision: w.buffer_revision,
+      languagePolicy, mood, bufferRevision: w.buffer_revision,
       deficit: w.deficit ?? null, pending: [], inFlight: [], busy: false, again: false };
     remember(s, w);
     const tracks = w.tracks.map((track) => listenTrack(track, languagePolicy));
@@ -254,11 +271,13 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
     if (tracks.length < 5 && w.pending) retry(s);
     return true;
   } catch (e) {
-    toastError(e);
+    if (launch === launchGeneration) toastError(e);
     return false;
   } finally {
-    starting = null;
-    emit();
+    if (launch === launchGeneration) {
+      starting = null;
+      emit();
+    }
   }
 }
 
@@ -274,6 +293,8 @@ export async function playSearchTrack(track: ListenTrack) {
     if (current.track?.ref === track.ref && current.phase !== 'error') return;
   }
   const launch = ++launchGeneration;
+  starting = null;
+  emit();
   if (native && (!seed || !canPlayWave())) {
     playHubItems([track], 0, 'search');
     return;
@@ -337,6 +358,12 @@ async function ask() {
   try {
     const w = await api.waveNext(s.id, { played, queued, buffer_revision: s.bufferRevision, request_id: s.requestId });
     if (session !== s || getListenState().context !== s.context) return;
+    if (s.mood && (w.session_id !== s.id || w.mood !== s.mood)) {
+      replaceUpcoming([], s.context);
+      toast('Сервер не подтвердил выбранное настроение.', 'error');
+      end();
+      return;
+    }
     if (s.languagePolicy && (w.session_id !== s.id || !confirmsPolicy(w, s.languagePolicy))) {
       replaceUpcoming([], s.context);
       toast(LANGUAGE_UNSUPPORTED, 'error');
@@ -346,7 +373,7 @@ async function ask() {
     remember(s, w);
     s.bufferRevision = w.buffer_revision;
     s.requestId = undefined;
-    if (w.tracks.length || s.languagePolicy) replaceUpcoming(w.tracks.map((track) => listenTrack(track, s.languagePolicy)), s.context);
+    if (w.tracks.length || s.languagePolicy || s.mood || w.deficit) replaceUpcoming(w.tracks.map((track) => listenTrack(track, s.languagePolicy)), s.context);
     const deficit = w.deficit ?? null;
     if (s.deficit !== deficit) {
       s.deficit = deficit;

@@ -1062,7 +1062,7 @@ export interface WaveOptions {
   seed?: WaveSeedIn | null;
   mode?: MixMode | null;
   language_policy?: WaveLanguagePolicy | null;
-  mood?: 'calm' | 'energetic' | null;
+  mood?: 'calm' | 'energetic' | 'happy' | 'sad' | 'calm_sad' | null;
   seed_as_anchor?: boolean;
   tuning?: WaveTuning | null;
 }
@@ -1199,5 +1199,6 @@ export interface WaveOut {
   pending: boolean;
   recorded?: PlayEventsOut | null;
   language_policy?: WaveLanguagePolicy | null;
-  deficit?: 'language_candidates_exhausted' | 'genre_candidates_exhausted' | null;
+  mood?: WaveOptions['mood'];
+  deficit?: 'language_candidates_exhausted' | 'genre_candidates_exhausted' | 'mood_candidates_exhausted' | null;
 }

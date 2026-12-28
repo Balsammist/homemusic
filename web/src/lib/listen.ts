@@ -315,9 +315,9 @@ function reportEnd(ended = false, failed = false, interrupted = false) {
   if (!p?.started || state.track?.ref !== p.ref) return;
   const duration = state.duration || state.track.duration_s || 0;
   const position = ended ? duration : state.position;
-  const kind = interrupted ? 'interrupted' : failed ? 'error' : ended || (duration > 0 && position >= duration * FINISH_SHARE) ? 'finish' : 'skip';
+  const kind = interrupted ? 'interrupted' : failed ? 'error' : ended || (duration > 0 && p.listenedMs / 1000 >= duration * FINISH_SHARE) ? 'finish' : 'skip';
   const persisted = playEvent(kind, { ref: p.ref, nd_song_id: p.ndSongId }, { position_s: position, duration_s: duration || null, context: p.context, playback_id: p.playbackId, device_id: deviceId, listened_ms: Math.round(p.listenedMs), track_metadata: metadata(), account: p.account, launch_id: p.launch.id, launch_origin: p.launch.origin, offer: state.track.offer,
-    end_reason: kind === 'finish' ? (ended ? 'natural_end' : 'left_after_threshold') : undefined });
+    end_reason: kind === 'finish' ? (ended ? 'natural_end' : 'left_after_threshold') : kind === 'skip' ? (p.launch.id !== listLaunch.id ? 'selected_other' : 'next') : undefined });
   if (persisted) try { localStorage.removeItem(OPEN_PLAY_KEY); } catch (e) { console.error('Could not close listening checkpoint', e); }
 }
 
@@ -402,7 +402,7 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   const a = el();
   reportEnd();
   // a recommendation of the smart shuffle reports under its session, the playlist's own songs under their list
-  played = { ref: track.ref, context: track.rec ? `smart:${track.rec.session}` : listContext, launch: listLaunch, started: false, playbackId: newEventId(), listenedMs: 0, anchor: null, account: listeningAccount() };
+  played = { ref: track.ref, context: track.queued_by_user ? 'queue' : track.rec ? `smart:${track.rec.session}` : listContext, launch: listLaunch, started: false, playbackId: newEventId(), listenedMs: 0, anchor: null, account: listeningAccount() };
   resolving?.abort();
   const ctl = new AbortController();
   resolving = ctl;

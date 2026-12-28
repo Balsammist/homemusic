@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type { WaveLanguagePolicy, WaveOptions, WavePreset, WaveTuning } from '../api/types';
+import type { WaveLanguagePolicy, WaveOptions, WaveOut, WavePreset, WaveTuning } from '../api/types';
 import { STANDALONE } from '../lib/embedded';
 import { useListen } from '../lib/listen';
 import { useRoute } from '../lib/router';
-import { canWave, startWave, trackSeed, useWave } from '../lib/wave';
+import { canWave, deficitMessage, startWave, trackSeed, useWave } from '../lib/wave';
 import { toastError } from '../lib/ui';
 import { Icon } from './Icon';
 import { Spinner } from './ui';
@@ -27,7 +27,7 @@ export function useWaveLanguage(activePolicy: WaveLanguagePolicy | null) {
 export function WaveLanguageControls({ language, disabled, exhausted }: {
   language: ReturnType<typeof useWaveLanguage>;
   disabled: boolean;
-  exhausted: boolean;
+  exhausted: WaveOut['deficit'];
 }) {
   return <>
     <label className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted">
@@ -40,7 +40,7 @@ export function WaveLanguageControls({ language, disabled, exhausted }: {
       </select>
     </label>
     {exhausted && <p role="status" className="mt-2 text-sm text-muted">
-      Подходящие треки заканчиваются. Можно запустить волну с другим языком.
+      {deficitMessage(exhausted)}
     </p>}
   </>;
 }
@@ -48,7 +48,7 @@ export function WaveLanguageControls({ language, disabled, exhausted }: {
 export function WavePresetControls({ language, disabled, exhausted, origin }: {
   language: ReturnType<typeof useWaveLanguage>;
   disabled: boolean;
-  exhausted: boolean;
+  exhausted: WaveOut['deficit'];
   origin: 'home_card' | 'catalog_card';
 }) {
   const [presets, setPresets] = useState<WavePreset[]>([]);
@@ -72,18 +72,22 @@ export function WavePresetControls({ language, disabled, exhausted, origin }: {
     return () => { active = false; };
   }, []);
 
-  async function save(update: boolean) {
-    if (!name.trim() || busy) return;
-    setBusy(true);
+  function draft(): WaveOptions {
     const codes = splitTags(languages);
     const tags = splitTags(genres);
     const policy = codes.length ? { mode: 'strict' as const, languages: codes, ...languageFlags }
       : language.policy ? { ...language.policy, ...languageFlags } : null;
-    const options: WaveOptions = {
+    return {
       ...selected?.options,
       language_policy: policy, mood, tuning: { ...values, genres: tags, strict_genre: !!tags.length && !!values.strict_genre },
       ...(seed ? { seed, seed_as_anchor: true } : {}),
     };
+  }
+
+  async function save(update: boolean) {
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    const options = draft();
     try {
       const saved = update && selected
         ? await api.wavePresetUpdate(selected, { name, options })
@@ -114,8 +118,8 @@ export function WavePresetControls({ language, disabled, exhausted, origin }: {
 
   return <>
     <WaveLanguageControls language={language} disabled={disabled} exhausted={exhausted} />
-    {presets.length > 0 && <details className="mt-2 text-sm text-muted">
-      <summary className="cursor-pointer">Пресеты волны</summary>
+    {STANDALONE && <details className="mt-2 text-sm text-muted">
+      <summary className="cursor-pointer">Настроение и пресеты волны</summary>
       <div className="mt-2 grid gap-2">
         <div className="flex flex-wrap gap-2">
           <select className="input w-auto" aria-label="Пресет волны" value={selectedId} disabled={busy || disabled}
@@ -177,7 +181,12 @@ export function WavePresetControls({ language, disabled, exhausted, origin }: {
           <select className="input w-auto" aria-label="Настроение" value={mood ?? ''}
             onChange={(e) => setMood((e.target.value || null) as WaveOptions['mood'])}>
             <option value="">Любое настроение</option><option value="calm">Спокойное</option><option value="energetic">Энергичное</option>
+            <option value="happy">Радостное</option><option value="sad">Меланхоличное</option>
+            <option value="calm_sad">Спокойное и грустное</option>
           </select>
+          <button type="button" disabled={busy} onClick={() => void startWave(null, origin, null, undefined, draft())}>
+            Запустить с этими настройками
+          </button>
           <label><input type="checkbox" checked={anchor} disabled={!current || !trackSeed(current)}
             onChange={(e) => setAnchor(e.target.checked)} /> По текущему треку</label>
         </div>
@@ -228,7 +237,7 @@ export function WaveCard() {
     </button>
     {STANDALONE && <div className="border-t border-line px-3 py-2">
       <WavePresetControls origin={path.startsWith('/home') ? 'home_card' : 'catalog_card'}
-        language={language} disabled={starting !== null} exhausted={on && !!deficit} />
+        language={language} disabled={starting !== null} exhausted={on ? deficit : null} />
     </div>}
   </div>;
 }

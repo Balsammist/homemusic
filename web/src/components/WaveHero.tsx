@@ -65,7 +65,7 @@ export function WaveHero() {
           {busy ? <Spinner size={24} /> : running && !changeLanguage ? <Icon name="pause" size={24} stroke={3} /> : <Icon name="play" size={24} stroke={2.4} className="translate-x-px" />}
         </button>
         <div className="mt-4 rounded-xl bg-raised px-3 py-2 text-left" style={{ textShadow: 'none' }}>
-          <WavePresetControls origin="home_card" language={language} disabled={starting !== null} exhausted={on && !!deficit} />
+          <WavePresetControls origin="home_card" language={language} disabled={starting !== null} exhausted={on ? deficit : null} />
         </div>
       </div>
     </div>

@@ -86,7 +86,7 @@ async def test_published_mood(env, monkeypatch, mood):
     print("mix", mood, refs)
     for item in items:
         evidence = item.features_json["mood_evidence"]
-        assert evidence["affinity"] == "artist" and evidence["version"] == "mood-1"
+        assert evidence["affinity"] == "artist" and evidence["version"] == "mood-2"
         parts = item.features_json["score_parts"]
         assert parts["total"] == pytest.approx(item.score)
         assert sum(v for k, v in parts.items() if k not in ("total", "maturity")) == pytest.approx(item.score)
@@ -96,10 +96,15 @@ async def test_published_mood(env, monkeypatch, mood):
 def test_recording_axes_and_disputed_tags():
     from app.mixes.moods import assess
 
-    # Radiohead – Man of War, studio recording. A mistag cannot override the annotation.
+    # The reported Man of War case had only a broad genre. Recording
+    # identity must never supply either axis or override the same evidence.
     for ref in ("dz:373746231", "nd:studio"):
-        assert not assess(ref, {"alternative"}, isrc="GBBKS1700120").accepts("happy")
-        assert not assess(ref, {"happy"}, isrc="GBBKS1700120").accepts("happy")
+        for code in ("GBBKS1700120", "USABC1234567", None):
+            result = assess(ref, {"Vaihtoehtoinen"}, isrc=code)
+            assert result.tone is None and result.energy is None
+            assert not result.sources and not result.confidence
+            assert not result.accepts("happy")
+            assert assess(ref, {"calm", "happy"}, isrc=code).accepts("happy")
     assert assess("nd:different", {"happy"}, isrc="USABC1234567").accepts("happy")
     assert not assess("nd:different", {"happy"}, mismatch=True).accepts("happy")
     assert not assess("nd:quiet", {"rock", "sad"}).accepts("calm_sad")
@@ -177,7 +182,7 @@ async def test_mood_evidence_follows_the_playable_edition(env):
     assert set(result.sources) == {"file:nd:local:calm", "lastfm:studio:sad"}
     ids[c.track.ref] = "concert"
     assert not (await moods.resolve([c], tags, ids))[c.track.ref].accepts("calm")
-    c.track = c.track.model_copy(update={"isrc": "GBBKS1700120"})
+    c.track = c.track.model_copy(update={"isrc": "USABC1234568"})
     assert not (await moods.resolve([c], tags, {}))[c.track.ref].accepts("sad")
 
 

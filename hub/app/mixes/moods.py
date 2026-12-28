@@ -8,17 +8,9 @@ from app.mixes import genres, mood_audio
 from app.mixes.resolve import library_track
 from app.models import Track
 
-VERSION = "mood-1"
-# Small editorial reference set, keyed by recording, independent of provider or release.
-# A missing axis is deliberately left open. Playlist membership never enters this table.
-ANNOTATIONS = {
-    "GBBKS1700120": {"sad"},
-    "GBSTK0700010": {"calm", "sad"},
-    "GBSTK0700013": {"calm", "sad"},
-    "USGF19942512": {"calm", "sad"},
-    "USGF19942501": {"energetic"},
-    "AUAP09000020": {"energetic"},
-}
+VERSION = "mood-2"
+# Recording IDs only link evidence to the playable edition. Never assign
+# mood by ID, title, artist or a listener's personal feedback.
 # Broad genre associations (e.g. funk -> happy) are insufficient. Strong
 # contrary styles still veto a weak or contradictory calm tag.
 DIRECT = {
@@ -49,7 +41,6 @@ class Assessment:
 
 def assess(ref, tags, *, isrc=None, energy=None, mismatch=False, file_tags=None, mbid=None):
     code = normalize_isrc(isrc)
-    labels = ANNOTATIONS.get(code, set())
     evidence = genres.expand(tags)
     local = genres.expand(file_tags or set())
     scores = {}
@@ -59,9 +50,6 @@ def assess(ref, tags, *, isrc=None, energy=None, mismatch=False, file_tags=None,
             origin = f"file:{ref}" if tag in local else f"lastfm:{mbid}" if mbid else f"tag:{ref}"
             sources.add(f"{origin}:{tag}")
             scores[name] = max(scores.get(name, 0.), .85 if tag in local else .8)
-        if name in labels:
-            sources.add(f"annotation:{code}:{name}")
-            scores[name] = 1.
         if name == energy and name in ("calm", "energetic"):
             sources.add(f"{mood_audio.PREFIX}{ref}:{name}")
             scores[name] = max(.7, scores.get(name, 0.))

@@ -3,6 +3,7 @@ import asyncio
 import logging
 import math
 import subprocess
+import sys
 from array import array
 from datetime import timedelta
 from itertools import pairwise
@@ -42,7 +43,10 @@ def measure(root: Path, relative: str, duration: int) -> dict:
             "-ss", str(duration * part), "-i", str(path), "-vn", "-t", "4", "-ar", "8000",
             "-ac", "1", "-f", "s16le", "-",
         ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3, check=True)
-        if stats := window(array("h", result.stdout)):
+        samples = array("h", result.stdout)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        if stats := window(samples):
             windows.append(stats)
     if len(windows) != 3:
         return {}

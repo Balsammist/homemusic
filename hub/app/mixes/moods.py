@@ -47,16 +47,18 @@ class Assessment:
         return asdict(self)
 
 
-def assess(ref, tags, *, isrc=None, energy=None, mismatch=False):
+def assess(ref, tags, *, isrc=None, energy=None, mismatch=False, file_tags=None, mbid=None):
     code = normalize_isrc(isrc)
     labels = ANNOTATIONS.get(code, set())
     evidence = genres.expand(tags)
+    local = genres.expand(file_tags or set())
     scores = {}
     sources = set()
     for name, terms in DIRECT.items():
         for tag in terms & evidence:
-            sources.add(f"tag:{ref}:{tag}")
-            scores[name] = .8
+            origin = f"file:{ref}" if tag in local else f"lastfm:{mbid}" if mbid else f"tag:{ref}"
+            sources.add(f"{origin}:{tag}")
+            scores[name] = max(scores.get(name, 0.), .85 if tag in local else .8)
         if name in labels:
             sources.add(f"annotation:{code}:{name}")
             scores[name] = 1.
@@ -74,7 +76,8 @@ def assess(ref, tags, *, isrc=None, energy=None, mismatch=False):
             return None
         return next((k for k in (left, right) if scores.get(k, 0.) >= .7), None)
 
-    return Assessment(f"isrc:{code}" if code else ref, axis("calm", "energetic"), axis("happy", "sad"),
+    recording = f"mb:{mbid}" if mbid else f"isrc:{code}" if code else ref
+    return Assessment(recording, axis("calm", "energetic"), axis("happy", "sad"),
                       tuple(sorted(sources)), scores)
 
 
@@ -97,7 +100,8 @@ async def resolve(candidates, tags, verified):
         conflict = bool((code and local_code and code != local_code) or
                         (ref in verified and c.track.ref in verified and verified[ref] != verified[c.track.ref]))
         result[c.track.ref] = assess(ref, tags.get(ref, set()), isrc=local_code if c.nd_song_id else code,
-                                     energy=energy, mismatch=conflict)
+                                     energy=energy, mismatch=conflict, mbid=verified.get(ref),
+                                     file_tags=set(re.split(r"[;,/]", row.genre)) if row and row.genre else None)
     return result
 
 

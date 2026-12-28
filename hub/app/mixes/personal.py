@@ -403,9 +403,12 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
                 reason, bonus = moods.affinity(candidate, profile, similarity)
                 if not reason:
                     continue
+                parts = build.score_parts(candidate, cfg.weights, profile)
+                parts["edition"] = candidate.score - parts["total"]
+                parts["affinity"] = bonus
+                parts["total"] = candidate.score + bonus
                 evidence = dict(result.details(), affinity=reason, bonus=bonus)
-                ranked.append(replace(candidate, score=candidate.score + bonus, mood_evidence=evidence,
-                                      parts=build.score_parts(candidate, cfg.weights, profile)))
+                ranked.append(replace(candidate, score=parts["total"], mood_evidence=evidence, parts=parts))
             drafts.append(personal_select.Draft(title, {"tracks": [], "artists": [], "mood": mood},
                                                ranked, min(size, 30), mode))
     if requested in (None, "supermix"):

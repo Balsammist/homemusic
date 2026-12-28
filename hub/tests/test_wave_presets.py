@@ -127,7 +127,7 @@ async def test_strict_genre_uses_verified_playback_tags_and_hierarchy(env, monke
     {"preset_id": "russian"},
     {"mood": "sad", "language_policy": {"mode": "strict", "languages": ["ru"]}},
     {"tuning": {"genres": ["rock"], "strict_genre": True}},
-    {"mood": "sad", "language_policy": {"mode": "strict", "languages": ["ru"]},
+    {"mood": "calm_sad", "language_policy": {"mode": "strict", "languages": ["ru"]},
      "tuning": {"genres": ["rock"], "strict_genre": True}},
 ])
 async def test_strict_wave_starts_without_waiting_for_remote_sources(env, monkeypatch, options):
@@ -146,7 +146,7 @@ async def test_strict_wave_starts_without_waiting_for_remote_sources(env, monkey
         for i in range(10):
             session.add(Track(uid=f"fast-{i}", path=f"fast-{i}.flac", nd_song_id=f"fast-{i}",
                               artist=f"Артист {i}", title=f"Песня {i}", fingerprint=f"fast-{i}",
-                              duration_s=200, genre="Art Rock; Sad" if i < 7 else "Jazz; Sad",
+                              duration_s=200, genre="Art Rock; Sad; Calm" if i < 7 else "Jazz; Sad; Calm",
                               vocal_language_tags=["ru"] if i >= 2 else ["en"]))
     try:
         result = await asyncio.wait_for(client.post("/api/wave/start", json=options), timeout=3)

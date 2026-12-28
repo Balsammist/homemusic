@@ -295,3 +295,37 @@ def test_artist_confidence_and_wave_fatigue_are_separate():
             assert 0 < state.skips["alpha"] < 1
     assert 1 < state.skips["alpha"] <= 2
     assert not wave.State(taste_model="v2").skips
+
+
+def test_continuous_session_changes_rank_then_recovers():
+    from dataclasses import asdict
+
+    from app.mixes import wave
+    from tests.test_wave import cand
+
+    first, second = cand(100, "Alpha", score=1.8), cand(101, "Beta", score=1.)
+    state = wave.State(taste_model="v2")
+    profile = calculate_profile(TasteSnapshot(1), now=NOW, timezone="UTC", continuous=True)
+
+    def next_pick():
+        wave._session_weights(state, profile)
+        return wave.pick(state, profile, "normal", {}, n=1, candidates=[first, second])[0]
+
+    def react(i, kind, artist, seconds):
+        row = event(str(i), kind, at=NOW + timedelta(seconds=i), ref=f"dz:{i}", duration_s=180,
+                    position_s=seconds, listened_ms=seconds*1000, context="wave:1")
+        state.signals[row.event_id] = {**asdict(row), "key": row.ref, "artist": artist,
+                                       "ts": row.ts.isoformat(), "received_at": row.received_at.isoformat()}
+
+    assert next_pick() is first
+    react(1, "skip", "alpha", 2)
+    assert next_pick() is first
+    react(2, "skip", "alpha", 2)
+    assert next_pick() is second
+    react(3, "skip", "alpha", 2)
+    assert next_pick() is second
+    assert state.skips["alpha"] == 2
+    for i in range(4, 8):
+        react(i, "finish", "gamma", 180)
+    assert next_pick() is first
+    assert state.skips["alpha"] == pytest.approx(2 * .8**4)

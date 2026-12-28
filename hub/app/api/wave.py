@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from uuid import NAMESPACE_URL, uuid4, uuid5
 from typing import Annotated
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import delete, select, text, update
@@ -11,7 +11,15 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import (
-    PlayEventsOut, WaveNextIn, WaveOffer, WaveOut, WavePresetId, WavePresetIn, WavePresetOut, WaveStartIn, WaveTrackOut,
+    PlayEventsOut,
+    WaveNextIn,
+    WaveOffer,
+    WaveOut,
+    WavePresetId,
+    WavePresetIn,
+    WavePresetOut,
+    WaveStartIn,
+    WaveTrackOut,
 )
 from app.auth import current_user
 from app.db import get_session, session_scope

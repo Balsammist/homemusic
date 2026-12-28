@@ -81,8 +81,15 @@ async def test_published_mood(env, monkeypatch, mood):
     async with session_scope() as s:
         await personal_store.publish(s, user_id=p.user_id, period=NOW.date(), job_id=1, basis=basis, directions=groups)
     async with session_scope() as s:
-        refs = (await s.scalars(select(MixItem.ref).order_by(MixItem.position))).all()
+        items = (await s.scalars(select(MixItem).order_by(MixItem.position))).all()
+    refs = [item.ref for item in items]
     print("mix", mood, refs)
+    for item in items:
+        evidence = item.features_json["mood_evidence"]
+        assert evidence["affinity"] == "artist" and evidence["version"] == "mood-1"
+        parts = item.features_json["score_parts"]
+        assert parts["total"] == pytest.approx(item.score)
+        assert sum(v for k, v in parts.items() if k not in ("total", "maturity")) == pytest.approx(item.score)
     assert set(refs) == {f"dz:{i}" for i, _, energy, tone in CASES if mood in (energy, tone) and i != 5014}
 
 
@@ -150,3 +157,45 @@ async def test_audio_cache_is_local_versioned_and_bounded(env, monkeypatch):
     assert len(await moods.library_candidates("calm_sad")) == 4
     assert await mood_audio.enrich() == 2
     assert await mood_audio.enrich() == 0
+
+
+async def test_mood_evidence_follows_the_playable_edition(env):
+    from app.mixes import moods
+    from app.models import Track
+    from tests.test_wave import cand
+
+    async with session_scope() as s:
+        s.add(Track(uid="local", path="own.wav", nd_song_id="local", fingerprint="local",
+                    artist="Band", title="Studio", genre="Rock; Calm", isrc="USABC1234567"))
+    c = cand(5003)
+    c.nd_song_id = "local"
+    tags = {"nd:local": {"rock", "calm", "sad"}, c.track.ref: {"happy"}}
+    ids = {"nd:local": "studio", c.track.ref: "studio"}
+    result = (await moods.resolve([c], tags, ids))[c.track.ref]
+    assert result.accepts("calm_sad") and not result.accepts("happy")
+    assert result.recording == "mb:studio"
+    assert set(result.sources) == {"file:nd:local:calm", "lastfm:studio:sad"}
+    ids[c.track.ref] = "concert"
+    assert not (await moods.resolve([c], tags, ids))[c.track.ref].accepts("calm")
+    c.track = c.track.model_copy(update={"isrc": "GBBKS1700120"})
+    assert not (await moods.resolve([c], tags, {}))[c.track.ref].accepts("sad")
+
+
+def test_audio_requires_three_non_silent_consistent_windows(tmp_path, monkeypatch):
+    import math
+    import struct
+    from types import SimpleNamespace
+
+    from app.mixes import mood_audio
+
+    path = tmp_path / "fixture.wav"
+    path.touch()
+    def pcm(hz, amplitude):
+        return struct.pack("<8000h", *(int(amplitude * math.sin(i * math.tau * hz / 8000)) for i in range(8000)))
+
+    quiet, loud = pcm(110, 1300), pcm(1500, 24000)
+    for windows, expected in [([quiet]*3, "calm"), ([loud]*3, "energetic"),
+                              ([quiet, loud, loud], None), ([quiet, quiet, bytes(16000)], None)]:
+        stream = iter(windows)
+        monkeypatch.setattr(mood_audio.subprocess, "run", lambda *a, stream=stream, **kw: SimpleNamespace(stdout=next(stream)))
+        assert mood_audio.measure(tmp_path, path.name, 180).get("energy") == expected

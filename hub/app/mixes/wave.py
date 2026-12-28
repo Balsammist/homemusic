@@ -1280,6 +1280,8 @@ def _batch(sid: str, rt: Runtime, seed: dict[str, Any] | None, tracks: list[buil
     rule_version = "v3-wave-1" if rt.state.tuning or rt.state.preset_id or policy or rt.state.mood else rt.state.taste_model
     if rt.state.mood:
         rule_version = moods.VERSION
+    if isinstance(rt.profile, V2Profile) and rt.profile.continuous:
+        rule_version += "-continuous"
     return Batch(sid, title_of(seed), rt.mode, seed, tracks, pending, recorded, policy, observations, deficit,
                  rt.state.mood, rt.state.buffer_revision, rt.state.preset_id, rt.state.preset_revision,
                  rule_version, rt.state.last_request_id, bool(rt.state.tuning and rt.state.tuning.strict_genre),

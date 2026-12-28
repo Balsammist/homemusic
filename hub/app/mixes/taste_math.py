@@ -29,7 +29,7 @@ def recommended(context: str | None) -> bool:
 
 
 def self_selected(context: str | None) -> bool:
-    return bool(context and context.split(":", 1)[0] in {"album", "playlist", "search", "artist", "track", "library"})
+    return bool(context and context.split(":", 1)[0] in {"album", "playlist", "search", "artist", "track", "library", "queue"})
 
 
 def visible_events(snapshot: TasteSnapshot, now: datetime, mode: str) -> tuple[TasteEvent, ...]:
@@ -192,9 +192,9 @@ def _real_actions(events, subjects, index):
 def calculate_profile(snapshot: TasteSnapshot, *, now: datetime, timezone: str,
                       mode: Literal["occurred-at", "available-at"] = "occurred-at",
                       trace: Trace | None = None, continuous: bool = False) -> V2Profile:
-    """Online M4 only. Offline hypotheses are deliberately exposed by a different function. `trace` (the admin's
-    breakdown) only observes: the profile is the same with and without it."""
-    return _calculate(snapshot, now=now, timezone=timezone, mode=mode, experiment="continuous" if continuous else None, trace=trace)
+    """Online v2 with optional continuous feedback. Tracing never changes the profile."""
+    return _calculate(snapshot, now=now, timezone=timezone, mode=mode,
+                      experiment="continuous" if continuous else None, trace=trace)
 
 
 def calculate_offline(snapshot: TasteSnapshot, *, now: datetime, timezone: str, experiment: str,
@@ -233,7 +233,8 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
     subjects.extend(Subject("track", (f"ref:{ref}", f"nd:{nd}"), ref, nd) for ref, nd in sorted(pairs))
     index = AliasIndex(events, subjects)
     state = fold(events, subjects, now)
-    p = V2Profile(snapshot.user_id, now, timezone=timezone, continuous=continuous, favorite_states=state, limitations=snapshot.limitations)
+    p = V2Profile(snapshot.user_id, now, timezone=timezone, continuous=continuous,
+                  favorite_states=state, limitations=snapshot.limitations)
     if snapshot.user_id in snapshot.excluded_user_ids:
         p.clock = ActiveClock.from_counts({}, timezone)
         return p

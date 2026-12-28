@@ -2914,7 +2914,7 @@ impl Ui {
                     .filter(|item| matches!(item, Item::Track(_)))
                     .count();
                 self.set_page_queue_source(&queue, explicit_collection);
-                self.user_queue_end.set(p);
+                self.user_queue_end.set(0);
                 *self.queue_original.borrow_mut() = queue.clone();
                 *self.queue.borrow_mut() = queue;
                 self.play_index(p);

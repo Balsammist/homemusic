@@ -63,6 +63,7 @@ impl Ui {
     pub(super) fn listening_context(route: &str) -> &'static str {
         if Self::is_album(route) || route == "album" { "album" }
         else if route.starts_with("search:") || route == "search" { "search" }
+        else if route.starts_with("artist:") || route == "artist" { "artist" }
         else if route == "mix" || route == "mix:daily" { "mix:daily" }
         else if route.starts_with("personal:") || route == "mix:personal" { "mix:personal" }
         else if route.starts_with("/api/playlists/") || route == "playlist" { "playlist" }

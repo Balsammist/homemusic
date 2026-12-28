@@ -228,7 +228,8 @@ impl Ui {
                     }
                     u.invalidate_continuation();
                     u.set_queue_source(&u.title.text());
-                    u.user_queue_end.set(index);
+                    u.queue_context.set("artist");
+                    u.user_queue_end.set(0);
                     *u.wave.borrow_mut() = None;
                     *u.queue_original.borrow_mut() = tracks.as_ref().clone();
                     *u.queue.borrow_mut() = tracks.as_ref().clone();

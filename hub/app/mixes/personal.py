@@ -269,6 +269,7 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
                 candidates.setdefault(track.ref, build.Cand(track, {"mood_playlist": pos}))
     await build.link_library(candidates)
     anchor_refs = {t.ref for t in hydrated.values()} | prior_refs
+    edition_seed = str(refresh.job_id) if refresh else f"{user.id}:{period}"
     kept = []
     for candidate in candidates.values():
         track = candidate.track
@@ -280,11 +281,11 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
         reason = build.keep_reason(candidate, profile, cfg)
         if reason is None or (reason == "recent" and candidate.track.ref in anchor_refs):
             candidate.score = build.score(candidate, cfg.weights, profile)
-            if refresh:
-                digest = hashlib.sha256(f"{refresh.job_id}|{track.ref}".encode()).digest()
-                candidate.score += int.from_bytes(digest[:2], "big") / 65535 * .25
-                if track.ref in prior_refs:
-                    candidate.score -= .20
+            # Keep the variation stable within an edition, including when the sources return a cached pool.
+            digest = hashlib.sha256(f"{edition_seed}|{track.ref}".encode()).digest()
+            candidate.score += int.from_bytes(digest[:2], "big") / 65535 * .25
+            if track.ref in prior_refs:
+                candidate.score -= .20
             kept.append(candidate)
     kept.sort(key=lambda c: (-c.score, c.track.ref))
     supplements = [c for c in kept if c.track.ref not in primary_refs]

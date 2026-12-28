@@ -1030,3 +1030,65 @@ async def test_hitmoz_open_stream_retries_same_range_on_another_mirror(monkeypat
                 assert good.calls.last.request.headers["accept-language"].startswith("ru")
             finally:
                 await resp.aclose()
+
+
+@pytest.mark.parametrize("invalid", ["full-body", "wrong-offset", "changed-etag", "dropped-body"])
+async def test_hitmoz_resumes_on_third_mirror_with_the_original_bytes(env, monkeypatch, invalid):
+    from app import listen
+    from app.config import HitmozCfg
+    from app.providers.hitmoz import HitmozProvider
+    from app.services import svc
+
+    client, mock = env["client"], env["mock"]
+    mirrors = ["first.test", "second.test", "third.test"]
+    provider = HitmozProvider(HitmozCfg(domains=mirrors), client=env["hm"].client)
+    monkeypatch.setitem(svc.providers, "hitmoz", provider)
+    path = "/get/music/20250814/song_1.mp3"
+    file = cand("1", "https://first.test" + path).model_copy(update={"enriched": True})
+    await listen.remember_files([file])
+
+    def tagged(response: httpx.Response) -> httpx.Response:
+        response.headers["etag"] = '"recording"'
+        return response
+
+    def first(req: httpx.Request) -> httpx.Response:
+        if req.headers["range"] == "bytes=0-":
+            return tagged(partway(req, 1000, drop=True))
+        return httpx.Response(503)
+
+    def second(req: httpx.Request) -> httpx.Response:
+        assert req.headers["range"] == "bytes=1000-"
+        if invalid == "full-body":
+            return httpx.Response(200, content=AUDIO, headers={"content-type": "audio/mpeg"})
+        if invalid == "dropped-body":
+            return tagged(partway(req, 0, drop=True))
+        response = tagged(ranged(req))
+        if invalid == "wrong-offset":
+            response.headers["content-range"] = f"bytes 999-{len(AUDIO) - 2}/{len(AUDIO)}"
+        else:
+            response.headers["etag"] = '"different"'
+        return response
+
+    mock.get("https://first.test" + path).mock(side_effect=first)
+    bad = mock.get("https://second.test" + path).mock(side_effect=second)
+    good = mock.get("https://third.test" + path).mock(side_effect=lambda req: tagged(ranged(req)))
+    response = await client.get("/api/listen/stream", params={"ref": "file:hitmoz:1", "compare": 1})
+    assert response.status_code == 200 and response.content == AUDIO
+    assert bad.call_count == good.call_count == 1
+    assert good.calls.last.request.headers["range"] == "bytes=1000-"
+
+
+async def test_failed_body_before_the_first_byte_moves_to_another_candidate(env, monkeypatch):
+    from app import listen
+
+    client, hm, mock = env["client"], env["hm"], env["mock"]
+    monkeypatch.setattr(listen, "COPY_RESUMES", 1)
+    broken = mock.get("https://broken.test/a.mp3").mock(side_effect=lambda req: partway(req, 0, drop=True))
+    hm.cands = [
+        cand("1", "https://broken.test/a.mp3"),
+        cand("2", "https://cdn.test/good.mp3", bitrate=256),
+    ]
+    response = await client.get("/api/listen/stream", params={"ref": "dz:100", "compare": 1})
+    assert response.status_code == 200 and response.content == AUDIO
+    assert broken.call_count == 2
+    assert (await listen.choose("dz:100")).candidate.provider_id == "2"

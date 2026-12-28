@@ -54,10 +54,28 @@ impl Gesture {
 }
 
 fn nested_scroll(ui: &Ui, controller: &gtk::EventControllerScroll) -> bool {
-    let Some((x, y)) = controller.current_event().and_then(|e| e.position()) else {
+    let Some(event) = controller.current_event() else {
         return true;
     };
-    let mut target = ui.window.pick(x, y, gtk::PickFlags::DEFAULT);
+    let event_surface = event.surface();
+    let Some(surface) = ui
+        .window
+        .surface()
+        .filter(|surface| Some(surface) == event_surface.as_ref())
+    else {
+        return true;
+    };
+    // Scroll events can omit coordinates on Wayland. The seat's pointer
+    // tracks the position even when the event comes from its scroll device.
+    let position = event.position().or_else(|| {
+        let pointer = event.seat()?.pointer()?;
+        surface.device_position(&pointer).map(|(x, y, _)| (x, y))
+    });
+    let Some((x, y)) = position else {
+        return true;
+    };
+    let (offset_x, offset_y) = ui.window.surface_transform();
+    let mut target = ui.window.pick(x + offset_x, y + offset_y, gtk::PickFlags::DEFAULT);
     while let Some(widget) = target {
         if widget == ui.navigation_stage {
             return false;

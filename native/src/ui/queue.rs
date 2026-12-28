@@ -515,6 +515,7 @@ impl Ui {
             });
             let context = gtk::GestureClick::new();
             context.set_button(3);
+            context.set_propagation_phase(gtk::PropagationPhase::Capture);
             let weak = item.downgrade();
             let ui = u.clone();
             context.connect_pressed(move |g, _, x, y| {
@@ -523,6 +524,7 @@ impl Ui {
                         if let QueueRow::Track(index, track) = &*obj.borrow::<QueueRow>()
                             && let Some(w) = g.widget()
                         {
+                            g.set_state(gtk::EventSequenceState::Claimed);
                             ui.context_item(Item::Track(track.clone()), *index, &w, x, y);
                         }
                     }
@@ -775,12 +777,14 @@ impl Ui {
             button.set_child(Some(&row));
             let context = gtk::GestureClick::new();
             context.set_button(3);
+            context.set_propagation_phase(gtk::PropagationPhase::Capture);
             let owner = Rc::downgrade(&ui);
             let binding = item.downgrade();
             context.connect_pressed(move |gesture, _, x, y| {
                 if let (Some(ui), Some(track), Some(widget)) =
                     (owner.upgrade(), history_track(&binding), gesture.widget())
                 {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
                     ui.context_item(Item::Track(track), 0, &widget, x, y);
                 }
             });

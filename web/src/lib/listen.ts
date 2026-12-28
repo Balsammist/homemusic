@@ -155,6 +155,8 @@ let audio: HTMLAudioElement | null = null;
 export const listenAudio = (): HTMLAudioElement | null => audio;
 let pendingSeek = 0;
 let resolving: AbortController | null = null;
+let skipFailedTrack = false;
+let consecutiveWaveFailures = 0;
 let prefetching: { ref: string; ctl: AbortController } | null = null;
 /** Seconds into a track after which ⏮ restarts it instead of going to the previous one. */
 const RESTART_AFTER_S = 3;
@@ -337,6 +339,7 @@ function el(): HTMLAudioElement {
   a.addEventListener('durationchange', sync);
   a.addEventListener('play', pauseNative);
   a.addEventListener('playing', () => {
+    consecutiveWaveFailures = 0;
     set({ phase: 'playing', error: null });
     refreshInfo();
     reportStart();
@@ -366,7 +369,7 @@ function el(): HTMLAudioElement {
     else set({ phase: 'ended' });
   });
   a.addEventListener('error', () => {
-    if (a.getAttribute('src')) { reportEnd(false, true); set({ phase: 'error', error: state.error ?? 'Не удалось воспроизвести' }); }
+    if (a.error && a.getAttribute('src') && state.phase !== 'error') playbackFailed('Не удалось воспроизвести');
   });
   // the app's player started: one player on screen, so this one closes (the app shows its own again)
   window.addEventListener(NATIVE_PLAYING_EVENT, stopListening);
@@ -381,6 +384,17 @@ function play(a: HTMLAudioElement) {
   });
 }
 
+function playbackFailed(message: string, previewAvailable = false) {
+  reportEnd(false, true);
+  if (skipFailedTrack && state.info?.kind !== 'preview' && hasNext(state) &&
+    (!onWave() || consecutiveWaveFailures++ < 3)) {
+    start(state.queue, state.index + 1, true);
+    return;
+  }
+  set({ phase: 'error', error: message, previewAvailable });
+  audio?.pause();
+}
+
 /** `auto`: reached by the previous track ending; a track that can't be played is then skipped. */
 function start(queue: readonly ListenTrack[], index: number, auto = false, position = 0, autoplay = true) {
   const track = queue[index];
@@ -392,6 +406,8 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   resolving?.abort();
   const ctl = new AbortController();
   resolving = ctl;
+  if (!auto) consecutiveWaveFailures = 0;
+  skipFailedTrack = autoplay && (auto || listContext.startsWith('wave:'));
   pendingSeek = position;
   set({ track, queue, index, context: listContext, phase: autoplay ? 'resolving' : 'paused', info: null, error: null, previewAvailable: false, position, duration: track.duration_s ?? 0 });
   a.src = listenStreamUrl(playbackRef);
@@ -409,11 +425,10 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
       prefetchNext();
     },
     (e: unknown) => {
-      if (isAbort(e) || resolving !== ctl) return;
-      if (auto && hasNext(state)) return void start(state.queue, state.index + 1, true);
-      set({ phase: 'error', error: errorMessage(e),
-        previewAvailable: e instanceof ApiError && e.status === 503 && playbackRef.startsWith('dz:') });
-      a.pause();
+      if (isAbort(e) || resolving !== ctl || state.phase === 'playing') return;
+      const previewAvailable = e instanceof ApiError && e.status === 503 && playbackRef.startsWith('dz:');
+      if (state.phase === 'error') set({ error: errorMessage(e), previewAvailable });
+      else playbackFailed(errorMessage(e), previewAvailable);
     },
   );
 }

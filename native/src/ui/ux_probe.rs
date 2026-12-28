@@ -18,7 +18,10 @@ pub(super) fn state(ui: &Ui) -> Value {
         if w.is_mapped()
             && (w.has_css_class("media-link")
                 || w.has_css_class("media-card")
+                || w.has_css_class("album-tile")
                 || w.has_css_class("card-play")
+                || w.has_css_class("home-card-open")
+                || w.has_css_class("home-card-play")
                 || w.has_css_class("resize-line")
                 || w.widget_name().starts_with("artist-album-count:")
                 || matches!(
@@ -27,7 +30,7 @@ pub(super) fn state(ui: &Ui) -> Value {
                         | "track-row-loading-indicator" | "track-row-playing-level"
                 ))
         {
-            controls.push(json!({"name":w.widget_name().as_str(),"classes":w.css_classes().iter().map(|s|s.as_str()).collect::<Vec<_>>(),"text":w.downcast_ref::<gtk::Label>().map(|l|l.text().to_string()),"rect":bounds,"focusable":w.is_focusable(),"can_target":w.can_target(),"color":w.color().to_string()}));
+            controls.push(json!({"name":w.widget_name().as_str(),"classes":w.css_classes().iter().map(|s|s.as_str()).collect::<Vec<_>>(),"text":w.downcast_ref::<gtk::Label>().map(|l|l.text().to_string()),"rect":bounds,"focusable":w.is_focusable(),"focused":w.has_focus(),"opacity":w.opacity(),"can_target":w.can_target(),"color":w.color().to_string()}));
         }
         if w.is_mapped() {
             if let Some(sc) = w.downcast_ref::<gtk::ScrolledWindow>() {

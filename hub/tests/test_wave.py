@@ -829,6 +829,7 @@ async def test_personal_worker_publishes_stable_snapshots_with_local_identity(en
     from types import SimpleNamespace
 
     from sqlalchemy import update
+
     from app.catalog.models import CatalogTrack
     from app.db import session_scope
     from app.mixes import genres, personal_store
@@ -856,11 +857,12 @@ async def test_personal_worker_publishes_stable_snapshots_with_local_identity(en
         env["nd"].songs[str(i)] = {"id": str(i), "title": f"Track {i}", "artist": f"Artist {i//2}",
                                   "duration": 180 + i, "albumId": f"local-album-{i // 2}", "coverArt": f"cover-{i}"}
     monkeypatch.setattr(personal_store, "build_profile", build_profile)
+    monkeypatch.setattr(personal_store, "period_at", lambda hour, now=None: NOW.date())
     monkeypatch.setattr("app.mixes.taste_select.prepare", prepare)
     async def more():
         return [CatalogTrack(ref=f"hm:{index}", source="hm", id=str(index), title=f"Catalog song {index}",
                              artist=f"Catalog artist {index}", album_title=f"Catalog album {index}", duration_s=200)
-                for index in range(6)]
+                for index in range(90)]
 
     async def evidence(refs):
         return {ref: {"ambient"} for ref in refs & {"hm:0", "hm:1"}}
@@ -925,6 +927,10 @@ async def test_personal_worker_publishes_stable_snapshots_with_local_identity(en
     assert len(prepared) == 3
     assert {g["id"] for g in rebuilt["groups"]} == {g["id"] for g in body["groups"]}
     assert next(g["title"] for g in rebuilt["groups"] if g["id"] == group_id) == "Моя подборка"
+    # The generators still return the same pool, but the daily edition should rotate it.
+    assert {t["ref"] for t in rebuilt["groups"][0]["tracks"]} != {
+        t["ref"] for t in body["groups"][0]["tracks"]
+    }
     async with session_scope() as s:
         assert await personal_store.publish(s, user_id=env["admin"], period=NOW.date(), job_id=later.id + 1,
                                             basis="artists", directions=[]) is None

@@ -42,6 +42,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 import httpx
 from sqlalchemy import select
@@ -138,6 +139,17 @@ class _Job:
     prio: Priority
 
 
+@dataclass(frozen=True)
+class _Representation:
+    size: int | None
+    etag: str | None
+
+    @classmethod
+    def from_response(cls, response: httpx.Response) -> _Representation:
+        etag = response.headers.get("etag", "")
+        return cls(_total_size(response), etag if etag.startswith('"') else None)
+
+
 @dataclass(eq=False)
 class _Copy:
     """The server copy of a picked file: downloaded to the Hub's disk, read by streams while it grows."""
@@ -147,6 +159,7 @@ class _Copy:
     prio: Priority  # background: loaded ahead; it yields to copies of played tracks
     media_type: str = "audio/mpeg"
     size: int | None = None  # from the first upstream response
+    representation: _Representation | None = None
     have: int = 0  # bytes on disk
     done: bool = False
     failed: ListenError | None = None
@@ -265,7 +278,7 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
                 _heard(c)
             return _variant(c, known)
         cp = _server_copy(c, background=ahead)
-        await cp.until(lambda cp=cp: cp.size is not None or cp.settled())
+        await cp.until(lambda cp=cp: cp.have > 0 or (ahead and cp.size is not None) or cp.settled())
         if cp.failed is None or cp.have:
             if not comparison:
                 _heard(c)
@@ -277,10 +290,16 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
             if media := await _from_copy(c, cp, range_header, foreground=not ahead):
                 return replace(media, variant=variant) if lite else media
             break
-        if retry:
+        if retry or is_file_ref(ref):
             raise cp.failed
+        if c.alternates:
+            _next_candidate(c)
+            continue
         c = await choose(ref, background=ahead, stale=c)
-    resp, src = await open_stream(c, range_header)
+    resp, src = await open_stream(
+        c, range_header, pinned=cp.cand if c.kind == "full" and cp.have else None,
+        resume=cp.representation if c.kind == "full" and cp.have else None,
+    )
     if not comparison:
         _heard(c)
     media = _upstream_media(c, resp, src)
@@ -439,20 +458,36 @@ async def file_candidate(ref: str) -> Candidate | None:
     return c.candidate if c is not None else None
 
 
-async def open_stream(choice: Choice, range_header: str | None) -> tuple[httpx.Response, StreamSource]:
-    """Upstream response (not read yet) for the client's Range. A link that stopped working (expired CDN URL,
-    dead mirror) is renewed from the candidate once; a candidate that still doesn't open gives way to the next."""
+def _next_candidate(choice: Choice) -> None:
+    choice.candidate = choice.alternates.pop(0)
+    choice.source = None
+    choice.verified = choice.candidate.enriched
+    _spawn(_save(choice))
+
+
+async def open_stream(
+    choice: Choice, range_header: str | None, *, pinned: Candidate | None = None,
+    resume: _Representation | None = None, failed_urls: set[str] | None = None,
+) -> tuple[httpx.Response, StreamSource]:
+    """Open the requested range, renewing stale links and trying available mirrors.
+
+    A continuation is bound to the candidate and representation already used by the player.
+    """
     last = ""
     while True:
         cand = choice.candidate
-        failed_url = None
-        for _ in range(2):
+        if pinned is not None and not _same_file(cand, pinned):
+            raise ListenError(502, "Файл трека сменился")
+        attempted = set(failed_urls or ())
+        provider = svc.providers.get(cand.provider) if cand else None
+        attempts = max(2, len(provider.cfg.domains) + 1) if isinstance(provider, HitmozProvider) else 2
+        for _ in range(attempts):
             try:
-                src = choice.source or await _upstream(choice, failed_url)
+                src = choice.source or await _upstream(choice, attempted)
             except ListenError as e:
                 last = str(e)
                 break
-            failed_url = src.url
+            attempted.add(src.url)
             headers = httpx.Headers(src.client.headers)  # the provider's own (hitmoz: Accept-Language)
             headers.update(src.headers)
             headers["Accept-Encoding"] = "identity"
@@ -467,23 +502,27 @@ async def open_stream(choice: Choice, range_header: str | None) -> tuple[httpx.R
                 choice.source = None
                 continue
             ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
-            if resp.status_code == 416 or (
+            playable = resp.status_code == 416 or (
                 resp.status_code in (200, 206)
                 and (ctype.startswith(_PLAYABLE_TYPES) or ctype in ("", "application/octet-stream"))
-            ):
+            )
+            if playable and _valid_span(resp, range_header, resume):
+                if cand is not choice.candidate and not _same_file(cand, choice.candidate):
+                    await resp.aclose()
+                    break
                 choice.source = replace(src, url=str(resp.url))  # later Range requests skip the redirects
                 return resp, src
             last = f"HTTP {resp.status_code} {ctype}".strip()
             await resp.aclose()
             choice.source = None
-        if choice.candidate is cand:  # (a concurrent request may have moved on already)
+        if pinned is not None:
+            raise ListenError(502, f"Не удалось продолжить передачу файла ({last})")
+        if choice.candidate is cand or _same_file(cand, choice.candidate):
             if choice.kind != "full" or not choice.alternates:
                 raise ListenError(502, f"Источник не отдаёт файл ({last})")
             log.info("listen %s: %s does not open (%s), next file", choice.ref, cand.page_url if cand else "", last)
-            choice.candidate = choice.alternates.pop(0)
-            choice.source = None
-            choice.verified = choice.candidate.enriched
-            _spawn(_save(choice))
+            _next_candidate(choice)
+        failed_urls = None
 
 
 def _media_client() -> httpx.AsyncClient:
@@ -802,7 +841,8 @@ async def _resolve_hitmoz(ref: str, id_: str, probe: bool) -> Choice:
         cand = await svc.providers["hitmoz"].enrich(cand)
     except Exception as e:
         raise ListenError(502, f"hitmoz: {e}") from e
-    choice = Choice(ref, "full", "", str(cand.extra.get("full_title") or ""), cand.duration_s, candidate=cand,
+    choice = Choice(ref, "full", cand.artist, cand.title or str(cand.extra.get("full_title") or ""),
+                    cand.duration_s, candidate=cand,
                     verified=True)
     if probe and not await _opens(choice):
         raise ListenError(404, "Файл трека недоступен")
@@ -840,7 +880,7 @@ async def _opens(choice: Choice) -> bool:
     return resp.status_code in (200, 206)
 
 
-async def _upstream(choice: Choice, failed_url: str | None = None) -> StreamSource:
+async def _upstream(choice: Choice, attempted: set[str] | None = None) -> StreamSource:
     global _http
     if choice.kind == "full":
         assert choice.candidate is not None
@@ -848,8 +888,8 @@ async def _upstream(choice: Choice, failed_url: str | None = None) -> StreamSour
         if provider is None:
             raise ListenError(404, "Источник отключён")
         try:
-            if failed_url and isinstance(provider, HitmozProvider):
-                return await provider.stream(choice.candidate, failed_url=failed_url)
+            if isinstance(provider, HitmozProvider):
+                return await provider.stream(choice.candidate, attempted=attempted)
             return await provider.stream(choice.candidate)
         except Exception as e:
             raise ListenError(502, str(e)) from e
@@ -963,8 +1003,9 @@ def _server_copy(c: Choice, *, background: bool) -> _Copy:
     for ref in [r for r, old in _copies.items() if old.failed or (old.done and not old.path.is_file())]:
         del _copies[ref]
     assert c.candidate is not None
-    cp = _Copy(c.candidate, get_settings().staging_dir / LOCAL_DIR / _local_name(c.ref) / COPY_NAME,
-               Priority(background))
+    # A replaced copy may still have readers. Give the new download its own file.
+    path = get_settings().staging_dir / LOCAL_DIR / _local_name(c.ref) / f"{COPY_NAME}-{uuid4().hex}"
+    cp = _Copy(c.candidate, path, Priority(background))
     cp.task = _spawn(_download_copy(c, cp), prio=cp.prio)
     _copies[c.ref] = cp
     _stir()
@@ -1013,35 +1054,44 @@ async def _download_copy(c: Choice, cp: _Copy) -> None:
         await asyncio.to_thread(cp.path.parent.mkdir, parents=True, exist_ok=True)
         f = await asyncio.to_thread(open, cp.path, "wb", buffering=0)  # unbuffered: readers see every byte written
         drops = 0
+        failed_urls: set[str] = set()
         while not cp.done:
-            if not _same_file(c.candidate, cp.cand):
-                if cp.have:
-                    raise ListenError(502, "Файл трека сменился")
-                cp.cand = c.candidate  # the first file didn't open: the pick moved on to the next one
-            resp, src = await open_stream(c, f"bytes={cp.have}-")
+            resp, src = await open_stream(
+                c, f"bytes={cp.have}-", pinned=cp.cand if cp.have else None,
+                resume=cp.representation, failed_urls=failed_urls,
+            )
             try:
                 if resp.status_code == 416:
                     raise ListenError(502, "Источник не отдаёт файл (HTTP 416)")
-                if resp.status_code == 200 and cp.have:  # the Range was ignored: start over
-                    await asyncio.to_thread(f.truncate, 0)
-                    await asyncio.to_thread(f.seek, 0)
-                    cp.have = 0
-                if cp.size is None:
-                    cp.size = _total_size(resp)
-                    ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
-                    cp.media_type = ctype if ctype.startswith("audio/") else src.media_type
-                    await cp.changed()
+                initial = cp.have
                 async for chunk in resp.aiter_raw():
+                    if not chunk:
+                        continue
+                    if not cp.have:
+                        cp.cand = c.candidate  # opening may have selected an alternate
+                        cp.representation = _Representation.from_response(resp)
+                        cp.size = cp.representation.size
+                        ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                        cp.media_type = ctype if ctype.startswith("audio/") else src.media_type
+                        await cp.changed()
                     await _yield_to_played(cp)
                     await asyncio.to_thread(_write_all, f, chunk)
                     cp.have += len(chunk)
                     drops = 0
+                    failed_urls.clear()
                     await cp.changed()
+                if cp.have == initial:
+                    raise httpx.RemoteProtocolError("upstream sent no audio bytes")
             except httpx.TransportError as e:
                 drops += 1
                 if drops > COPY_RESUMES:
                     raise ListenError(502, f"Источник обрывает передачу файла: {e!r}") from e
                 log.info("listen %s: upstream dropped at %d of %s bytes (%r), resuming", c.ref, cp.have, cp.size, e)
+                failed_urls.add(src.url)
+                if c.source is not None and c.source.url == str(resp.url):
+                    c.source = None
+                if cp.size is not None and cp.have == cp.size:
+                    cp.done = True
                 continue
             finally:
                 await resp.aclose()
@@ -1077,6 +1127,28 @@ def _total_size(resp: httpx.Response) -> int | None:
         return int(total) if total.isdigit() else None
     length = resp.headers.get("content-length", "")
     return int(length) if length.isdigit() else None
+
+
+def _valid_span(resp: httpx.Response, requested: str | None, resume: _Representation | None) -> bool:
+    if resp.status_code == 416:
+        size = resp.headers.get("content-range", "").removeprefix("bytes */")
+        return resume is None and size.isdigit() and int(size) > 0 and _byte_range(requested, int(size)) is False
+    if resp.status_code == 206:
+        span, size = _span(resp), _total_size(resp)
+        if span is None or span[0] > span[1]:
+            return False
+        expected = _byte_range(requested, size if size is not None else span[1] + 1)
+        if (size is not None and span[1] >= size) or expected is False:
+            return False
+        if expected and (span[0] != expected[0] or span[1] > expected[1]):
+            return False
+    if resume is None:
+        return True
+    actual = _Representation.from_response(resp)
+    return (
+        resp.status_code == 206 and actual.size is not None and actual.size == resume.size
+        and (resume.etag is None or resume.etag == actual.etag)
+    )
 
 
 def _byte_range(header: str | None, size: int) -> tuple[int, int] | Literal[False] | None:
@@ -1145,9 +1217,9 @@ async def _read_copy(c: Choice, cp: _Copy, first: int, last: int, *, foreground:
             if not cp.readers and not cp.settled():
                 cp.prio.background = True  # nobody plays it any more (a skip): a played track's copy goes first
                 _stir()
-    if pos <= last and _same_file(c.candidate, cp.cand):
-        resp, _ = await open_stream(c, f"bytes={pos}-{last}")
-        async for chunk in _relay(c, resp):
+    if pos <= last:
+        resp, src = await open_stream(c, f"bytes={pos}-{last}", pinned=cp.cand, resume=cp.representation)
+        async for chunk in _relay(c, resp, src, last=last):
             yield chunk
 
 
@@ -1159,30 +1231,44 @@ def _read_at(f, pos: int, n: int) -> bytes:
 def _upstream_media(c: Choice, resp: httpx.Response, src: StreamSource) -> Media:
     headers = {k: resp.headers[k] for k in ("content-length", "content-range") if k in resp.headers}
     ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
-    return Media(c, body=_relay(c, resp), status=resp.status_code, headers=headers,
+    return Media(c, body=_relay(c, resp, src), status=resp.status_code, headers=headers,
                  media_type=ctype if ctype.startswith("audio/") else src.media_type, close=resp.aclose)
 
 
-async def _relay(c: Choice, resp: httpx.Response) -> AsyncIterator[bytes]:
+async def _relay(c: Choice, resp: httpx.Response, src: StreamSource, *, last: int | None = None) -> AsyncIterator[bytes]:
     """The upstream body; a connection the source drops midway is resumed from the byte it broke at."""
     span = _span(resp)
+    representation = _Representation.from_response(resp)
+    candidate = c.candidate
     pos = span[0] if span else 0
+    end = last if last is not None else span[1] if span else None
     drops = 0
+    failed_urls: set[str] = set()
     try:
         while True:
             try:
                 async for chunk in resp.aiter_raw():
                     pos += len(chunk)
                     drops = 0
+                    failed_urls.clear()
                     yield chunk
-                return
+                if end is None or pos > end:
+                    return
+                raise httpx.RemoteProtocolError("upstream ended before the requested range")
             except httpx.TransportError as e:
+                if end is not None and pos > end:
+                    return
                 drops += 1
-                if span is None or drops > COPY_RESUMES:
+                if end is None or drops > COPY_RESUMES:
                     raise
                 log.info("listen %s: upstream dropped at byte %d (%r), resuming", c.ref, pos, e)
+                failed_urls.add(src.url)
+                if c.source is not None and c.source.url == str(resp.url):
+                    c.source = None
             await resp.aclose()
-            resp, _ = await open_stream(c, f"bytes={pos}-{span[1]}")
+            resp, src = await open_stream(
+                c, f"bytes={pos}-{end}", pinned=candidate, resume=representation, failed_urls=failed_urls,
+            )
     finally:
         await resp.aclose()
 

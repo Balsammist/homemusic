@@ -16,6 +16,8 @@ impl Ui {
     ) {
         label.add_css_class("media-link");
         label.set_cursor_from_name(Some("pointer"));
+        // Plain GtkLabels skip Tab traversal even with focusable set.
+        label.set_selectable(true);
         label.set_focusable(true);
         label.set_can_target(true);
         label.set_halign(gtk::Align::Fill);
@@ -437,10 +439,12 @@ impl Ui {
         row.add_controller(activate_row);
         let click = gtk::GestureClick::new();
         click.set_button(3);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
         let u = self.clone();
         let data = Item::Track(track.clone());
         click.connect_pressed(move |g, _, x, y| {
             if let Some(anchor) = g.widget() {
+                g.set_state(gtk::EventSequenceState::Claimed);
                 u.context_item(data.clone(), index, &anchor, x, y);
             }
         });
@@ -482,6 +486,9 @@ pub(super) fn click_on_release(widget: &impl IsA<gtk::Widget>, action: impl Fn()
     let press = Rc::new(Cell::new(None::<(f64, f64)>));
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
+    if widget.as_ref().has_css_class("media-link") {
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    }
     let at = press.clone();
     click.connect_pressed(move |gesture, count, x, y| {
         let inside = gesture.widget().is_some_and(|widget| click_inside(&widget, x, y));

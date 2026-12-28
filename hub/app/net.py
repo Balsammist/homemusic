@@ -193,10 +193,10 @@ def make_direct_fallback(*, headers: dict[str, str] | None = None) -> httpx.Asyn
 
 
 async def _catalog_request(
-    client: httpx.AsyncClient, direct: httpx.AsyncClient, method: str, url: str, **kwargs,
+    client: httpx.AsyncClient, direct: httpx.AsyncClient, method: str, url: str, *, proxy_timeout_s: float, **kwargs,
 ) -> httpx.Response:
     try:
-        async with asyncio.timeout(2.5):
+        async with asyncio.timeout(proxy_timeout_s):
             response = await client.request(method, url, **kwargs)
         if response.status_code not in FALLBACK_STATUSES:
             return response
@@ -221,6 +221,7 @@ async def request_with_backoff(
     base_delay: float = 1.5,
     retry_statuses: set[int] = RETRY_STATUSES,
     direct_fallback: httpx.AsyncClient | None = None,
+    proxy_timeout_s: float = 2.5,
     **kwargs,
 ) -> httpx.Response:
     """Send a request; on 403/429/5xx or network errors retry with exponential backoff + jitter.
@@ -231,7 +232,7 @@ async def request_with_backoff(
     if direct_fallback is not None and method.upper() in {"GET", "HEAD"}:
         if limiter:
             await limiter.wait()
-        return await _catalog_request(client, direct_fallback, method, url, **kwargs)
+        return await _catalog_request(client, direct_fallback, method, url, proxy_timeout_s=proxy_timeout_s, **kwargs)
     last_exc: Exception | None = None
     resp: httpx.Response | None = None
     for attempt in range(retries + 1):

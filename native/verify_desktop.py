@@ -321,6 +321,9 @@ class Instance:
         self.log = (output/f'instance-{number}.log').open('w')
         env = dict(os.environ, HOMEMUSIC_TEST='1', HOMEMUSIC_TEST_ROOT=str(self.root),
                    HOMEMUSIC_TEST_API=base, HOMEMUSIC_THEME=str(output/'theme.json'), GSK_RENDERER=os.environ.get('GSK_RENDERER', 'cairo'))
+        if env['GSK_RENDERER'] == 'cairo':
+            # Match native/run.sh when launching the release binary directly.
+            env['GDK_DISABLE'] = ','.join(filter(None, (env.get('GDK_DISABLE'), 'gl,egl,glx,vulkan')))
         if settings_seed: env['HOMEMUSIC_TEST_SEED_SETTINGS'] = str(settings_seed)
         self.app = subprocess.Popen([os.environ.get('HOMEMUSIC_VERIFY_BINARY',str(ROOT/'native/target/debug/homemusic-native')), *args],
                                     env=env, stdout=self.log, stderr=subprocess.STDOUT)
@@ -664,23 +667,27 @@ def check_audio_source_picker(app, display, fixture, captures):
         bounds = app.rpc(probe_widget=name)['widget_rect']
         return bounds if bounds and bounds[2] > 0 and bounds[3] > 0 else None
 
+    def text(name):
+        return app.rpc(probe_widget=name).get('widget_text') or ''
+
+    facts = 'source-facts-file:hitmoz:fast'
     fixture.audio_picker_fallback.clear()
+    fixture.audio_picker_details.clear()
     try:
         app.rpc('sources')
         app.until(lambda s: rect('source-file:hitmoz:fast'))
         hitmoz_widget = app.rpc(probe_widget='source-file:hitmoz:fast')['widget_instance']
         assert rect('source-file:ytdlp:low') is None
+        assert text(facts) == 'MP3 · 320 кбит/с · ≈ 1.8 МБ'
     finally:
         fixture.audio_picker_fallback.set()
+        fixture.audio_picker_details.set()
     app.until(lambda s: rect('source-file:ytdlp:low'))
     hitmoz = rect('source-file:hitmoz:fast')
     low = rect('source-file:ytdlp:low')
     other = rect('source-file:hitmos_fm:strong')
     assert hitmoz[1] < other[1] < low[1], (hitmoz, other, low)
-    def text(name):
-        return app.rpc(probe_widget=name).get('widget_text') or ''
-
-    app.until(lambda s: '320 кбит/с · 1.8 МБ' in text('source-facts-file:hitmoz:fast'))
+    app.until(lambda s: text(facts) == 'MP3 · 320 кбит/с · 2.1 МБ')
     assert app.rpc(probe_widget='source-file:hitmoz:fast')['widget_instance'] == hitmoz_widget
     app.rpc('close_dialogs')
 
@@ -1700,13 +1707,30 @@ def run(output):
             second.until(lambda s:any(r['path']=='/fixture/cover.png' and r['query'].get('id')==['9000'] for r in requests))
             assert second.rpc()['search_sections']
             captures.append(second.screenshot('full-hd-sectioned-search'))
+            second.rpc('fixture_focus', widget='catalog-search')
+            for _ in range(80):
+                search_state = second.rpc()
+                if any(control['focused'] and control['text'] == 'Fixture Track 1'
+                       and 'media-link' in control['classes']
+                       and control['rect'] and control['rect'][1] < search_state['height'] - search_state['chrome']['bottom']
+                       for control in search_state['ux']['controls']):
+                    break
+                display.pointer(search_state, [2, 2, 4, 4], 0, key_only='Tab')
+            else:
+                raise AssertionError('Tab never reached the search result track link')
+            display.pointer(search_state, [2, 2, 4, 4], 0, key_only='Return')
+            second.until(lambda s: s['page'] == '/api/nd/albums/fixture-album' and s['items'] == 6)
+            checks.append('keyboard_search_track_link_opens_exact_album')
+            second.rpc('navigate', page='search:all')
+            second.until(lambda s: s['items'] == 8 and s['status'] == '')
             second.rpc('search_options',scope=0,kind=4)
             second.until(lambda s:s['items']==1 and s['status']=='')
             second.rpc('search_options',scope=1,kind=0)
             second.until(lambda s:s['items']==2 and s['status']=='')
+            assert any(r['path']=='/api/search/providers' and r['query'].get('group')==['sources'] for r in requests)
             second.rpc('search_options',scope=2,kind=0)
             second.until(lambda s:s['items']==2 and s['status']=='')
-            assert any(r['path']=='/api/search/providers' and r['query'].get('provider')==['reuploads'] for r in requests)
+            assert any(r['path']=='/api/search/providers' and r['query'].get('group')==['reuploads'] for r in requests)
             checks.append('search_catalog_types_library_provider_and_reupload_scopes')
             second.rpc('search_options',scope=0,kind=0)
             second.rpc('navigate',page='/api/playlists/large')

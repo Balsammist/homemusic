@@ -5,6 +5,9 @@ impl Ui {
     pub(super) fn accept_wave_session(&self, value: &Value) {
         let Some(id) = value["session_id"].as_str() else { return };
         let previous = self.wave.replace(Some(id.into()));
+        if previous.as_deref() != Some(id) {
+            self.consecutive_wave_failures.set(0);
+        }
         self.set_wave_buffer(value);
         if self.wave_buffer_revision.get().is_some() && let Some(previous) = previous.filter(|old| old != id) {
             let api = self.api.clone();

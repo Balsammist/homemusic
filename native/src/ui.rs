@@ -237,6 +237,7 @@ struct Ui {
     resolving_pause: Cell<Option<bool>>,
     refill_after: Cell<Instant>,
     wave_waiting: Cell<bool>,
+    consecutive_wave_failures: Cell<u8>,
     wave_start_request: Cell<Option<u64>>,
     current: RefCell<Option<Track>>,
     metadata_warm: RefCell<metadata_disk::QueueWarm>,
@@ -1232,6 +1233,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         resolving_pause: Cell::new(None),
         refill_after: Cell::new(Instant::now()),
         wave_waiting: Cell::new(false),
+        consecutive_wave_failures: Cell::new(0),
         wave_start_request: Cell::new(None),
         current: RefCell::new(None),
         metadata_warm: RefCell::default(),
@@ -2564,22 +2566,22 @@ impl Ui {
                 self.title.set_text("Результаты поиска");
                 self.subtitle
                     .set_text(&format!("По запросу «{}»", &key[7..]));
+                let scope = self.search_scope.selected();
+                let mut params = vec![("q".into(), key[7..].into())];
+                match scope {
+                    1 => params.push(("group".into(), "sources".into())),
+                    2 => params.push(("group".into(), "reuploads".into())),
+                    _ => (),
+                }
                 self.request(
                     key.into(),
-                    if self.search_scope.selected() == 0 {
+                    if scope == 0 {
                         "/api/search"
                     } else {
                         "/api/search/providers"
                     }
                     .into(),
-                    if self.search_scope.selected() == 2 {
-                        vec![
-                            ("q".into(), key[7..].into()),
-                            ("provider".into(), "reuploads".into()),
-                        ]
-                    } else {
-                        vec![("q".into(), key[7..].into())]
-                    },
+                    params,
                     None,
                 );
                 return;
@@ -3210,6 +3212,7 @@ impl Ui {
         });
     }
     fn toggle_play(self: &Rc<Self>) {
+        self.consecutive_wave_failures.set(0);
         self.preview_transport_revision.set(self.preview_transport_revision.get().wrapping_add(1));
         if self.current.borrow().is_none() {
             if self.queue.borrow().is_empty() {
@@ -3229,6 +3232,21 @@ impl Ui {
         }
         self.update_play_control();
         self.show_timeline();
+    }
+
+    fn playback_failed(self: &Rc<Self>, message: &str, paused: bool) -> bool {
+        let failures = self.consecutive_wave_failures.get();
+        if !paused && failures < 3 && self.wave.borrow().is_some() {
+            self.consecutive_wave_failures.set(failures + 1);
+            if self.started.replace(false) {
+                self.report("error");
+            }
+            self.notice("Источник недоступен. Переходим к следующему треку", false);
+            self.next(false);
+            return true;
+        }
+        self.notice(message, true);
+        false
     }
 
     fn update_play_control(&self) {
@@ -3362,21 +3380,24 @@ impl Ui {
         }
         let time = self.player.number("time-pos").max(0.);
         let dur = self.player.number("duration").max(0.);
+        let paused = self.player.flag("pause");
+        if self.player.take_failure()
+            && self.playback_failed("Ошибка воспроизведения. Нажмите Play, чтобы повторить", paused)
+        {
+            return;
+        }
         if self.player.take_end() {
             self.next(true);
             return;
         }
-        let paused = self.player.flag("pause");
         let active = !paused && !self.player.flag("idle-active") && time > 0.;
         self.playing.set(active);
         self.now_lyrics.set_playing(active && !self.player.loading());
         self.update_timeline_duration(dur);
         self.show_timeline();
-        if self.player.take_failure() {
-            self.notice("Ошибка воспроизведения. Нажмите Play, чтобы повторить", true);
-        }
         self.update_play_control();
         if active {
+            self.consecutive_wave_failures.set(0);
             self.listened.set(self.listened.get() + elapsed);
             if !self.started.replace(true) {
                 let t = self.current.borrow().clone();
@@ -4170,16 +4191,24 @@ impl Ui {
                 }
                 let paused = self.resolving_pause.take().unwrap_or(false);
                 match result {
-                    Err(e) => self.notice(&e, true),
-                    Ok(v) if v["kind"] == "preview" => self.notice("Доступно только превью. Выберите другой источник.", true),
+                    Err(e) => {
+                        if self.playback_failed(&e, paused) {
+                            return;
+                        }
+                    }
+                    Ok(v) if v["kind"] == "preview" => {
+                        if self.playback_failed("Доступно только превью. Выберите другой источник.", paused) {
+                            return;
+                        }
+                    }
                     Ok(v) => {
                         if let Some(path) = v["local_path"].as_str() {
                             let buffer = read_pref("audio_buffer").as_u64().unwrap_or(0);
                             if self.player.load_local(std::path::Path::new(path), paused, buffer) {
                                 self.receive_audio_source(&v);
                                 self.notice("", false);
-                            } else {
-                                self.notice("Не удалось открыть выбранный файл", true);
+                            } else if self.playback_failed("Не удалось открыть выбранный файл", paused) {
+                                return;
                             }
                         } else if let Some(path) = v["stream_url"].as_str() {
                             let mut url = format!("{}{path}", self.api.base);
@@ -4211,11 +4240,11 @@ impl Ui {
                                             api.post("/api/listen/prefetch", json!({"refs":refs}));
                                     });
                                 }
-                            } else {
-                                self.notice("Аудиоплеер не смог открыть поток. Нажмите Play, чтобы повторить", true);
+                            } else if self.playback_failed("Аудиоплеер не смог открыть поток. Нажмите Play, чтобы повторить", paused) {
+                                return;
                             }
-                        } else {
-                            self.notice("Сервер не вернул аудиопоток. Нажмите Play, чтобы повторить", true);
+                        } else if self.playback_failed("Сервер не вернул аудиопоток. Нажмите Play, чтобы повторить", paused) {
+                            return;
                         }
                     }
                 }
@@ -4575,10 +4604,12 @@ impl Ui {
             row.append(&duration);
             let gesture = gtk::GestureClick::new();
             gesture.set_button(3);
+            gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
             let weak = item.downgrade();
             let ui = u.clone();
             gesture.connect_pressed(move |gesture, _, x, y| {
                 if let Some(item) = weak.upgrade() {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
                     ui.context_menu(&item, gesture.widget().as_ref().unwrap(), x, y);
                 }
             });

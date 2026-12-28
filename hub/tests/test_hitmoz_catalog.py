@@ -107,5 +107,7 @@ async def test_get_exact_track_metadata_and_cache(catalog):
 async def test_get_track_rejects_redirect_to_different_identity(catalog):
     from app.providers.base import ProviderError
     respx.get(f"{BASE}/song/999999999").mock(return_value=httpx.Response(200, text=fx("track_kino.html")))
+    for domain in catalog.provider.cfg.domains[1:]:
+        respx.get(f"https://{domain}/song/999999999").respond(404)
     with pytest.raises(ProviderError):
         await catalog.get_track("999999999")

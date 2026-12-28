@@ -28,7 +28,9 @@ log = logging.getLogger(__name__)
 PAGE_SIZE = 48
 MAX_SEARCH_PAGES = 2
 HEALTH_TTL_S = 600
-MIRROR_DELAY_S = 1.5  # allow a second search to start within the picker's four-second deadline
+MIRROR_DELAY_S = 1.0  # stagger all default mirrors within the playback search deadline
+MAX_PAGE_MIRRORS_IN_FLIGHT = 3
+PROXY_TIMEOUT_S = 5.0
 MIN_AUDIO_BYTES = 100 * 1024
 EMPTY_SEARCH_TEXT = "По вашему запросу ничего не найдено"
 
@@ -161,7 +163,15 @@ def _matches_page(path: str, response: httpx.Response) -> bool:
         return False
     if section == "search" and is_empty_search(response.text):
         return True
-    return HTMLParser(response.text).css_first(selectors[section]) is not None
+    tree = HTMLParser(response.text)
+    if section == "song":
+        if response.url.path.rstrip("/") != path.rstrip("/"):
+            return False
+        canonical = tree.css_first('link[rel="canonical"]')
+        canonical_song = _SONG_RE.search(canonical.attributes.get("href") or "") if canonical else None
+        if canonical_song and canonical_song[0] != path.rstrip("/"):
+            return False
+    return tree.css_first(selectors[section]) is not None
 
 
 def parse_track_items(tree: HTMLParser | Node, base_url: str) -> list[Candidate]:
@@ -560,7 +570,7 @@ class HitmozProvider:
             try:
                 resp = await request_with_backoff(
                     self.client, "GET", url + "/", limiter=self.limiter, headers=self.headers, retries=0,
-                    direct_fallback=self._direct,
+                    direct_fallback=self._direct, proxy_timeout_s=PROXY_TIMEOUT_S,
                 )
             except httpx.HTTPError as e:
                 failed.add(urlsplit(url).netloc)
@@ -608,20 +618,22 @@ class HitmozProvider:
         mirrors = self._mirrors()
         search = path == "/search" or path.startswith("/search/")
         errors: list[str] = []
+        missing = 0
 
         async def get(base: str) -> tuple[str, str, float] | None:
+            nonlocal missing
             started = time.monotonic()
             try:
                 resp = await request_with_backoff(
                     self.client, "GET", base + path, limiter=self.limiter, headers=self.headers, params=params,
                     retries=self.retries if len(mirrors) == 1 else 0, base_delay=self.base_delay,
-                    direct_fallback=self._direct,
+                    direct_fallback=self._direct, proxy_timeout_s=PROXY_TIMEOUT_S,
                 )
             except httpx.HTTPError as e:
                 errors.append(f"{base}: {type(e).__name__}")
                 return None
             if resp.status_code == 404 and not search:
-                raise ProviderError(f"hitmoz: страница не найдена: {path}")
+                missing += 1
             if resp.status_code != 200:
                 errors.append(f"{base}: HTTP {resp.status_code}")
                 return None
@@ -630,16 +642,16 @@ class HitmozProvider:
                 return None
             return resp.text, _origin(str(resp.url)), started
 
-        # Most requests use just one mirror. If a search stalls, give another mirror a chance
-        # before the caller times out. Keep both attempts rate-limited and cancel the loser.
+        # Most requests use just one mirror. Stagger the others so two stalled routes
+        # cannot consume the whole search deadline. Every request uses the same limiter.
         remaining = list(mirrors)
         pending: dict[asyncio.Task, str] = {}
         try:
             while remaining or pending:
-                if remaining and len(pending) < 2:
+                if remaining and len(pending) < MAX_PAGE_MIRRORS_IN_FLIGHT:
                     base = remaining.pop(0)
                     pending[asyncio.create_task(get(base))] = base
-                delay = MIRROR_DELAY_S if search and remaining and len(pending) == 1 else None
+                delay = MIRROR_DELAY_S if remaining and len(pending) < MAX_PAGE_MIRRORS_IN_FLIGHT else None
                 done, _ = await asyncio.wait(pending, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     base = pending.pop(task)
@@ -652,6 +664,8 @@ class HitmozProvider:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+        if mirrors and missing == len(mirrors):
+            raise ProviderError(f"hitmoz: страница не найдена: {path}")
         raise self._unavailable(errors)
 
     # -- Provider API
@@ -722,12 +736,16 @@ class HitmozProvider:
             raise ProviderError("hitmoz: нет ссылки на полный MP3")
         mirrors = self._mirrors()
         parts = urlsplit(url)
-        if not parts.path.startswith("/get/music/") or (parts.netloc and _origin(url) not in mirrors):
+        origin = _origin(url) if parts.netloc else None
+        page_origin = _origin(c.page_url) if c.page_url else None
+        if not parts.path.startswith("/get/music/") or (origin and origin not in mirrors and origin != page_origin):
             return [url]
-        if not mirrors:
-            raise ProviderUnavailable("hitmoz: нет настроенных зеркал")
         suffix = parts._replace(scheme="", netloc="").geturl()
         urls = [base + suffix for base in mirrors]
+        if origin and url not in urls:
+            urls.insert(0, url)  # a canonical origin discovered before the health cache expired
+        if not urls:
+            raise ProviderUnavailable("hitmoz: нет настроенных зеркал")
         if time.monotonic() - self._checked_at >= self.health_ttl_s and url in urls:
             urls.remove(url)
             urls.insert(0, url)
@@ -750,10 +768,15 @@ class HitmozProvider:
                     log.warning("hitmoz: download from %s failed, trying next mirror", _origin(url))
         raise ProviderError("hitmoz: нет ссылки на полный MP3")
 
-    async def stream(self, c: Candidate, *, failed_url: str | None = None) -> StreamSource:
+    async def stream(
+        self, c: Candidate, *, failed_url: str | None = None, attempted: set[str] | None = None,
+    ) -> StreamSource:
         """Renew an expired CDN redirect, or switch mirrors if the provider URL itself failed."""
         urls = await self._file_urls(c)
-        url = next((u for u in urls if u != failed_url), urls[0])
+        excluded = (attempted or set()) | ({failed_url} if failed_url else set())
+        url = next((u for u in urls if u not in excluded), urls[0] if len(urls) == 1 else None)
+        if url is None:
+            raise ProviderUnavailable("hitmoz: зеркала не отдают файл")
         return StreamSource(url=url, client=self.client, headers=dict(self.headers))
 
     async def aclose(self) -> None:

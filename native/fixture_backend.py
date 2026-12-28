@@ -41,6 +41,12 @@ PLAYABLE_REFS = {track['ref'] for track in TRACKS + WAVE_TRACKS + LARGE_TRACKS}
 PREVIEW_TRACK = dict(ref='dz:fixture-preview', title='Fixture Preview', artist='Fixture Artist')
 UNAVAILABLE_TRACK = dict(ref='dz:fixture-missing', title='Fixture Missing', artist='Fixture Artist')
 
+PICKER_SOURCES = {
+    f'file:{provider}:{key}': dict(provider=provider, provider_id=key, title='Fixture Track',
+                                  duration_s=45, bitrate_kbps=rate, extra={'audio_ext': 'mp3'})
+    for provider, key, rate in [('hitmoz', 'fast', 320), ('hitmos_fm', 'strong', 256), ('ytdlp', 'low', 96)]
+}
+
 ALBUM = dict(id='fixture-album', title='Fixture Album', artist='Fixture Artist', artist_id='fixture-artist',
              cover_url='/fixture/cover.png?id=9001')
 DISCOGRAPHY = [ALBUM] + [
@@ -77,6 +83,8 @@ class Fixture:
         self.download_batch = []
         self.audio_picker_fallback = threading.Event()
         self.audio_picker_fallback.set()
+        self.audio_picker_details = threading.Event()
+        self.audio_picker_details.set()
         def chunk(kind,data):
             return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
         self.cover = b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',32,32,8,2,0,0,0))+chunk(b'IDAT',zlib.compress((b'\0'+bytes([120,80,190])*32)*32))+chunk(b'IEND',b'')
@@ -112,6 +120,14 @@ class Fixture:
                 return 200, dict(self.download_item)
         if method == 'POST' and path == '/api/listen/prefetch':
             return 200, {'ok': True}
+        if method == 'POST' and path == '/api/search/provider-details':
+            self.audio_picker_details.wait(8)
+            candidates = [
+                {**candidate, 'extra': {**candidate['extra'], 'size_mb': 2.1}}
+                for ref in (body or {}).get('refs', [])
+                if (candidate := PICKER_SOURCES.get(ref))
+            ]
+            return 200, {'candidates': candidates, 'errors': []}
         if method == 'POST' and path.startswith('/api/mixes/personal/') and path.endswith('/refresh'):
             series = path.split('/')[-2]
             groups = getattr(self, 'personal_groups', PERSONAL_GROUPS)
@@ -188,18 +204,17 @@ class Fixture:
             return 200, {}
         if method != 'GET':
             return 405, {'detail': 'Unexpected fixture mutation'}
+        if path == '/api/search/download-providers':
+            return 200, ['hitmoz', 'hitmos_fm', 'ytdlp']
         if path == '/api/search/providers' and query.get('picker') == ['true']:
             if query.get('provider') == ['hitmoz']:
-                rows = [('hitmoz', 'fast', 320)]
+                refs = ['file:hitmoz:fast']
             elif query.get('without_hitmoz') == ['true']:
                 self.audio_picker_fallback.wait(8)
-                rows = [('ytdlp', 'low', 96), ('hitmos_fm', 'strong', 256)]
+                refs = ['file:ytdlp:low', 'file:hitmos_fm:strong']
             else:
-                rows = [('hitmoz', 'fast', 320), ('hitmos_fm', 'strong', 256)]
-            return 200, {'candidates': [
-                {'provider': name, 'provider_id': key, 'title': 'Fixture Track',
-                 'duration_s': 45, 'bitrate_kbps': rate, 'extra': {'audio_ext': 'mp3'}}
-                for name, key, rate in rows], 'errors': []}
+                refs = ['file:hitmoz:fast', 'file:hitmos_fm:strong']
+            return 200, {'candidates': [PICKER_SOURCES[ref] for ref in refs], 'errors': []}
         if path.startswith('/api/nd/albums/fixture-release-') or path in ('/api/nd/albums/fixture-single', '/api/nd/albums/fixture-ep'):
             suffix = path.rsplit('/',1)[1]
             return 200, {**ALBUM, 'id': suffix, 'title': suffix,

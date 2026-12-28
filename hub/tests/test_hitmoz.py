@@ -329,20 +329,23 @@ async def test_search_uses_configured_mirror_if_canonical_fails(provider):
 
 
 @respx.mock
-async def test_stalled_search_gives_way_to_next_mirror_and_closes_pending_request(provider, monkeypatch):
+@pytest.mark.parametrize("stalled_count", [1, 2])
+async def test_stalled_search_gives_way_to_next_mirror_and_closes_pending_request(provider, monkeypatch, stalled_count):
     monkeypatch.setattr("app.providers.hitmoz.MIRROR_DELAY_S", 0.01)
-    closed = asyncio.Event()
+    domains = [f"https://{host}" for host in provider.cfg.domains]
+    closed = set()
 
     async def stalled(request):
         try:
             await asyncio.Event().wait()
         finally:
-            closed.set()
+            closed.add(request.url.host)
 
-    respx.get(BASE + "/search").mock(side_effect=stalled)
-    respx.get("https://rus.hitmotop.com/search").respond(200, text=fx("search_empty.html"))
+    for domain in domains[:stalled_count]:
+        respx.get(domain + "/search").mock(side_effect=stalled)
+    respx.get(domains[stalled_count] + "/search").respond(200, text=fx("search_empty.html"))
     assert await asyncio.wait_for(provider.search(TrackQuery(artist="x", title="y")), timeout=1) == []
-    assert closed.is_set()
+    assert closed == set(provider.cfg.domains[:stalled_count])
 
 
 @respx.mock
@@ -374,6 +377,17 @@ async def test_song_challenge_is_not_mistaken_for_a_healthy_page(provider):
     assert enriched.page_url == mirror + "/song/79436285"
     assert enriched.bitrate_kbps == 320
     assert (await provider.stream(enriched)).url.startswith(mirror + "/get/music/")
+
+
+@respx.mock
+@pytest.mark.parametrize("first", [404, 200])
+async def test_wrong_or_missing_song_on_one_mirror_is_loaded_from_the_next(provider, first):
+    path = "/song/79436285"
+    respx.get(BASE + path).respond(first, text=fx("track_explicit.html"))
+    mirror = "https://rus.hitmotop.com"
+    respx.get(mirror + path).respond(200, text=fx("track_kino.html"))
+    candidate = parse_search(fx("search_kino.html"), BASE)[0]
+    assert (await provider.enrich(candidate)).page_url == mirror + path
 
 
 @respx.mock

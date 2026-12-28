@@ -201,7 +201,7 @@ pub(super) fn mood(ui: &Rc<Ui>, index: usize, cover: &str) -> Art {
                 gsk::ColorStop::new(0., dark), gsk::ColorStop::new(0.82, clear),
             ]);
     });
-    tile.set_size_request(432, 98);
+    tile.set_size_request(192, 98);
     tile
 }
 

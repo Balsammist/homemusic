@@ -211,6 +211,7 @@ struct Ui {
     wave_buffer_revision: Cell<Option<u64>>,
     wave_buffer_request: RefCell<Option<String>>,
     wave_strict_policy: RefCell<Value>,
+    wave_mood: RefCell<Value>,
     exposed_offers: RefCell<HashSet<String>>,
     sending_offers: Cell<bool>,
     wave_deadline: Cell<Instant>,
@@ -323,6 +324,8 @@ struct Ui {
     shuffled: Cell<bool>,
     queue_original: RefCell<Vec<Track>>,
     queue_source: RefCell<Option<String>>,
+    queue_context: Cell<&'static str>,
+    playback_context: RefCell<String>,
     queue_collection: RefCell<Option<String>>,
     pending_recent: RefCell<Option<(String, collection_playback::Collection)>>,
     collection_controls: RefCell<Vec<collection_playback::Control>>,
@@ -1207,6 +1210,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         wave_buffer_revision: Cell::new(None),
         wave_buffer_request: RefCell::new(None),
         wave_strict_policy: RefCell::new(Value::Null),
+        wave_mood: RefCell::new(Value::Null),
         exposed_offers: RefCell::new(HashSet::new()),
         sending_offers: Cell::new(false),
         wave_deadline: Cell::new(Instant::now()),
@@ -1325,6 +1329,8 @@ pub fn build(app: &gtk::Application, present: bool) {
         shuffled: Cell::new(false),
         queue_original: RefCell::new(vec![]),
         queue_source: RefCell::new(None),
+        queue_context: Cell::new("queue"),
+        playback_context: RefCell::new(String::new()),
         queue_collection: RefCell::new(None),
         pending_recent: RefCell::new(None),
         collection_controls: RefCell::new(Vec::new()),
@@ -2871,6 +2877,7 @@ impl Ui {
                     self.wave.borrow_mut().take();
                     self.set_wave_buffer(&Value::Null);
                     self.set_queue_source(sources::SEARCH_WAVE_SOURCE);
+                    self.queue_context.set("search");
                     self.user_queue_end.set(0);
                     self.queue_original.replace(vec![track.clone()]);
                     self.queue.replace(vec![track.clone()]);
@@ -2954,9 +2961,9 @@ impl Ui {
             return;
         };
         if self.started.get() {
-            self.report("skip");
+            self.report(if self.current.borrow().as_ref() == self.queue.borrow().get(self.index.get()) { "skip" } else { "selected_other" });
         }
-        self.index.set(index);
+        let previous_index = self.index.replace(index);
         self.restore_position.set(position);
         self.resolving_pause.set(Some(paused));
         let prepared_source = if let Some((player, resolved)) = prepared {
@@ -2971,6 +2978,15 @@ impl Ui {
         self.listened.set(0.);
         self.last_progress.set(0);
         *self.playback.borrow_mut() = unique();
+        // Capture once. Navigating or replacing the queue must not relabel the old playback.
+        let context = if track.offer.is_none() && index > previous_index && index <= self.user_queue_end.get() {
+            "queue".to_owned()
+        } else if let Some(id) = self.wave.borrow().as_ref() {
+            format!("wave:{id}")
+        } else {
+            self.queue_context.get().to_owned()
+        };
+        self.playback_context.replace(context);
         *self.current.borrow_mut() = Some(track.clone());
         let duration = prepared_source.as_ref().map(|_| self.player.number("duration"))
             .filter(|duration| *duration > 0.).or(track.duration_s).unwrap_or(0.);
@@ -3178,9 +3194,12 @@ impl Ui {
         let pos = self.player.number("time-pos").max(0.);
         let duration = self.player.number("duration").max(0.);
         let api = self.api.clone();
-        let context = self.wave.borrow().as_ref().map(|s| format!("wave:{s}"));
+        let context = self.playback_context.borrow().clone();
         let mut event = json!({"event_id":unique(),"ts":glib::DateTime::now_utc().unwrap().format_iso8601().unwrap().to_string(),"kind":kind,"ref":t.reference,"nd_song_id":t.nd_song_id,"playback_id":self.playback.borrow().clone(),"device_id":"homemusic-native-local","listened_ms":(self.listened.get()*1000.)as u64,"position_s":pos,"duration_s":duration,"client":"native/0.1","context":context,"track_metadata":{"title":t.title,"artist_credit":t.artist,"artists":[{"name":t.artist}],"album":t.album_title,"duration_s":t.duration_s}});
-        if kind == "finish" {
+        if kind == "selected_other" {
+            event["kind"] = json!("skip");
+            event["end_reason"] = json!("selected_other");
+        } else if kind == "finish" {
             event["end_reason"] = json!("natural_end");
         }
         if self.store_offer(&t, event.clone()) {
@@ -4088,6 +4107,7 @@ impl Ui {
                         if kind == "mix_play" || kind == "likes_play" {
                             self.invalidate_continuation();
                             self.set_queue_source(if kind == "mix_play" { "Микс дня" } else { "Любимые треки" });
+                            self.queue_context.set(if kind == "mix_play" { "mix:daily" } else { "library" });
                             let tracks: Vec<_> = self
                                 .items
                                 .borrow()
@@ -4978,10 +4998,8 @@ fn wave_payload(origin: &str, track: Option<&Track>, language: u32, mood: u32) -
     if language == 3 {
         body["language_policy"] = json!({"mode":"strict","languages":[],"allow_instrumental":true});
     }
-    match mood {
-        1 => body["mood"] = json!("calm"),
-        2 => body["mood"] = json!("energetic"),
-        _ => (),
+    if let Some((_, key)) = wave_tuning::MOODS.get(mood as usize).filter(|(_, key)| !key.is_empty()) {
+        body["mood"] = json!(key);
     }
     body
 }

@@ -336,6 +336,29 @@ impl Ui {
         if moods.first_child().is_some() {
             let scroll = home_shelf_scroll(&moods);
             scroll.set_widget_name("home-mood-scroll");
+            // The adjustment measures the viewport after both side panels and margins.
+            // Use weak references: the row lives inside this scroller.
+            let row = moods.downgrade();
+            scroll.hadjustment().connect_page_size_notify(move |adjustment| {
+                let row = row.clone();
+                let adjustment = adjustment.clone();
+                glib::idle_add_local_once(move || {
+                    let Some(row) = row.upgrade() else { return };
+                    let viewport = adjustment.page_size() as i32;
+                    let width = if viewport >= 4 * 240 + 30 {
+                        (viewport - 30) / 4
+                    } else {
+                        ((viewport + 10) * 5 / 17 - 10).max(192)
+                    };
+                    let mut child = row.first_child();
+                    while let Some(card) = child {
+                        if card.width_request() != width {
+                            card.set_width_request(width);
+                        }
+                        child = card.next_sibling();
+                    }
+                });
+            });
             scroll.set_height_request(110);
             scroll.set_overlay_scrolling(false);
             scroll.hscrollbar().set_widget_name("home-mood-scrollbar");
@@ -473,8 +496,8 @@ impl Ui {
         card.set_child(Some(&open));
         let play = home_play(heading, "home-collection-play");
         if mood {
-            play.set_valign(gtk::Align::End);
-            play.set_margin_bottom(8);
+            play.set_valign(gtk::Align::Start);
+            play.set_margin_top(5);
         } else {
             play.set_valign(gtk::Align::Start);
             play.set_margin_top(92);

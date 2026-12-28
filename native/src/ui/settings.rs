@@ -2749,7 +2749,7 @@ pub(super) fn wave_language_index() -> u32 {
 }
 
 pub(super) fn wave_mood_index() -> u32 {
-    pref_index("wave_mood", 0, 3)
+    pref_index("wave_mood", 0, 6)
 }
 
 fn normalize(key: gdk::Key, mods: gdk::ModifierType) -> Binding {

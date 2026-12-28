@@ -1,8 +1,8 @@
 use super::*;
 
-pub(super) const MOODS: [(&str, &str); 5] = [
+pub(super) const MOODS: [(&str, &str); 6] = [
     ("Любое", ""), ("Спокойное", "calm"), ("Энергичное", "energetic"),
-    ("Весёлое", "happy"), ("Грустное", "sad"),
+    ("Радостное", "happy"), ("Меланхоличное", "sad"), ("Спокойное и грустное", "calm_sad"),
 ];
 pub(super) const CHARACTERS: [(&str, f64, f64); 3] = [
     ("Баланс", 0.50, 0.35), ("Больше знакомого", 0.15, 0.10), ("Больше нового", 0.80, 0.65),
@@ -357,6 +357,9 @@ impl Ui {
                     }
                     loop {
                         if !current() { return Err(String::new()); }
+                        if !request.options["mood"].is_null() && value["mood"] != request.options["mood"] {
+                            return Err("Сервер не подтвердил выбранное настроение".into());
+                        }
                         if policy["mode"] == "strict" {
                             api::confirm_wave_policy(value.clone(), policy)?;
                         }
@@ -364,6 +367,9 @@ impl Ui {
                             .filter(|track| !excluded.contains(&track.reference)).collect();
                         if !tracks.is_empty() { return Ok((value, tracks)); }
                         if value["pending"] != true || Instant::now() >= deadline {
+                            if value["deficit"] == "mood_candidates_exhausted" {
+                                return Err("Нет треков с подтверждённым настроением. Выберите «Любое» или измените фильтры.".into());
+                            }
                             if value["deficit"] == "genre_candidates_exhausted" {
                                 return Err("Нет новых треков с подтверждённым жанром. Измените фильтр жанра.".into());
                             }
@@ -540,7 +546,7 @@ impl Ui {
         seen.insert(selected.reference.clone());
         let paused = keep_paused && self.player.flag("pause");
         if self.started.replace(false) {
-            self.report("skip");
+            self.report("selected_other");
         }
         self.invalidate_continuation();
         self.accept_wave_session(&value);
@@ -556,7 +562,10 @@ impl Ui {
             self.set_page_loading(false);
         }
         if personal {
-            self.confirm_wave_settings(choice, "");
+            let status = if value["deficit"] == "mood_candidates_exhausted" {
+                "Мало подходящих треков. Чтобы расширить подбор, выберите «Любое»."
+            } else { "" };
+            self.confirm_wave_settings(choice, status);
         } else {
             self.wave_tuning.requested.take();
             self.wave_tuning.display("");

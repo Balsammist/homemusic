@@ -60,10 +60,21 @@ impl Ui {
         true
     }
 
+    pub(super) fn listening_context(route: &str) -> &'static str {
+        if Self::is_album(route) || route == "album" { "album" }
+        else if route.starts_with("search:") || route == "search" { "search" }
+        else if route == "mix" || route == "mix:daily" { "mix:daily" }
+        else if route.starts_with("personal:") || route == "mix:personal" { "mix:personal" }
+        else if route.starts_with("/api/playlists/") || route == "playlist" { "playlist" }
+        else if matches!(route, "likes" | "library" | "downloads") { "library" }
+        else { "queue" }
+    }
+
     pub(super) fn set_page_queue_source(&self, tracks: &[Track], explicit_collection: bool) {
         let title = self.title.text();
         let route = self.page.borrow();
         self.set_queue_source(&title);
+        self.queue_context.set(Self::listening_context(&route));
         if !Collection::tracked(&route) {
             return;
         }
@@ -212,6 +223,7 @@ impl Ui {
         self.invalidate_continuation();
         self.wave.take();
         self.set_queue_source(&collection.title);
+        self.queue_context.set(Self::listening_context(&collection.route));
         if Collection::tracked(&collection.route) {
             self.queue_collection
                 .replace(Some(collection.route.clone()));

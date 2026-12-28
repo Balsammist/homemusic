@@ -822,6 +822,15 @@ def check_wave_redesign(fourth, display, fixture, captures, checks, report, stri
         fourth.rpc('navigate', page='home')
     initial = fourth.until(lambda s: s['page'] == 'home' and s['home_mix_count'] == 7)
     assert '/api/nd/albums/fixture-album' not in initial['home_recent_paths'], initial['home_recent_paths']
+    report['mood_geometry'] = []
+    for width in (1280, 1440, 1920):
+        fourth.resize(width, 1080)
+        viewport = fourth.rpc(probe_widget='home-mood-scroll')['widget_rect'][2]
+        card = fourth.rpc(probe_widget='home-mood-open')['widget_rect'][2]
+        visible = (viewport + 10) / (card + 10)
+        assert visible >= 3.3 and card >= 192, (width, viewport, card)
+        report['mood_geometry'].append([width, viewport, card, round(visible, 2)])
+    checks.append('four_mood_cards_fit_or_show_part_of_fourth')
     wave = fourth.rpc(probe_widget='home-wave')
     display.pointer(wave, wave['widget_rect'], 0, click_only=True)
     still_home = fourth.rpc()
@@ -851,7 +860,8 @@ def check_wave_redesign(fourth, display, fixture, captures, checks, report, stri
     assert fixture.personal_groups[0]['tracks'] == before_refresh[0]['tracks'][::-1]
     fourth.rpc('navigate', page='home')
     fourth.until(lambda s: s['page'] == 'home' and s['navigation_motion']['progress'] is None)
-    open_control('home-mood-open')
+    mood = fourth.rpc('fixture_focus', widget='home-mood-open', probe_widget='home-mood-open')
+    display.pointer(mood, mood['widget_rect'], 0, key_only='Return')
     fourth.until(lambda s: s['page'] == 'personal:fixture-mood-0' and s['items'] == 2)
     open_control('sidebar-mix')
     fourth.until(lambda s: s['page'] == 'mix')

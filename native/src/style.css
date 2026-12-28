@@ -640,7 +640,7 @@ button.wave-settings-trigger:hover { background: mix(@hm_secondary_container, @h
 .home-mood-copy .home-item-title { color: white; }
 .home-mood-copy .home-item-caption { color: #f2f1e9; }
 .home-mood-card:hover .home-mood-copy .home-item-title { color: @hm_primary; }
-.home-mood-card .home-item-title { font-size: 21px; }
+.home-mood-card .home-item-title { font-size: 16px; }
 .home-artist-mix-card .home-card-open {
     background: @hm_surface_container;
     border-radius: 22px;

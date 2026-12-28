@@ -29,7 +29,7 @@ PERSONAL_GROUPS = [
      'tracks': WAVE_TRACKS[20 + 2 * i:22 + 2 * i]}
     for i, (title, description) in enumerate((
         ('Релакс', 'Спокойное и мягкое'), ('Заряд', 'Музыка с быстрым пульсом'),
-        ('В тишине', 'Инструментальные треки'),
+        ('В тишине', 'Инструментальные треки'), ('Меланхоличное', 'Спокойное и грустное'),
     ))
 ]
 LARGE_TRACKS = [
@@ -174,31 +174,31 @@ class Fixture:
             if (body or {}).get('origin') == 'artist_mix':
                 related = [{**track, 'artist': 'Related Artist', 'nd_artist_id': 'related-artist'}
                            for track in WAVE_TRACKS[30:34]]
-                return 200, {'session_id': sid, 'tracks': related, 'pending': False}
+                return 200, {'session_id': sid, 'mood': (body or {}).get('mood'), 'tracks': related, 'pending': False}
             if preset := (body or {}).get('preset_id'):
                 data = self.wave_presets.get(preset) or {'revision': 2, 'options': {'mode': 'discover'}}
-                return 200, {'session_id': sid, 'tracks': WAVE_TRACKS[8:13], 'pending': False,
+                return 200, {'session_id': sid, 'mood': data['options'].get('mood'), 'tracks': WAVE_TRACKS[8:13], 'pending': False,
                              'preset_id': preset, 'preset_revision': data['revision'], 'buffer_revision': 1}
             if policy := (body or {}).get('language_policy'):
                 self.wave_languages[sid] = policy
                 if policy['mode'] != 'strict':
-                    return 200, {'session_id': sid, 'tracks': WAVE_TRACKS[1:6], 'pending': False,
+                    return 200, {'session_id': sid, 'mood': (body or {}).get('mood'), 'tracks': WAVE_TRACKS[1:6], 'pending': False,
                                  'language_policy': policy}
                 if self.wave_strict_pending:
-                    return 200, {'session_id': sid, 'tracks': [], 'pending': True,
+                    return 200, {'session_id': sid, 'mood': (body or {}).get('mood'), 'tracks': [], 'pending': True,
                                  'language_policy': policy}
                 track = {**WAVE_TRACKS[0], 'ref': 'dz:fixture-vocal', 'vocal_language_ref': WAVE_TRACKS[0]['ref']}
-                return 200, {'session_id': sid, 'tracks': [track], 'pending': False,
+                return 200, {'session_id': sid, 'mood': (body or {}).get('mood'), 'tracks': [track], 'pending': False,
                              'language_policy': policy, 'deficit': 'language_candidates_exhausted'}
-            return 200, {'session_id': sid, 'tracks':WAVE_TRACKS[:5], 'pending':True}
+            return 200, {'session_id': sid, 'mood': (body or {}).get('mood'), 'tracks':WAVE_TRACKS[:5], 'pending':True}
         if method == 'POST' and path.startswith('/api/wave/') and path.endswith('/next'):
             sid = path.split('/')[3]
             policy = self.wave_languages.get(sid)
             if policy and policy['mode'] == 'strict':
-                return 200, {'session_id': sid, 'tracks': [], 'pending': False,
+                return 200, {'session_id': sid, 'mood': self.wave_start_bodies[sid].get('mood'), 'tracks': [], 'pending': False,
                              'language_policy': policy, 'deficit': 'language_candidates_exhausted'}
             excluded = set((body or {}).get('queued', []))
-            return 200, {'session_id':sid, 'tracks':[t for t in WAVE_TRACKS if t['ref'] not in excluded][:5],
+            return 200, {'session_id':sid, 'mood': self.wave_start_bodies[sid].get('mood'), 'tracks':[t for t in WAVE_TRACKS if t['ref'] not in excluded][:5],
                          'pending':False, 'language_policy': policy}
         if method == 'POST' and path.startswith('/api/wave/') and path.endswith('/retire'):
             return 200, {}

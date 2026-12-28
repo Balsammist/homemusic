@@ -37,6 +37,7 @@ fn history_track(item: &glib::WeakRef<gtk::ListItem>) -> Option<Track> {
 impl Ui {
     pub(super) fn set_queue_source(&self, name: &str) {
         self.clear_queue_collection();
+        self.queue_context.set("queue");
         self.reset_queue_display();
         *self.queue_source.borrow_mut() = (!name.is_empty()).then(|| format!("Далее из «{name}»"));
     }
@@ -56,10 +57,10 @@ impl Ui {
     pub(super) fn save_playback(&self) {
         let snapshot = json!({"version":1,"queue":*self.queue.borrow(),
             "original":*self.queue_original.borrow(),"index":self.index.get(),"user_queue_end":self.user_queue_end.get(),
-            "wave":*self.wave.borrow(),"source":*self.queue_source.borrow(),"collection":*self.queue_collection.borrow(),
+            "queue_context":self.queue_context.get(),"wave":*self.wave.borrow(),"source":*self.queue_source.borrow(),"collection":*self.queue_collection.borrow(),
             "position":self.position_to_restore(),
             "wave_buffer_revision":self.wave_buffer_revision.get(),"wave_buffer_request":*self.wave_buffer_request.borrow(),
-            "wave_strict_policy":*self.wave_strict_policy.borrow(),
+            "wave_strict_policy":*self.wave_strict_policy.borrow(),"wave_mood":*self.wave_mood.borrow(),
             "repeat":self.repeat.get(),"shuffled":self.shuffled.get()});
         self.save_preferences(&[("playback", snapshot)], &[]);
     }
@@ -87,8 +88,11 @@ impl Ui {
         *self.wave.borrow_mut() = saved["wave"].as_str().map(String::from);
         self.wave_buffer_revision.set(saved["wave_buffer_revision"].as_u64());
         *self.wave_buffer_request.borrow_mut() = saved["wave_buffer_request"].as_str().map(String::from);
+        self.wave_mood.replace(saved["wave_mood"].clone());
         *self.wave_strict_policy.borrow_mut() = saved["wave_strict_policy"].clone();
         *self.queue_source.borrow_mut() = saved["source"].as_str().map(String::from);
+        self.queue_context.set(Self::listening_context(saved["queue_context"].as_str()
+            .or(saved["collection"].as_str()).unwrap_or("queue")));
         *self.queue_collection.borrow_mut() = saved["collection"].as_str().map(String::from);
         self.repeat.set(0);
         for _ in 0..saved["repeat"].as_u64().unwrap_or(0).min(2) {

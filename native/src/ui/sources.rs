@@ -18,6 +18,7 @@ impl Ui {
     }
 
     pub(super) fn set_wave_buffer(&self, value: &Value) {
+        self.wave_mood.replace(value["mood"].clone());
         self.wave_buffer_revision.set(value["buffer_revision"].as_u64());
         self.wave_buffer_request.borrow_mut().take();
         *self.wave_strict_policy.borrow_mut() = if value["language_policy"]["mode"] == "strict" {
@@ -245,6 +246,7 @@ impl Ui {
         }
         let played: Vec<Value> = vec![]; // Playback events are reported through /api/plays, never forge plays for buffering.
         let strict = self.wave_strict_policy.borrow().clone();
+        let mood = self.wave_mood.borrow().clone();
         let legacy_strict = revision.is_none() && self.queue.borrow().iter().any(|t| t.vocal_language_ref.is_some());
         let queued: Vec<_> = self
             .queue
@@ -263,6 +265,9 @@ impl Ui {
                     &path,
                     json!({"played":played,"queued":queued,"append":true,"buffer_revision":revision,"request_id":request_id}),
                 ).and_then(|value| {
+                    if !mood.is_null() && value["mood"] != mood {
+                        return Err("Сервер не подтвердил настроение волны".into());
+                    }
                     if !strict.is_null() {
                         api::confirm_wave_policy(value, &strict)
                     } else if legacy_strict {
@@ -286,6 +291,10 @@ impl Ui {
                 self.refill_after
                     .set(Instant::now() + Duration::from_secs(15));
                 if e.contains("404") && !self.continuation_restarted.replace(true) {
+                    if !self.wave_mood.borrow().is_null() {
+                        self.notice("Сессия истекла. Запустите волну с выбранным настроением заново", false);
+                        return;
+                    }
                     if !self.wave_strict_policy.borrow().is_null()
                         || self.queue.borrow().iter().any(|t| t.vocal_language_ref.is_some())
                     {
@@ -318,7 +327,11 @@ impl Ui {
                         return;
                     }
                     self.refill_after.set(Instant::now() + Duration::from_secs(15));
-                    let message = if v["deficit"].as_str() == Some("language_candidates_exhausted") {
+                    let message = if v["deficit"] == "mood_candidates_exhausted" {
+                        "Треки с выбранным настроением закончились. Для расширения выберите «Любое»."
+                    } else if v["deficit"] == "genre_candidates_exhausted" {
+                        "Не хватает треков выбранного жанра"
+                    } else if v["deficit"].as_str() == Some("language_candidates_exhausted") {
                         "Не хватает треков с выбранным языком вокала"
                     } else {
                         "Волна пока не нашла продолжение"

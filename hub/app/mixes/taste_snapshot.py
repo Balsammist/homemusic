@@ -36,6 +36,10 @@ class TasteEvent:
     client: str = "pwa"
     received_at: datetime | None = None
     id: int = 0
+    playback_id: str | None = None
+    device_id: str | None = None
+    listened_ms: int | None = None
+    end_reason: str | None = None
 
 
 @dataclass(frozen=True)

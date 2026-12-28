@@ -72,6 +72,7 @@ library:
 
 mixes:
   taste_model: v2  # v1 is the rollback: new mixes and new wave sessions switch back
+  continuous_feedback: false  # opt-in v2 listening-time and artist confidence experiment
   taste_shadow: false
 
 analytics:

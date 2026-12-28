@@ -103,6 +103,7 @@ class MixesCfg(BaseModel):
     max_per_artist: int = 2
     min_duration_s: int = 90
     max_duration_s: int = 600
+    continuous_feedback: bool = False
     taste_model: Literal["v1", "v2"] = "v1"
     taste_shadow: bool = False
     listenbrainz_radio: bool = False

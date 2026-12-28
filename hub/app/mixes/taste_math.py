@@ -10,12 +10,13 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from app.favorites import AliasIndex, State, fold
+from app.mixes import feedback
 from app.mixes.embedder import GeometryProfile
 from app.mixes.taste import Profile, TasteTrack, artist_key, skip_weight
 from app.mixes.taste_snapshot import Subject, TasteEvent, TasteSnapshot, calendar_cutoff, utc
 
 MIN_WEIGHT = .01
-EXPERIMENTS = ("P1", "P2", "P3", "P4", "P5")
+EXPERIMENTS = ("P1", "P2", "P3", "P4", "P5", "continuous")
 
 
 def saturation(value: float) -> float:
@@ -110,6 +111,7 @@ class ActiveClock:
 @dataclass
 class V2Profile(Profile):
     model: str = "v2"
+    continuous: bool = False
     timezone: str = "UTC"
     clock: ActiveClock | None = None
     evidence: float = 0.0
@@ -189,10 +191,10 @@ def _real_actions(events, subjects, index):
 
 def calculate_profile(snapshot: TasteSnapshot, *, now: datetime, timezone: str,
                       mode: Literal["occurred-at", "available-at"] = "occurred-at",
-                      trace: Trace | None = None) -> V2Profile:
+                      trace: Trace | None = None, continuous: bool = False) -> V2Profile:
     """Online M4 only. Offline hypotheses are deliberately exposed by a different function. `trace` (the admin's
     breakdown) only observes: the profile is the same with and without it."""
-    return _calculate(snapshot, now=now, timezone=timezone, mode=mode, experiment=None, trace=trace)
+    return _calculate(snapshot, now=now, timezone=timezone, mode=mode, experiment="continuous" if continuous else None, trace=trace)
 
 
 def calculate_offline(snapshot: TasteSnapshot, *, now: datetime, timezone: str, experiment: str,
@@ -215,6 +217,9 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
     zone = ZoneInfo(timezone)  # No fallback to the host timezone.
     cutoff = calendar_cutoff(now) if version == "v2" else now - timedelta(days=365)
     events = tuple(e for e in visible_events(snapshot, now, mode) if _event_subject(e))
+    continuous = experiment == "continuous"
+    if continuous:
+        events = tuple(feedback.playback_events(events))
     subjects = list(snapshot.subjects)
     for tr in snapshot.metadata:
         keys = tuple(k for k in (f"ref:{tr.ref}" if tr.ref else None,
@@ -228,7 +233,7 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
     subjects.extend(Subject("track", (f"ref:{ref}", f"nd:{nd}"), ref, nd) for ref, nd in sorted(pairs))
     index = AliasIndex(events, subjects)
     state = fold(events, subjects, now)
-    p = V2Profile(snapshot.user_id, now, timezone=timezone, favorite_states=state, limitations=snapshot.limitations)
+    p = V2Profile(snapshot.user_id, now, timezone=timezone, continuous=continuous, favorite_states=state, limitations=snapshot.limitations)
     if snapshot.user_id in snapshot.excluded_user_ids:
         p.clock = ActiveClock.from_counts({}, timezone)
         return p
@@ -300,6 +305,7 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
         if amount > 0 and (t.last_positive is None or t.last_positive < at):
             t.last_positive, t.positive_age = at, clock.age(at)
 
+    artist_days = defaultdict(set)
     previous_skip = None
     for e in events:
         if e.ts < cutoff or e.target_type != "track" or e.kind not in ("start", "finish", "skip"):
@@ -338,6 +344,11 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
                     base = -.5
             elif experiment == "P4":
                 base = -max(0.0, min(1.0, (30 - e.position_s) / 20))
+        if continuous:
+            base = feedback.signal(e, e.duration_s or t.duration_s,
+                                   manual=self_selected(e.context), automatic=recommended(e.context))
+            if base and t.artist and weight(e.ts):
+                artist_days[artist_key(t.artist)].add(e.ts.replace(tzinfo=UTC).astimezone(zone).date())
         if e.kind == "finish" and experiment == "P5" and recommended(e.context):
             base *= .75
         if e.kind in ("skip", "finish"):
@@ -451,18 +462,27 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
             if not t.artist:
                 t.artist, t.title = d.artist, d.title
 
+    distinct = defaultdict(int)
     artist_pos, artist_neg = defaultdict(float), defaultdict(float)
     for t in p.tracks.values():
         t.score = (saturation(t.positive_raw) if version == "v2" else t.positive_raw) - t.negative
         if t.artist:
             a = artist_key(t.artist)
             p.artist_names[a] = t.artist
-            artist_pos[a] += max(t.score, 0)
-            artist_neg[a] += max(-t.score, 0)
+            distinct[a] += bool(t.score)
+            score = max(-2., min(2., t.score)) if continuous else t.score
+            artist_pos[a] += max(score, 0)
+            artist_neg[a] += max(-score, 0)
         if t.fp:
             p.by_id[t.fp] = t.key
     p.artists = {a: saturation(artist_pos[a]) - .5 * saturation(artist_neg[a]) if version == "v2"
                  else artist_pos[a] - artist_neg[a] for a in artist_pos.keys() | artist_neg.keys()}
+    if continuous:
+        # Shrink sparse evidence and cap the effect of catalog size. Explicit
+        # artist likes and bans remain independent of track-level confidence.
+        for artist, value in p.artists.items():
+            confidence = min(1., distinct[artist] / 3) * min(1., (1 + len(artist_days[artist])) / 3)
+            p.artists[artist] = confidence * max(-3., min(4., value))
     for st in state.values():
         if version == "v1" or not st.liked or st.target_type not in ("artist", "album"):
             continue

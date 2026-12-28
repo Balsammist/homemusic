@@ -209,7 +209,8 @@ async def build_profile(s: AsyncSession, user: User, now: datetime | None = None
         from app.mixes.taste_snapshot import load_snapshot
 
         return calculate_profile(await load_snapshot(s, user.id, now=now), now=now,
-                                 timezone=timezone or get_settings().timezone)
+                                 timezone=timezone or get_settings().timezone,
+                                 continuous=get_settings().cfg.mixes.continuous_feedback)
     if model != "v1":
         raise ValueError("online taste model must be v1 or v2")
     p = Profile(user_id=user.id, now=now)

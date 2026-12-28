@@ -253,3 +253,45 @@ def test_offline_hypotheses_do_not_change_online_m4(hypothesis):
 def test_timezone_aware_input_is_normalized_to_utc():
     p = profile(event(at=NOW.replace(tzinfo=UTC)), now=NOW.replace(tzinfo=UTC))
     assert p.now == NOW and p.tracks["dz:1"].score == 2
+
+
+def test_continuous_feedback_uses_heard_time_once_and_preserves_explicit_actions():
+    def score(seconds, context="wave:1", **kw):
+        e = event(kind="skip", position_s=179, duration_s=180, listened_ms=int(seconds * 1000),
+                  context=context, playback_id="one", **kw)
+        rows = (e, replace(e, event_id="duplicate"))
+        return calculate_profile(TasteSnapshot(1, rows), now=NOW, timezone="UTC", continuous=True).tracks["dz:1"]
+
+    assert score(2).score < score(15).score < score(29).score < 0 == score(30).score < score(31).score
+    assert score(2).score > -1 and not score(2).familiar
+    assert score(2, "album:x").score == score(2).score / 2
+    assert score(2, end_reason="selected_other").score == score(2).score / 4
+    assert score(175).score > 1 and score(175, "search").score > score(175).score
+    events = (event("err", "error"), event("exit", "interrupted"), event("like", "like"))
+    p = calculate_profile(TasteSnapshot(1, events), now=NOW, timezone="UTC", continuous=True)
+    assert p.tracks["dz:1"].score == 1
+
+
+def test_artist_confidence_and_wave_fatigue_are_separate():
+    from dataclasses import asdict
+
+    from app.mixes import wave
+
+    events = [event(str(i), "skip", at=NOW - timedelta(days=2-i), ref=f"dz:{i}", duration_s=180,
+                    position_s=2, listened_ms=2000, context="wave:1", target_data={"artist": "Alpha"})
+              for i in range(3)]
+    def profile_for(rows):
+        return calculate_profile(TasteSnapshot(1, tuple(rows)), now=NOW, timezone="UTC", continuous=True)
+
+    single, many = profile_for(events[:1]), profile_for(events)
+    assert many.artists["alpha"] < single.artists["alpha"] < 0
+    assert abs(single.artists["alpha"]) < .15
+    state = wave.State(taste_model="v2")
+    for row in events:
+        state.signals[row.event_id] = {**asdict(row), "key": row.ref, "artist": "alpha",
+                                       "ts": row.ts.isoformat(), "received_at": row.received_at.isoformat()}
+        wave._session_weights(state, many)
+        if row is events[0]:
+            assert 0 < state.skips["alpha"] < 1
+    assert 1 < state.skips["alpha"] <= 2
+    assert not wave.State(taste_model="v2").skips

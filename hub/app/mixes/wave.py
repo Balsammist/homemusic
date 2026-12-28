@@ -46,10 +46,10 @@ from app.db import session_scope
 from app.jobs.queue import enqueue, notify
 from app.library.owned import ACTIVE_STATUSES
 from app.matching.normalize import fingerprint, has_cyrillic
-from app.mixes import build, embedder, genres, sources, vocal
+from app.mixes import build, embedder, feedback, genres, sources, vocal
 from app.mixes.resolve import catalog_track, library_track
 from app.mixes.taste import EARLY_SKIP_S, Profile, TasteTrack, artist_key, build_profile, skip_weight
-from app.mixes.taste_math import V2Profile, saturation
+from app.mixes.taste_math import V2Profile, recommended, saturation, self_selected
 from app.mixes.taste_snapshot import TasteEvent
 from app.models import DownloadBatch, DownloadItem, PlayEvent, Track, User, WaveItem, WaveSession, utcnow
 from app.services import svc
@@ -149,7 +149,7 @@ class State:
     out: dict[str, build.Cand] = field(default_factory=dict)  # handed out, not started (the client's queue)
     played: list[Played] = field(default_factory=list)
     heard: set[str] = field(default_factory=set)  # session deduplication keys for tracks that started
-    skips: dict[str, int] = field(default_factory=dict)  # artist key -> early skips in the session
+    skips: dict[str, float] = field(default_factory=dict)  # artist key -> early skips in the session
     pos: list[str] = field(default_factory=list)  # vector keys of the session's likes and finished tracks
     neg: list[str] = field(default_factory=list)  # ... of its early skips and dislikes
     radios: list[str] = field(default_factory=list)  # refs whose session radio was asked
@@ -769,9 +769,25 @@ def _session_weights(st: State, profile: V2Profile) -> None:
         key = t.key if t else data["key"]
         events.append(e)
         by_id[eid] = key, data["artist"]
+    if profile.continuous:
+        events = list(feedback.playback_events(events))
+    for e in events:
+        key, artist = by_id[e.event_id]
+        data = st.signals[e.event_id]
         if e.reverts_event_id:
             continue
-        if e.kind == "finish":
+        if profile.continuous and e.kind in ("skip", "finish"):
+            strength = feedback.signal(e, e.duration_s or data.get("length"),
+                                       manual=self_selected(e.context), automatic=recommended(e.context))
+            for name in list(skips):
+                skips[name] *= .8
+            if strength < 0:
+                skips[artist] = min(2., skips.get(artist, 0.) - strength)
+                if strength <= -.5:
+                    negative.append(key)
+            elif strength > 0:
+                positives[key] = positives.get(key, 0) + strength
+        elif e.kind == "finish":
             positives[key] = positives.get(key, 0) + 2
         elif e.kind == "skip" and e.position_s is not None:
             if e.position_s < EARLY_SKIP_S:

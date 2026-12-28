@@ -38,7 +38,8 @@ async def admin_profile(s: AsyncSession, user_id: int, *, model: str | None, now
     snapshot = await load_snapshot(s, user_id, now=now)
     tz = get_settings().timezone
     if model_of(model) == "v2":
-        return calculate_profile(snapshot, now=now, timezone=tz, trace=trace)
+        return calculate_profile(snapshot, now=now, timezone=tz, trace=trace,
+                                 continuous=get_settings().cfg.mixes.continuous_feedback)
     return calculate_baseline(snapshot, now=now, timezone=tz, mode="occurred-at", trace=trace)
 
 

@@ -23,9 +23,9 @@ COPY --from=deno /deno /usr/local/bin/deno
 COPY --from=ghcr.io/astral-sh/uv:0.9.5 /uv /usr/local/bin/uv
 WORKDIR /app
 COPY hub/pyproject.toml hub/uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-dev --extra mood --no-install-project
 COPY hub/ ./
-RUN rm -rf /app/.venv /app/data && uv sync --frozen --no-dev
+RUN rm -rf /app/.venv /app/data && uv sync --frozen --no-dev --extra mood
 COPY --from=web /src/hub/app/static /app/app/static
 EXPOSE 8080
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--proxy-headers", "--forwarded-allow-ips", "*", "--no-access-log"]

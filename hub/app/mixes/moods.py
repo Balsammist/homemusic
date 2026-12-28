@@ -8,7 +8,7 @@ from app.mixes import genres, mood_audio
 from app.mixes.resolve import library_track
 from app.models import Track
 
-VERSION = "mood-2"
+VERSION = "mood-3"
 # Recording IDs only link evidence to the playable edition. Never assign
 # mood by ID, title, artist or a listener's personal feedback.
 # Broad genre associations (e.g. funk -> happy) are insufficient. Strong
@@ -39,7 +39,7 @@ class Assessment:
         return asdict(self)
 
 
-def assess(ref, tags, *, isrc=None, energy=None, mismatch=False, file_tags=None, mbid=None):
+def assess(ref, tags, *, isrc=None, energy=None, tone=None, mismatch=False, file_tags=None, mbid=None):
     code = normalize_isrc(isrc)
     evidence = genres.expand(tags)
     local = genres.expand(file_tags or set())
@@ -50,8 +50,8 @@ def assess(ref, tags, *, isrc=None, energy=None, mismatch=False, file_tags=None,
             origin = f"file:{ref}" if tag in local else f"lastfm:{mbid}" if mbid else f"tag:{ref}"
             sources.add(f"{origin}:{tag}")
             scores[name] = max(scores.get(name, 0.), .85 if tag in local else .8)
-        if name == energy and name in ("calm", "energetic"):
-            sources.add(f"{mood_audio.PREFIX}{ref}:{name}")
+        if (name in ("calm", "energetic") and name == energy) or (name in ("happy", "sad") and name == tone):
+            sources.add(f"{mood_audio.prefix()}{ref}:{name}")
             scores[name] = max(.7, scores.get(name, 0.))
     if "metal" in evidence:
         scores.setdefault("energetic", .4)
@@ -78,17 +78,18 @@ async def resolve(candidates, tags, verified):
             for i in range(0, len(ids), 500):
                 stmt = mood_audio.cached_tracks().where(Track.nd_song_id.in_(ids[i:i+500]))
                 for track, payload in await s.execute(stmt):
-                    local[track.nd_song_id] = track, (payload or {}).get("v", {}).get("energy")
+                    local[track.nd_song_id] = track, (payload or {}).get("v", {})
     result = {}
     for c in candidates:
         ref = f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref
-        row, energy = local.get(c.nd_song_id, (None, None))
+        row, audio = local.get(c.nd_song_id, (None, {}))
         code = normalize_isrc(c.track.isrc)
         local_code = normalize_isrc(row.isrc) if row else None
         conflict = bool((code and local_code and code != local_code) or
                         (ref in verified and c.track.ref in verified and verified[ref] != verified[c.track.ref]))
         result[c.track.ref] = assess(ref, tags.get(ref, set()), isrc=local_code if c.nd_song_id else code,
-                                     energy=energy, mismatch=conflict, mbid=verified.get(ref),
+                                     energy=audio.get("energy"), tone=audio.get("tone"),
+                                     mismatch=conflict, mbid=verified.get(ref),
                                      file_tags=set(re.split(r"[;,/]", row.genre)) if row and row.genre else None)
     return result
 
@@ -100,8 +101,9 @@ async def library_candidates(mood=None):
         matches = []
         for row, payload in rows:
             ref = f"nd:{row.nd_song_id}"
+            audio = (payload or {}).get("v", {})
             result = assess(ref, set(re.split(r"[;,/]", row.genre or "")), isrc=row.isrc,
-                            energy=(payload or {}).get("v", {}).get("energy"))
+                            energy=audio.get("energy"), tone=audio.get("tone"))
             eligible = result.accepts(mood) if mood else bool(result.energy or result.tone)
             if eligible:
                 matches.append(library_track(row).model_copy(update={

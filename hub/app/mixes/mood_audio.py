@@ -14,11 +14,27 @@ from sqlalchemy import select
 from app.catalog.cache import cache_set_many
 from app.config import get_settings
 from app.db import session_scope
+from app.mixes import mood_model
 from app.models import CatalogCache, Track, utcnow
 
 PREFIX = "mood-audio-1:"
+_model: mood_model.Model | None = None
 TTL = 7 * 86400
 log = logging.getLogger(__name__)
+
+
+def prefix() -> str:
+    return f"{mood_model.VERSION}:" if _model is not None else PREFIX
+
+
+def load_model(directory: Path) -> mood_model.Model | None:
+    if not directory.is_dir():
+        return None
+    try:
+        return mood_model.Model(directory)
+    except Exception as exc:
+        log.warning("Mood model unavailable (%s), using basic energy analysis", type(exc).__name__)
+        return None
 
 
 def window(samples: array) -> tuple[float, float] | None:
@@ -36,18 +52,25 @@ def measure(root: Path, relative: str, duration: int) -> dict:
     path = (root / relative).resolve()
     if not path.is_relative_to(root.resolve()) or not path.is_file() or duration < 30:
         return {}
-    windows = []
+    model = _model
+    windows, chunks = [], []
     for part in (.2, .5, .8):
         result = subprocess.run([
             "ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-protocol_whitelist", "file",
-            "-ss", str(duration * part), "-i", str(path), "-vn", "-t", "4", "-ar", "8000",
+            "-ss", str(duration * part), "-i", str(path), "-vn", "-t", "6" if model else "4",
+            "-ar", "16000" if model else "8000",
             "-ac", "1", "-f", "s16le", "-",
         ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3, check=True)
+        if model:
+            chunks.append(result.stdout)
+            continue
         samples = array("h", result.stdout)
         if sys.byteorder != "little":
             samples.byteswap()
         if stats := window(samples):
             windows.append(stats)
+    if model:
+        return model.predict(chunks)
     if len(windows) != 3:
         return {}
     # Only corroborate extremes. Loudness or a single quiet introduction is insufficient.
@@ -61,7 +84,7 @@ def measure(root: Path, relative: str, duration: int) -> dict:
 
 def cached_tracks():
     return (select(Track, CatalogCache.payload_json)
-            .outerjoin(CatalogCache, (CatalogCache.key == PREFIX + Track.uid)
+            .outerjoin(CatalogCache, (CatalogCache.key == prefix() + Track.uid)
                        & (CatalogCache.fetched_at >= Track.acquired_at)
                        & (CatalogCache.fetched_at >= utcnow() - timedelta(seconds=TTL)))
             .where(Track.nd_song_id.is_not(None)))
@@ -71,19 +94,29 @@ async def enrich() -> int:
     async with session_scope() as s:
         rows = (await s.scalars(cached_tracks().where(CatalogCache.key.is_(None))
                                 .order_by(Track.id.desc()).limit(4))).all()
+    namespace = prefix()
     for row in rows:
         try:
             value = await asyncio.to_thread(measure, get_settings().library_dir, row.path, row.duration_s or 0)
         except (OSError, subprocess.SubprocessError, ValueError):
             value = {}
-        await cache_set_many({PREFIX + row.uid: value}, TTL)
+        except Exception as exc:
+            # A failed inference must not starve the rest of the library.
+            log.warning("Mood inference failed (%s)", type(exc).__name__)
+            value = {}
+        await cache_set_many({namespace + row.uid: value}, TTL)
     return len(rows)
 
 
 async def enrichment_loop():
-    while True:
-        await asyncio.sleep(30)
-        try:
-            await enrich()
-        except Exception:
-            log.exception("Local energy analysis failed")
+    global _model
+    _model = await asyncio.to_thread(load_model, get_settings().data_dir / "mood-models")
+    try:
+        while True:
+            try:
+                await enrich()
+            except Exception:
+                log.exception("Local mood analysis failed")
+            await asyncio.sleep(30)
+    finally:
+        _model = None

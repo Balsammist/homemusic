@@ -86,7 +86,7 @@ async def test_published_mood(env, monkeypatch, mood):
     print("mix", mood, refs)
     for item in items:
         evidence = item.features_json["mood_evidence"]
-        assert evidence["affinity"] == "artist" and evidence["version"] == "mood-2"
+        assert evidence["affinity"] == "artist" and evidence["version"] == "mood-3"
         parts = item.features_json["score_parts"]
         assert parts["total"] == pytest.approx(item.score)
         assert sum(v for k, v in parts.items() if k not in ("total", "maturity")) == pytest.approx(item.score)

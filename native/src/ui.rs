@@ -665,12 +665,15 @@ pub fn build(app: &gtk::Application, present: bool) {
     let search_kind = ripple::dropdown(settings::SEARCH_KINDS);
     search_kind.set_selected(settings::default_search_kind());
     search_kind.set_tooltip_text(Some("Тип результатов"));
-    search_filters.add_css_class("search-tabs");
+    let scopes = hbox(2);
+    scopes.add_css_class("panel-tabs");
+    search_filters.append(&scopes);
     search_filters.set_margin_start(24);
     search_filters.set_margin_end(24);
     let mut source_group: Option<gtk::ToggleButton> = None;
     for (index, name) in settings::SEARCH_SCOPES.iter().enumerate() {
         let tab = gtk::ToggleButton::with_label(name);
+        tab.set_widget_name(&format!("search-scope-{index}"));
         if let Some(first) = &source_group {
             tab.set_group(Some(first));
         } else {
@@ -691,7 +694,7 @@ pub fn build(app: &gtk::Application, present: bool) {
                 tab.set_active(true);
             }
         });
-        search_filters.append(&tab);
+        scopes.append(&tab);
     }
     search_kind.set_visible(search_scope.selected() == 0);
     search_filters.append(&search_kind);
@@ -836,6 +839,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         ("history", "История"),
     ] {
         let b = gtk::ToggleButton::new();
+        b.set_widget_name(&format!("panel-tab-{name}"));
         let l = label(title, "small");
         l.set_wrap(true);
         l.set_max_width_chars(8);

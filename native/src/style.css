@@ -88,7 +88,6 @@ button.queue-track { padding: 8px; border-radius: 12px; }
 .player button.flat { min-width: 20px; padding: 6px; }
 .cover-frame { background: @hm_surface_container_high; color: @hm_on_surface_variant; border-radius: 8px; }
 .playing .track-title { color: @hm_primary; }
-.panel-tabs button { font-size: 12px; padding: 6px; min-height: 28px; border-radius: 12px; }
 .media-link:hover:not(.bounded-link), .media-link.link-hover { color: @hm_primary; text-decoration: underline; }
 .artist-track { padding: 8px 12px; min-height: 48px; border-radius: 16px; }
 .artist-track .row-action { opacity: 0; transition: opacity 120ms ease-out; }
@@ -96,7 +95,7 @@ button.queue-track { padding: 8px; border-radius: 12px; }
 .cover-frame picture { background: transparent; }
 .cookie-cover { color: @hm_primary; }
 
-.topbar button:checked, .panel-tabs button:checked { background: @hm_secondary_container; color: @hm_on_secondary_container; }
+.topbar button:checked { background: @hm_secondary_container; color: @hm_on_secondary_container; }
 
 .player button.flat { padding: 4px; }
 .player button.large-play { min-height: 24px; padding: 3px 12px; }
@@ -104,7 +103,6 @@ button.queue-track { padding: 8px; border-radius: 12px; }
 .resize-handle .resize-line { background: @hm_outline_variant; opacity: 0; transition: opacity 140ms ease-out; }
 .resize-handle:hover .resize-line, .resize-handle:focus .resize-line { opacity: 1; }
 button.panel-toggle.selected { background: @hm_secondary_container; color: @hm_primary; }
-.panel-tabs button { transition: background-color 180ms ease-out, color 180ms ease-out; }
 
 button.flat:hover, button.menu-item:hover { background-color: alpha(@hm_on_surface, .08); }
 listview row:hover { background-color: alpha(@hm_on_surface, .08); }
@@ -133,8 +131,6 @@ button.album-tile:hover, button.queue-track:hover, .artist-track:hover {
   background-color: alpha(@hm_on_surface,0.08);
 }
 
-.panel-tabs button, .search-tabs button { min-height: 28px; padding: 6px 12px; border-radius: 12px; }
-.panel-tabs button:checked, .search-tabs button:checked { background: @hm_secondary_container; color: @hm_primary; }
 .player button.flat.liked, .player button.flat.liked label { color: @hm_primary; }
 
 .artist-portrait { border-radius: 999px; }
@@ -270,25 +266,6 @@ button:disabled, switch:disabled, scale:disabled { opacity: 0.38; }
 .player button.flat:hover, .player button.flat.liked { color: @hm_primary; }
 .player button.flat:active { border-radius: 12px; }
 .player button:checked { color: @hm_on_secondary_container; }
-.panel-tabs button, .search-tabs button {
-  background-color: @hm_surface_container;
-  color: @hm_on_surface_variant;
-  border-radius: 8px;
-}
-.panel-tabs button:first-child, .search-tabs button:first-child {
-  border-radius: 20px 8px 8px 20px;
-}
-.panel-tabs button:last-child, .search-tabs button:last-child {
-  border-radius: 8px 20px 20px 8px;
-}
-.panel-tabs button:checked, .search-tabs button:checked {
-  color: @hm_on_secondary_container;
-  border-radius: 20px;
-}
-.panel-tabs button:active, .search-tabs button:active {
-  background-color: mix(@hm_secondary_container, @hm_on_secondary_container, 0.12);
-  border-radius: 12px;
-}
 switch { border-color: @hm_outline; }
 switch slider { background-color: @hm_outline; }
 switch:checked { border-color: @hm_primary; }
@@ -297,7 +274,7 @@ switch:checked slider { background-color: @hm_on_primary; }
 .motion-off * { transition: none; animation: none; }
 
 
-.player button.flat label, .panel-tabs button label, .search-tabs button label,
+.player button.flat label,
 .material-menu button label { color: inherit; }
 .player button.flat.selected { background-color: @hm_secondary_container; color: @hm_on_secondary_container; }
 .material-menu .menu-heading { color: @hm_on_surface_variant; }
@@ -310,24 +287,40 @@ switch:checked slider { background-color: @hm_on_primary; }
 }
 .settings-page searchentry:focus-within { border-color: @hm_primary; }
 .settings-navigation flowboxchild { padding: 0; }
-.settings-navigation .settings-tab {
-  padding: 8px 12px;
-  min-height: 24px;
+/* Connected tabs and independently wrapping settings pills share state colors. */
+.panel-tabs > button, .settings-navigation .settings-tab {
+  min-height: 28px;
+  padding: 6px 12px;
   border-radius: 20px;
   background-color: @hm_surface_container;
   color: @hm_on_surface_variant;
+  transition: background-color 160ms ease-out, color 160ms ease-out, border-radius 160ms ease-out;
 }
-.settings-navigation .settings-tab label { color: inherit; }
-.settings-navigation .settings-tab:checked {
+.panel-tabs > button:not(:checked):not(:only-child) { border-radius: 8px; }
+.panel-tabs > button:not(:checked):first-child:not(:last-child) { border-radius: 20px 8px 8px 20px; }
+.panel-tabs > button:not(:checked):last-child:not(:first-child) { border-radius: 8px 20px 20px 8px; }
+.panel-tabs > button label, .settings-navigation .settings-tab label { color: inherit; }
+.panel-tabs > button:checked, .settings-navigation .settings-tab:checked {
   background-color: @hm_secondary_container;
   color: @hm_on_secondary_container;
 }
-.settings-navigation .settings-tab:not(:checked):hover:not(:active):not(:disabled) {
+.panel-tabs > button:hover, .settings-navigation .settings-tab:hover {
   background-color: mix(@hm_surface_container, @hm_on_surface_variant, 0.08);
 }
-.settings-navigation .settings-tab:checked:hover:not(:active):not(:disabled) {
+.panel-tabs > button:checked:hover, .settings-navigation .settings-tab:checked:hover {
   background-color: mix(@hm_secondary_container, @hm_on_secondary_container, 0.08);
 }
+.panel-tabs > button:active, .settings-navigation .settings-tab:active {
+  background-color: mix(@hm_surface_container, @hm_on_surface_variant, 0.12);
+}
+.panel-tabs > button:checked:active, .settings-navigation .settings-tab:checked:active {
+  background-color: mix(@hm_secondary_container, @hm_on_secondary_container, 0.12);
+}
+.panel-tabs > button:focus-visible, .settings-navigation .settings-tab:focus-visible {
+  outline: 2px solid @hm_primary;
+  outline-offset: -3px;
+}
+.motion-off .panel-tabs > button, .motion-off .settings-navigation .settings-tab { transition: none; }
 .settings-row dropdown > button:hover:not(:disabled) {
   background-color: mix(@hm_surface_container_high, @hm_on_surface, 0.08);
   color: @hm_on_surface;
@@ -344,7 +337,6 @@ switch:checked slider { background-color: @hm_on_primary; }
 .settings-row switch:checked:hover:not(:disabled) slider {
   box-shadow: 0 0 0 5px alpha(@hm_on_primary, 0.08);
 }
-.settings-navigation .settings-tab:focus-visible { outline: 2px solid @hm_primary; }
 .settings-group-title { font-weight: 600; color: @hm_primary; padding-left: 4px; }
 .settings-card { background-color: @hm_surface_container_low; border-radius: 18px; }
 .settings-row { min-height: 42px; padding: 6px 14px; }
@@ -529,10 +521,6 @@ scrollbar.horizontal slider { min-height: 4px; margin: 4px 0; }
 scrollbar.vertical .dragging slider, scrollbar.vertical slider:active { min-width: 10px; margin: 0 1px; }
 scrollbar.horizontal .dragging slider, scrollbar.horizontal slider:active { min-height: 10px; margin: 1px 0; }
 
-.reader-tab { min-height: 40px; padding: 0 14px; border-radius: 20px; }
-.reader-tab:checked { background: @hm_secondary_container; color: @hm_on_secondary_container; }
-.reader-tab:hover { background-color: alpha(@hm_on_surface, .08); }
-.reader-tab:checked:hover { background: @hm_secondary_container; }
 .source-choice {
     min-height: 60px;
     padding: 8px 16px;

@@ -1077,7 +1077,7 @@ pub fn show(
     stack.set_transition_duration(if motion == 2 { 260 } else { 180 });
     let toolbar = super::hbox(8);
     toolbar.set_widget_name("track-reader-tabs");
-    let tabs = super::hbox(4);
+    let tabs = super::hbox(2);
     tabs.add_css_class("panel-tabs");
     tabs.set_hexpand(true);
     toolbar.append(&tabs);
@@ -1096,8 +1096,6 @@ pub fn show(
         content.append(&super::label(title, ""));
         tab.set_child(Some(&content));
         tab.set_widget_name(&format!("reader-tab-{name}"));
-        tab.add_css_class("reader-tab");
-        tab.add_css_class("flat");
         if let Some(previous) = &previous {
             tab.set_group(Some(previous));
         }

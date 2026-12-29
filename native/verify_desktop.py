@@ -1790,6 +1790,17 @@ def run(output):
             assert abs(second.rpc()['list_scroll'][0] - released['list_scroll'][0]) < 2
             assert not any(c['name'] == 'autoscroll-marker' for c in released['ux']['controls'])
             checks.append('middle_hold_motion_stops_on_release')
+            for edge in [0, 1]:
+                second.rpc('scroll_list', fraction=edge)
+                time.sleep(.4)
+                start = second.rpc()
+                display.pointer(start, start['main_list_rect'], 0, dy=140 if edge else -140,
+                                hold_ms=350, button='middle')
+                end = second.rpc()
+                offset, total, page = end['list_scroll']
+                assert abs(offset - edge * (total - page)) < 2
+                assert not any(c['name'] == 'autoscroll-marker' for c in end['ux']['controls'])
+            checks.append('middle_hold_stops_at_both_list_edges')
             for fraction in [.95,.1,.7,.3,.99]:
                 second.rpc('scroll_list',fraction=fraction)
                 target=int(fraction*286)
@@ -1873,6 +1884,15 @@ def run(output):
             second.rpc('fixture_click_settings', widget='lyrics-sync')
             following = second.until(lambda s: s['lyrics']['follow'] and not s['lyrics']['sync_visible'])
             if isinstance(display, NativeDisplay):
+                display.pointer(following, following['lyrics']['viewport_rect'], 0,
+                                dy=95, hold_ms=450, button='middle')
+                nested = second.until(lambda s: not s['lyrics']['follow'] and s['lyrics']['sync_visible']
+                                      and s['lyrics']['scroll'] > following['lyrics']['scroll'])
+                assert abs(nested['list_scroll'][0] - following['list_scroll'][0]) < 2
+                assert not any(c['name'] == 'autoscroll-marker' for c in nested['ux']['controls'])
+                checks.append('middle_hold_scrolls_only_nested_lyrics_and_stops_follow')
+                second.rpc('fixture_click_settings', widget='lyrics-sync')
+                following = second.until(lambda s: s['lyrics']['follow'] and not s['lyrics']['sync_visible'])
                 display.wheel(following, following['lyrics']['viewport_rect'], down=True)
                 second.until(lambda s: not s['lyrics']['follow'] and s['lyrics']['sync_visible'] and s['lyrics']['scroll'] > 0)
                 checks.append('real_wheel_smooths_lyrics_and_restores_follow_icon')

@@ -70,6 +70,10 @@ SKIP_ARTIST_PENALTY = 0.6  # per early skip of the artist in this session
 SOUND_WEIGHT = 1.0  # × (closeness to the session's likes − to its skips)
 CONTINUITY_WEIGHT = 0.20  # modest measured sound continuity, below queued retention bonus
 ANCHOR_WEIGHT = 0.45
+# Search context can break close ties even when audio vectors are unavailable.
+# Both bonuses stay below a queued item or an early skip.
+SEARCH_ARTIST_BONUS = 0.18
+SEARCH_RELATED_BONUS = 0.08
 QUEUED_BONUS = 0.3  # a track the client has queued already is not swapped for a hair better one
 SESSION_RADIO = "session_radio"
 ARTIST_SONGS = "artist_songs"
@@ -952,6 +956,11 @@ def value(c: build.Cand, st: State, vectors: dict[str, list[float]], pos: list[f
     session = tuning.session_weight if tuning else 1.0
     v = (c.score + (audio - 1) * build.SIM_WEIGHT * maturity * (c.sim or 0)
          - session * SKIP_ARTIST_PENALTY * st.skips.get(c.artist, 0) + (QUEUED_BONUS if queued else 0.0))
+    if st.search_continuation and st.anchor_key and st.seed_artist:
+        if c.artist == st.seed_artist:
+            v += SEARCH_ARTIST_BONUS
+        elif RELATED_ARTISTS in c.gens:
+            v += SEARCH_RELATED_BONUS
     vec = vectors.get(c.key)
     if vec is not None:
         if st.anchor_key:
@@ -1006,6 +1015,10 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
         return p.known(ref=candidate.track.ref, nd_song_id=candidate.nd_song_id) or p.known(ref=st.selection_key(candidate))
     out: list[build.Cand] = [first] if first is not None else []
     recent = [x.artist for x in st.played] + list(preceding)
+    if st.search_continuation and st.anchor_key and st.seed_artist and first is None:
+        # The client plays the anchor outside the session. Count it for spacing
+        # without recording a synthetic play or changing the user's history.
+        recent.insert(0, st.seed_artist)
     previous_key = previous_key or (st.played[-1].key if st.played else None)
     while len(out) < n and ranked:
         anchor = vectors.get(out[-1].key if out else previous_key)

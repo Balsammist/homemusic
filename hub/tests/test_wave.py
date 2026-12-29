@@ -1034,3 +1034,39 @@ async def test_file_metadata_uses_exact_remembered_artwork_without_audio(env, mo
     mismatch = await env["client"].get("/api/catalog/track/file:hitmoz:other")
     assert mismatch.status_code == 404
     assert env["prefetched"] == []
+
+
+def test_search_anchor_spacing_and_related_tracks_across_three_batches():
+    own = [cand(i, "Seed", score=.9) for i in range(1, 7)]
+    related = [cand(i, score=.96) for i in range(10, 14)]
+    for c in related:
+        c.gens = {wave.RELATED_ARTISTS: 0}
+    st = state(*own, *related, *(cand(i) for i in range(20, 40)))
+    st.search_continuation = st.unique_recordings = True
+    st.seed_artist = artist_key("Seed")
+    st.anchor_key = "dz:0"
+    selected = []
+    for _ in range(3):
+        selected.extend(wave.pick(st, profile(), "discover", {}, n=5,
+                                  preceding=tuple(c.artist for c in selected),
+                                  excluded={c.track.ref for c in selected}))
+    assert len({c.track.ref for c in selected}) == 15
+    assert [i for i, c in enumerate(selected, 1) if c.artist == st.seed_artist] == [3, 6, 9, 12, 15]
+    assert selected[:2] == related[:2]
+    assert not st.played
+
+
+def test_search_context_respects_skips_and_does_not_leak_into_other_modes():
+    seed = cand(1, "Seed", score=.9)
+    st = state(seed, cand(2), played=["A", "B"])
+    st.seed_artist = seed.artist
+    st.anchor_key = "dz:0"
+
+    def first():
+        return wave.pick(st, profile(), "discover", {}, n=1)[0].track.ref
+
+    assert first() == "dz:2"
+    st.search_continuation = True
+    assert first() == "dz:1"
+    st.skips[seed.artist] = 1
+    assert first() == "dz:2"

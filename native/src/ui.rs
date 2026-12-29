@@ -554,12 +554,14 @@ pub fn build(app: &gtk::Application, present: bool) {
     heading.set_valign(gtk::Align::End);
     page_header.append(&heading);
     let title = label("Главная", "page-title");
+    title.set_widget_name("page-title");
     title.set_halign(gtk::Align::Start);
     title.set_wrap(true);
     title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     title.set_max_width_chars(42);
     heading.set_hexpand(true);
     let subtitle = label("", "muted");
+    subtitle.set_widget_name("page-subtitle");
     subtitle.set_halign(gtk::Align::Start);
     subtitle.set_wrap(true);
     heading.append(&title);
@@ -1901,7 +1903,7 @@ pub fn build(app: &gtk::Application, present: bool) {
 
     {
         let u = ui.clone();
-        search::click_on_release(&ui.title, move || {
+        search::bind_link(&ui.title, move || {
             let album = u.album_info.borrow().clone();
             if let Some((title, artist)) = album {
                 details::show_album(&u.window, u.api.clone(), title, artist);
@@ -1912,7 +1914,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     }
     {
         let u = ui.clone();
-        search::click_on_release(&ui.subtitle, move || {
+        search::bind_link(&ui.subtitle, move || {
             // Drop the RefCell guard before navigation resets album metadata.
             let artist = u.album_artist.borrow().clone();
             if let Some(track) = artist {
@@ -2076,6 +2078,16 @@ impl Ui {
         entry.value = None;
         entry.received = None;
         entry.fetching = false;
+    }
+
+    fn show_popular_tracks(&self, page: &Value) {
+        let tracks = api::tracks(&page["top_tracks"]);
+        let name = text(&page["artist"], "name");
+        self.title.set_text(&format!("Популярные треки · {name}"));
+        self.subtitle.set_text(&artist::count_label(tracks.len(), ["трек", "трека", "треков"]));
+        self.more_button.set_visible(false);
+        self.set_items(tracks.into_iter().map(Item::Track).collect());
+        self.notice("", false);
     }
 
     fn remember_page(&self, route: &str, value: &Value) {
@@ -2425,10 +2437,8 @@ impl Ui {
         }
         self.load_cover("", &self.page_cover);
         self.page_cover.set_visible(false);
-        self.title.remove_css_class("media-link");
-        self.subtitle.remove_css_class("media-link");
-        self.title.set_cursor_from_name(None);
-        self.subtitle.set_cursor_from_name(None);
+        search::set_link_enabled(&self.title, false);
+        search::set_link_enabled(&self.subtitle, false);
         *self.album_info.borrow_mut() = None;
         *self.album_artist.borrow_mut() = None;
 
@@ -2459,19 +2469,18 @@ impl Ui {
             self.load_home_mix();
             return;
         }
-        if let Some(name) = key.strip_prefix("artist_tracks:") {
-            let tracks = self
-                .cache
-                .borrow()
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| api::tracks(&v["tracks"]))
-                .unwrap_or_default();
-            self.title.set_text(&format!("Популярные треки · {name}"));
-            self.subtitle.set_text(&format!("{} треков", tracks.len()));
-            self.more_button.set_visible(false);
-            self.set_items(tracks.into_iter().map(Item::Track).collect());
-            self.notice("", false);
+        if let Some(path) = key.strip_prefix("artist_tracks:") {
+            let snapshot = self.cache.borrow().iter()
+                .find(|(route, _)| route == key).map(|(_, value)| value.clone());
+            if let Some(value) = snapshot.filter(|_| !refresh) {
+                self.show_popular_tracks(&value);
+            } else if path.starts_with("/api/nd/artists/") || path.starts_with("/api/catalog/artist/") {
+                self.title.set_text("Популярные треки");
+                self.set_page_loading(true);
+                self.request(key.into(), path.into(), vec![], None);
+            } else {
+                self.notice("Откройте список со страницы исполнителя", true);
+            }
             return;
         }
         if let Some(id) = key.strip_prefix("personal:") {
@@ -3752,12 +3761,15 @@ impl Ui {
                         {
                             self.remember_page(&kind, &v);
                         }
+                        if kind.starts_with("artist_tracks:") {
+                            self.show_popular_tracks(&v);
+                            return;
+                        }
                         let mut items = Vec::new();
                         if kind.starts_with("/api/catalog/artist/")
                             || kind.starts_with("/api/nd/artists/")
                         {
-                            self.title.add_css_class("media-link");
-                            self.title.set_cursor_from_name(Some("pointer"));
+                            search::set_link_enabled(&self.title, true);
                             self.fill_artist(&v);
                             self.artist_view.set_visible(true);
                             self.content_list.set_visible(false);
@@ -3927,10 +3939,8 @@ impl Ui {
                         }
                         if kind.starts_with('/') {
                             if Self::is_album(&kind) {
-                                self.title.add_css_class("media-link");
-                                self.subtitle.add_css_class("media-link");
-                                self.title.set_cursor_from_name(Some("pointer"));
-                                self.subtitle.set_cursor_from_name(Some("pointer"));
+                                search::set_link_enabled(&self.title, true);
+                                search::set_link_enabled(&self.subtitle, true);
                                 *self.album_artist.borrow_mut() = Some(Track {
                                     artist: text(&v, "artist"),
                                     artist_ref: v["artist_ref"].as_str().map(String::from),

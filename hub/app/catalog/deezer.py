@@ -455,11 +455,17 @@ class DeezerClient:
         return await self._cached_list(f"dz:artist_albums:{id_}", self.cfg.ttl_artist_s, CatalogAlbum, produce)
 
     async def get_artist_page(self, id_: str | int) -> ArtistPage:
+        async def optional_top() -> list[CatalogTrack]:
+            try:
+                return await self.get_artist_top(id_, limit=25)
+            except (TimeoutError, DeezerError, CatalogNotFound, httpx.HTTPError):
+                return []
+
         artist, popular, albums = await asyncio.gather(
-            self.get_artist(id_), self.get_artist_top(id_, limit=25), self.get_artist_albums(id_)
+            self.get_artist(id_), optional_top(), self.get_artist_albums(id_)
         )
         top = {t.ref: t for t in popular}
-        if len(top) < 5:
+        if len(top) <= 5:
             try:
                 rows, _ = await asyncio.wait_for(self.search_track_page(artist.name, 0, 50), 2)
             except (TimeoutError, DeezerError, CatalogNotFound, httpx.HTTPError):

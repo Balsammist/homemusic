@@ -1572,7 +1572,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
   if (mm) {
     const artist = ndArtists().find((a) => a.id === decodeURIComponent(mm![1]));
     if (!artist) return send(res, 404, { detail: 'Исполнитель не найден' }), true;
-    return send(res, 200, { artist, albums: libAlbums.filter((a) => a.album_artist === artist.name).map((a) => ndAlbumOut(a)) }), true;
+    return send(res, 200, { artist, top_tracks: libTracks.map(ndSongOut).filter((t) => t.nd_artist_id === artist.id), albums: libAlbums.filter((a) => a.album_artist === artist.name).map((a) => ndAlbumOut(a)) }), true;
   }
   if (p === '/api/nd/albums') {
     const offset = Number(url.searchParams.get('offset') ?? 0);

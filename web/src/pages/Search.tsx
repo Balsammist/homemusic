@@ -2,12 +2,10 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, errorMessage, isAbort, peekCache, withQuery } from '../api/client';
 import type { Candidate, LibTrackOut, ProviderSearchOut, SearchOut, SearchTracksOut, TrackOut } from '../api/types';
 import { ArtistBubble, ReleaseCard, TrackRow } from '../components/catalog';
-import { TrackMenuButton } from '../components/TrackMenu';
 import { CandidateRow, fileRef } from '../components/candidate';
 import { Icon } from '../components/Icon';
-import { LikeButton } from '../components/LikeButton';
 import { WaveCard } from '../components/Wave';
-import { Button, Empty, ErrorState, IconButton, Notice, SectionTitle, Segmented, SkeletonRows, Spinner, cx } from '../components/ui';
+import { Button, Empty, ErrorState, IconButton, Notice, SectionTitle, Segmented, SkeletonRows, Spinner } from '../components/ui';
 import { startDownload } from '../lib/actions';
 import { useHubEvent } from '../lib/events';
 import { fmtDuration } from '../lib/format';
@@ -328,10 +326,7 @@ function CatalogResults({ q }: { q: string }) {
   const lead = data.tracks.filter((t) => top.includes(t.ref)).length;
   const otherLocal = library.filter((t) => !top.includes('nd:' + t.nd_song_id));
   const localRow = (t: LibTrackOut) => (
-    <LibraryTrackRow key={'local-' + t.id} t={t} onPlay={t.nd_song_id ? () => void playSearchTrack({
-      ref: 'nd:' + t.nd_song_id, nd_song_id: t.nd_song_id, title: t.title, artist: t.artist,
-      album: t.album ?? undefined, duration_s: t.duration_s,
-    }) : undefined} />
+    <LibraryTrackRow key={'local-' + t.id} t={t} />
   );
   const trackRow = (t: TrackOut, i: number) => (
     <div key={t.ref}>
@@ -469,7 +464,16 @@ function CatalogResults({ q }: { q: string }) {
   );
 }
 
-function LibraryTrackRow({ t, onPlay }: { t: LibTrackOut; onPlay?: () => void }) {
+function LibraryTrackRow({ t }: { t: LibTrackOut }) {
+  if (t.nd_song_id) {
+    const track: TrackOut = {
+      ref: 'nd:' + t.nd_song_id, id: t.nd_song_id, source: 'nd', nd_song_id: t.nd_song_id,
+      title: t.title, artist: t.artist, album_title: t.album, duration_s: t.duration_s,
+      explicit: t.explicit, owned: true, library_track_id: t.id, downloading: false,
+    };
+    return <TrackRow track={track} libraryAlbumId={t.album_id} showAlbum fromSearch />;
+  }
+  // A library entry awaiting a Navidrome ID can only open its album.
   const inner = (
     <>
       <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md bg-accent/10 text-accent">
@@ -482,20 +486,12 @@ function LibraryTrackRow({ t, onPlay }: { t: LibTrackOut; onPlay?: () => void })
       <span className="shrink-0 text-xs tabular-nums text-dim">{fmtDuration(t.duration_s)}</span>
     </>
   );
-  const row = t.album_id ? (
-    <Link to={`/library/album/${t.album_id}`} className="flex min-h-16 min-w-0 flex-1 items-center gap-3 py-2 pl-4 hover:bg-fg/5">
+  return t.album_id ? (
+    <Link to={`/library/album/${t.album_id}`} className="flex min-h-16 min-w-0 flex-1 items-center gap-3 py-2 px-4 hover:bg-fg/5">
       {inner}
     </Link>
   ) : (
-    <div className="flex min-h-16 min-w-0 flex-1 items-center gap-3 py-2 pl-4">{inner}</div>
-  );
-  return (
-    <div className="flex items-center pr-1">
-      {row}
-      {t.nd_song_id && <TrackMenuButton track={{ title: t.title, artist: t.artist, nd_song_id: t.nd_song_id }} />}
-      <LikeButton songId={t.nd_song_id} title={t.title} className={cx('w-10', !onPlay && 'mr-1')} />
-      {onPlay && <IconButton icon="play" label={`Слушать «${t.title}»`} onClick={onPlay} className="!text-accent" />}
-    </div>
+    <div className="flex min-h-16 min-w-0 flex-1 items-center gap-3 py-2 px-4">{inner}</div>
   );
 }
 

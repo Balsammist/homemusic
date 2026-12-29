@@ -563,6 +563,7 @@ class NdArtistOut(BaseModel):
 
 class NdArtistPageOut(BaseModel):
     artist: NdArtistOut
+    top_tracks: list[NdSongOut] = []
     albums: list[NdAlbumOut] = []
 
 

@@ -299,3 +299,20 @@ async def test_second_call_is_served_from_cache(dz: DeezerClient, respx_mock: re
     finally:
         await other._client.aclose()
     assert album_routes["album"].call_count == 1
+
+
+@pytest.mark.parametrize("count", [0, 2, 5])
+async def test_artist_short_or_failed_top_uses_ranked_exact_matches(dz, respx_mock, count):
+    artist = {"id": 123, "name": "Example"}
+    rows = [{"id": i, "title": f"Track {i}", "artist": artist, "rank": i} for i in range(1, 9)]
+    respx_mock.get(f"{BASE_URL}/artist/123").respond(json=artist)
+    respx_mock.get(f"{BASE_URL}/artist/123/albums").respond(json={"data": []})
+    route = respx_mock.get(f"{BASE_URL}/artist/123/top")
+    if count:
+        route.respond(json={"data": rows[:count]})
+    else:
+        route.respond(404)
+    other = {**rows[0], "id": 9, "artist": {**artist, "id": 456}, "rank": 500}
+    respx_mock.get(f"{BASE_URL}/search/track").respond(json={"data": [other, *rows, rows[0]]})
+    page = await dz.get_artist_page(123)
+    assert [t.ref for t in page.top_tracks] == [f"dz:{i}" for i in range(8, 0, -1)]

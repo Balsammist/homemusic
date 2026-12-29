@@ -136,15 +136,42 @@ async def artists(user: User = Depends(current_user)):
     return [artist_out(a) for a in await nd_call(user, lambda nd: nd.get_artists())]
 
 
+async def _artist_songs(nd: NavidromeClient, artist_id: str, name: str) -> list[dict]:
+    # Search can include namesakes, album titles and repeated hits across pages.
+    songs = {}
+    for offset in range(0, 1000, 200):
+        result = await nd.search3(name, song_count=200, song_offset=offset)
+        batch = result.get("song") or []
+        for song in batch:
+            if song.get("id") and (song.get("artistId") == artist_id or any(
+                artist.get("id") == artist_id for artist in song.get("artists") or []
+            )):
+                songs.setdefault(song["id"], song)
+        if len(batch) < 200:
+            break
+    return sorted(songs.values(), key=lambda x: (-(x.get("playCount") or 0),
+                                                 (x.get("title") or "").casefold(), x["id"]))[:50]
+
+
 @router.get("/artists/{artist_id}", response_model=NdArtistPageOut)
-async def artist(artist_id: str, user: User = Depends(current_user)):
+async def artist(artist_id: str, user: User = Depends(current_user),
+                 s: AsyncSession = Depends(get_session, scope="function")):
     a = await nd_call(user, lambda nd: nd.get_artist(artist_id))
     if not a.get("id"):
         raise HTTPException(404, "Исполнитель не найден")
     # newest year first, albums without a year last, ties by title
     albums_ = sorted(a.get("album") or [], key=lambda x: (not x.get("year"), -(x.get("year") or 0),
                                                           (x.get("name") or x.get("title") or "").casefold(), x.get("id") or ""))
-    return NdArtistPageOut(artist=artist_out(a), albums=[album_out(x) for x in albums_])
+    songs = []
+    if a.get("name"):
+        try:
+            async with asyncio.timeout(1.5):
+                songs = await nd_call(user, lambda nd: _artist_songs(nd, a["id"], a["name"]))
+        except (TimeoutError, HTTPException):
+            # The optional list must not block access to the discography.
+            pass
+    return NdArtistPageOut(artist=artist_out(a), albums=[album_out(x) for x in albums_],
+                           top_tracks=await songs_out(s, songs))
 
 
 @router.get("/liked", response_model=NdLikedOut)

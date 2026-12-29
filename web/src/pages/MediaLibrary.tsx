@@ -273,10 +273,11 @@ const albumsWord = (n: number) => {
 
 export function NdArtistPage({ id }: { id: string }) {
   const res = useAsync((s) => api.ndArtist(id, s), [id]);
+  const [expanded, setExpanded] = useState(false);
   const { starting } = useWave();
   if (res.loading) return (<><PageHeader title="Исполнитель" back="/artists" /><SkeletonRows /></>);
   if (!res.data) return (<><PageHeader title="Исполнитель" back="/artists" /><ErrorState text={res.error ?? 'Исполнитель не найден'} onRetry={() => res.reload()} /></>);
-  const { artist, albums } = res.data;
+  const { artist, albums, top_tracks: popular = [] } = res.data;
   return (
     <div>
       <PageHeader
@@ -302,6 +303,19 @@ export function NdArtistPage({ id }: { id: string }) {
           )
         }
       />
+      {popular.length > 0 && (
+        <section aria-label="Популярные треки в библиотеке">
+          <SectionTitle>Популярные треки в библиотеке</SectionTitle>
+          {popular.slice(0, expanded ? popular.length : 5).map((track, i) => (
+            <TrackRow key={track.nd_song_id} track={track} number={i + 1} queue={popular} link={false} showAlbum />
+          ))}
+          {popular.length > 5 && (
+            <Button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              {expanded ? 'Свернуть' : 'Показать все'}
+            </Button>
+          )}
+        </section>
+      )}
       <div className="grid grid-cols-2 gap-4 px-4 pb-4 sm:grid-cols-3">
         {albums.map((a) => (
           <NdAlbumCard key={a.id} album={a} showArtist={false} />

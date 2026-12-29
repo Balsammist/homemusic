@@ -14,27 +14,7 @@ impl Ui {
         track: impl Fn() -> Option<Track> + 'static,
         artist: bool,
     ) {
-        label.add_css_class("media-link");
-        let hover = gtk::EventControllerMotion::new();
-        let update = |event: &gtk::EventControllerMotion, x, y| {
-            if let Some(widget) = event.widget() {
-                let over = click_inside(&widget, x, y);
-                widget.set_cursor_from_name(Some(if over { "pointer" } else { "default" }));
-                if over { widget.add_css_class("link-hover"); } else { widget.remove_css_class("link-hover"); }
-            }
-        };
-        hover.connect_enter(update);
-        hover.connect_motion(update);
-        hover.connect_leave(|event| {
-            if let Some(widget) = event.widget() { widget.remove_css_class("link-hover"); }
-        });
-        label.add_css_class("bounded-link");
-        label.add_controller(hover);
-        label.set_cursor_from_name(Some("default"));
-        // Plain GtkLabels skip Tab traversal even with focusable set.
-        label.set_selectable(true);
-        label.set_focusable(true);
-        label.set_can_target(true);
+        set_link_enabled(label, true);
         label.set_halign(gtk::Align::Fill);
         label.set_valign(gtk::Align::Center);
         let from_now = label == &self.now_title || label == &self.now_album;
@@ -52,17 +32,7 @@ impl Ui {
                 }
             })
         };
-        click_on_release(label, { let action = action.clone(); move || action() });
-        let keys = gtk::EventControllerKey::new();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space) {
-                action();
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        });
-        label.add_controller(keys);
+        bind_link(label, move || action());
     }
     pub(super) fn metadata_line(
         self: &Rc<Self>,
@@ -208,17 +178,22 @@ impl Ui {
                 if let Some(u) = u.upgrade() { u.request_collection(source.clone()); }
             });
             let hover = gtk::EventControllerMotion::new();
+            let focus = gtk::EventControllerFocus::new();
             let update = {
-                let (button, hover) = (play.downgrade(), hover.downgrade());
+                let (button, hover, focus) = (play.downgrade(), hover.downgrade(), focus.downgrade());
                 Rc::new(move || {
                     if let Some(button) = button.upgrade() {
                         button.set_can_target(button.has_css_class("collection-playing")
+                            || focus.upgrade().is_some_and(|focus| focus.contains_focus())
                             || hover.upgrade().is_some_and(|hover| hover.contains_pointer()));
                     }
                 })
             };
             let pointer = update.clone();
             hover.connect_contains_pointer_notify(move |_| pointer());
+            let keyboard = update.clone();
+            focus.connect_contains_focus_notify(move |_| keyboard());
+            root.add_controller(focus);
             root.add_controller(hover);
             play.set_can_target(false);
             play.connect_css_classes_notify(move |_| update());
@@ -540,6 +515,50 @@ pub(super) fn set_metadata_line(row: &gtk::Box, artist: &str, album: &str) {
 }
 
 
+pub(super) fn set_link_enabled(label: &gtk::Label, enabled: bool) {
+    if enabled {
+        label.add_css_class("media-link");
+    } else {
+        label.remove_css_class("media-link");
+        label.remove_css_class("link-hover");
+    }
+    label.set_cursor_from_name(Some("default"));
+    // Plain GtkLabels skip Tab traversal even with focusable set.
+    label.set_selectable(enabled);
+    label.set_focusable(enabled);
+}
+
+pub(super) fn bind_link(label: &gtk::Label, action: impl Fn() + 'static) {
+    let hover = gtk::EventControllerMotion::new();
+    let update = |event: &gtk::EventControllerMotion, x, y| {
+        if let Some(widget) = event.widget() {
+            let over = widget.has_css_class("media-link") && click_inside(&widget, x, y);
+            widget.set_cursor_from_name(Some(if over { "pointer" } else { "default" }));
+            if over { widget.add_css_class("link-hover"); } else { widget.remove_css_class("link-hover"); }
+        }
+    };
+    hover.connect_enter(update);
+    hover.connect_motion(update);
+    hover.connect_leave(|event| {
+        if let Some(widget) = event.widget() { widget.remove_css_class("link-hover"); }
+    });
+    label.add_css_class("bounded-link");
+    label.add_controller(hover);
+    label.set_cursor_from_name(Some("default"));
+    let action = Rc::new(action);
+    click_on_release(label, { let action = action.clone(); move || action() });
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |event, key, _, _| {
+        if event.widget().is_some_and(|w| w.has_css_class("media-link")) && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space) {
+            action();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    label.add_controller(keys);
+}
+
 pub(super) fn click_inside(widget: &gtk::Widget, x: f64, y: f64) -> bool {
     if !widget.contains(x, y) {
         return false;
@@ -559,12 +578,15 @@ pub(super) fn click_on_release(widget: &impl IsA<gtk::Widget>, action: impl Fn()
     let press = Rc::new(Cell::new(None::<(f64, f64)>));
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
-    if widget.as_ref().has_css_class("media-link") {
+    if widget.as_ref().has_css_class("bounded-link") {
         click.set_propagation_phase(gtk::PropagationPhase::Capture);
     }
     let at = press.clone();
     click.connect_pressed(move |gesture, count, x, y| {
-        let inside = gesture.widget().is_some_and(|widget| click_inside(&widget, x, y));
+        let inside = gesture.widget().is_some_and(|widget| {
+            (!widget.has_css_class("bounded-link") || widget.has_css_class("media-link"))
+                && click_inside(&widget, x, y)
+        });
         at.set((count == 1 && inside).then_some((x, y)));
         if inside {
             gesture.set_state(gtk::EventSequenceState::Claimed);

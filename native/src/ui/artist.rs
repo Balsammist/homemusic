@@ -243,18 +243,17 @@ impl Ui {
         if top.len() > 5 {
             let more = button("Показать все", None, "tonal");
             more.set_widget_name("artist-all-tracks");
-            let u = self.clone();
-            let artist_name = name.clone();
+            let weak = Rc::downgrade(self);
+            let path = if reference.is_empty() {
+                format!("/api/nd/artists/{local_id}")
+            } else {
+                format!("/api/catalog/artist/{reference}")
+            };
+            let route = format!("artist_tracks:{path}");
+            let snapshot = json!({"artist": artist, "top_tracks": top});
             more.connect_clicked(move |source| {
-                let route = format!("artist_tracks:{artist_name}");
-                {
-                    let mut cache = u.cache.borrow_mut();
-                    cache.retain(|(key, _)| key != &route);
-                    cache.push_back((route.clone(), json!({"tracks":top})));
-                    while cache.len() > 6 {
-                        cache.pop_front();
-                    }
-                }
+                let Some(u) = weak.upgrade() else { return };
+                u.remember_page(&route, &snapshot);
                 u.navigate_from_widget(&route, source);
             });
             self.artist_body.append(&more);
@@ -448,19 +447,27 @@ impl Ui {
         }
     }
 }
+fn unique_artist<'a>(artists: &'a Value, name: &str) -> Option<&'a str> {
+    let name = name.trim().to_lowercase();
+    if name.is_empty() {
+        return None;
+    }
+    let mut matches = artists.as_array()?.iter()
+        .filter(|a| text(a, "name").trim().to_lowercase() == name);
+    let reference = matches.next()?["ref"].as_str()?;
+    (!reference.is_empty() && matches.next().is_none()).then_some(reference)
+}
+
 pub(super) fn complete_artist(api: &Api, local: Value) -> Value {
     let name = text(&local["artist"], "name");
-    if let Ok(search) = api.query_with_timeout("/api/search", &[("q", name.as_str())], Duration::from_secs(5)) {
-        if let Some(artists) = search["artists"].as_array() {
-            if let Some(a) = artists
-                .iter()
-                .find(|a| text(a, "name").to_lowercase() == name.to_lowercase())
-            {
-                if let Ok(full) = api.get_with_timeout(&format!("/api/catalog/artist/{}", text(a, "ref")), Duration::from_secs(4)) {
-                    return full;
-                }
-            }
-        }
+    if let Ok(search) = api.query_with_timeout("/api/search", &[("q", name.as_str())], Duration::from_secs(5))
+        && let Some(reference) = unique_artist(&search["artists"], &name)
+        && let Ok(full) = api.get_with_timeout(&format!("/api/catalog/artist/{reference}"), Duration::from_secs(4))
+        && full["artist"]["ref"] == reference
+        && full["top_tracks"].as_array().map_or(0, Vec::len)
+            >= local["top_tracks"].as_array().map_or(0, Vec::len).min(5)
+    {
+        return full;
     }
     local
 }
@@ -526,6 +533,15 @@ pub(super) fn same_release(local: &Value, candidate: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn artist_lookup_does_not_pick_the_first_namesake() {
+        let a = json!({"name":"Example", "ref":"dz:1"});
+        let b = json!({"name":"EXAMPLE", "ref":"dz:2"});
+        assert_eq!(unique_artist(&json!([a]), " example "), Some("dz:1"));
+        assert_eq!(unique_artist(&json!([a, b]), "Example"), None);
+        assert_eq!(unique_artist(&json!([a]), "Something else"), None);
+    }
+
     #[test]
     fn album_match_rejects_empty_identity_other_artist_and_versions() {
         let local = json!({"title":"Реанимация", "artist":"Гражданская Оборона", "year":2017});

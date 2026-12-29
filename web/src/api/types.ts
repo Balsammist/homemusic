@@ -573,6 +573,7 @@ export interface NdArtistOut {
 }
 
 export interface NdArtistPageOut {
+  top_tracks?: NdSongOut[];
   artist: NdArtistOut;
   albums: NdAlbumOut[];
 }

@@ -60,6 +60,9 @@ async def env(hub_env):
             if p["id"] != "alK":
                 return httpx.Response(200, json={"subsonic-response": {"status": "failed", "error": {"code": 70, "message": "not found"}}})
             body = {"album": {**ALBUMS[0], "song": SONGS}}
+        elif name == "search3":
+            offset = int(p["songOffset"])
+            body = {"searchResult3": {"song": state.get("artist_songs", [])[offset:offset + int(p["songCount"])]}}
         elif name == "getArtist":
             body = {"artist": {**ARTISTS[1], "album": state.get("artist_albums", ALBUMS)}}
         elif name == "getStarred2":
@@ -214,6 +217,21 @@ async def test_artists_artist_page_and_album_lists(env):
     assert ("getAlbumList2", {"type": "newest", "size": "25", "offset": "50"}) in [
         (n, {k: p[k] for k in ("type", "size", "offset")}) for n, p in env["state"]["calls"] if n == "getAlbumList2"]
     assert (await c.get("/api/nd/albums", params={"type": "bogus"})).status_code == 422
+
+
+async def test_local_artist_popular_tracks_are_scoped_ranked_and_optional(env):
+    hit = {"id": "a", "artistId": "arK", "title": "Track", "playCount": 5}
+    env["state"]["artist_songs"] = [
+        {**hit, "id": "other", "artistId": "other", "playCount": 500},
+        *([hit] * 199),
+        {**hit, "id": "b", "artistId": "guest", "artists": [{"id": "arK"}], "playCount": 9},
+        {**hit, "id": "c", "playCount": 0},
+    ]
+    page = (await env["client"].get("/api/nd/artists/arK")).json()
+    assert [t["nd_song_id"] for t in page["top_tracks"]] == ["b", "a", "c"]
+    env["state"]["fail"]["search3"] = 70
+    page = (await env["client"].get("/api/nd/artists/arK")).json()
+    assert page["albums"] and not page["top_tracks"]
 
 
 async def test_artist_albums_newest_year_first_then_without_a_year(env):

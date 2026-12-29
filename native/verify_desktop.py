@@ -1219,6 +1219,11 @@ def run(output):
             first.until(lambda s: s['title'] == 'Главная' and s['status'] == '')
             first.rpc('close_panel')
             first.until(lambda s: not s['details'] and s['content_right'] >= s['width']-16)
+            assert abs(first.rpc()['volume'] - 20) < .1
+            for width, height, slider in [(800, 680, 100), (1920, 1080, 163)]:
+                first.resize(width, height)
+                first.until(lambda s: abs(s['volume_rect'][2] - slider) <= 1)
+            checks.append('fresh_volume_and_responsive_slider')
             first.resize(960)
             checks.append('startup_login_home')
             checks.append('hidden_panel_releases_horizontal_space')
@@ -1308,15 +1313,24 @@ def run(output):
             collapsed = first.until(lambda s: s['items'] == 6 and s['navigation_motion']['progress'] is None)
             restored = collapsed['navigation_motion']
             assert restored['origin'] and abs(restored['container'][2] - restored['origin'][2]) < 4, restored
-            display.pointer(collapsed, collapsed['subtitle_rect'], 0)
+            first.rpc('fixture_focus', widget='page-subtitle')
+            display.pointer(collapsed, collapsed['subtitle_rect'], 0, key_only='Return')
             artist = first.until(lambda s: s['artist_visible'] and s['artist_more_rect'])
             checks.append('actual_hit_expands_container_and_history_collapses_to_origin')
             first.rpc('motion', mode=1)
             captures.append(first.screenshot('artist'))
-            display.pointer(artist, artist['artist_more_rect'], 0)
+            rows = [bool(first.rpc(probe_widget=f'artist-popular-{i}')['widget_rect']) for i in range(6)]
+            assert rows == [True] * 5 + [False], rows
+            focused = first.rpc('fixture_focus', widget='media-card-play')
+            assert any(c['name'] == 'media-card-play' and c['focused'] and c['can_target']
+                       for c in focused['ux']['controls'])
+            first.rpc('fixture_focus', widget='artist-all-tracks')
+            display.pointer(artist, artist['artist_more_rect'], 0, key_only='Return')
             first.until(lambda s: s['page'].startswith('artist_tracks:') and s['items'] == 6)
             first.rpc('play', index=5)
-            first.until(lambda s: s['index'] == 5 and s['queue'] == 6)
+            full = first.until(lambda s: s['index'] == 5 and s['queue'] == 6)
+            assert full['queue_refs'] == [track['ref'] for track in TRACKS]
+            checks.append('artist_keyboard_navigation_popular_five_and_full_order')
             first.rpc('pause')
             first.rpc('navigate', page='/api/nd/artists/fixture-artist')
             first.until(lambda s: s['artist_visible'])

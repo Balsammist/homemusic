@@ -56,3 +56,7 @@ native/settings.json
 native/source-pins.json
 native/downloads/
 CHANGELOG.md
+
+# Desktop runtime caches
+/native/audio-sources/
+/native/metadata/

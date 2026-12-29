@@ -11,19 +11,15 @@ import { LikeButton } from './LikeButton';
 import { TrackMenuButton, type MenuExtra } from './TrackMenu';
 import { Cover, ExplicitBadge, IconButton, OwnedBadge, Spinner, cx } from './ui';
 
-export function TrackStatus({
+function TrackStatus({
   owned,
   downloading,
-  onDownload,
   onPlay,
-  busy,
 }: {
   owned: boolean;
   downloading: boolean;
-  onDownload?: () => void;
   /** Owned and playable in the app's player: a play button instead of the «есть» mark. */
   onPlay?: () => void;
-  busy?: boolean;
 }) {
   if (owned && onPlay) return <IconButton icon="play" label="Слушать" onClick={onPlay} className="!text-accent" />;
   if (owned)
@@ -40,7 +36,7 @@ export function TrackStatus({
         качается
       </span>
     );
-  return onDownload ? <IconButton icon="download" label="Скачать трек" onClick={onDownload} busy={busy} className="text-muted hover:text-fg" /> : null;
+  return null;
 }
 
 /** What the page player needs to know about a catalog track. */
@@ -98,6 +94,7 @@ export function TrackRow({
   showCover = true,
   showAlbum = false,
   link = true,
+  libraryAlbumId,
   onPlay,
   fromSearch = false,
   queue,
@@ -108,6 +105,7 @@ export function TrackRow({
   showCover?: boolean;
   showAlbum?: boolean;
   link?: boolean;
+  libraryAlbumId?: number | null;
   /** Plays with context in the app's player (the rest of the album or list); by default the track alone. */
   onPlay?: () => void;
   fromSearch?: boolean;
@@ -136,7 +134,8 @@ export function TrackRow({
   const songId = track.owned && canPlay() ? track.nd_song_id : null;
   // owned: the app's player; in a browser there is none, so the page plays the library file
   const play = fromSearch || all ? listenHere : songId ? (onPlay ?? (() => playSongs([songId]))) : track.owned && !canPlay() ? listenHere : undefined;
-  const rowPlays = STANDALONE && (!track.owned || (!(link && track.album_ref) && !!play));
+  const albumHref = libraryAlbumId ? `/library/album/${libraryAlbumId}` : track.album_ref ? `/album/${enc(track.album_ref)}` : null;
+  const rowPlays = STANDALONE && (!track.owned || (!(link && albumHref) && !!play));
   const playLabel = playing ? `Пауза «${track.title}»` : `Слушать «${track.title}»`;
   const sub = [track.artists?.length ? track.artists.join(', ') : track.artist, showAlbum ? track.album_title : null].filter(Boolean).join(' · ');
   const body = (
@@ -174,8 +173,8 @@ export function TrackRow({
         <button type="button" onClick={listenHere} onPointerDown={() => touchTrack(track.ref)} className={rowClass} aria-label={rowPlays ? playLabel : `Послушать «${track.title}»`}>
           {body}
         </button>
-      ) : link && track.album_ref ? (
-        <Link to={`/album/${enc(track.album_ref)}`} className={rowClass}>
+      ) : link && albumHref ? (
+        <Link to={albumHref} className={rowClass}>
           {body}
         </Link>
       ) : play ? (
@@ -189,7 +188,7 @@ export function TrackRow({
         <LikeButton songId={track.owned ? track.nd_song_id : null} refId={track.ref} pending={track.star_pending} title={track.title} data={{ ...track }} className="w-10" />
         {track.owned ? (
           // a plain browser: the row itself plays it, a second ▷ would only take the title's room
-          STANDALONE && !(link && track.album_ref) && play ? null : <TrackStatus owned downloading={false} onPlay={play} />
+          STANDALONE && !(link && albumHref) && play ? null : <TrackStatus owned downloading={false} onPlay={play} />
         ) : (
           <>
             <ListenButton track={track} onListen={listenHere} />

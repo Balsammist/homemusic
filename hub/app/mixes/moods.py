@@ -2,13 +2,17 @@
 import re
 from dataclasses import asdict, dataclass
 
+from sqlalchemy import func, select
+
+from app.catalog.models import CatalogTrack
 from app.catalog.musicbrainz import normalize_isrc
 from app.db import session_scope
 from app.mixes import genres, mood_audio
 from app.mixes.resolve import library_track
-from app.models import Track
+from app.models import Mix, MixItem, PersonalMixSeries, Track
 
 VERSION = "mood-3"
+LIBRARY_LIMIT_PER_MOOD = 300
 # Recording IDs only link evidence to the playable edition. Never assign
 # mood by ID, title, artist or a listener's personal feedback.
 # Broad genre associations (e.g. funk -> happy) are insufficient. Strong
@@ -95,7 +99,8 @@ async def resolve(candidates, tags, verified):
 
 
 async def library_candidates(mood=None):
-    """Include local versions even when external retrieval is unavailable."""
+    """A shared edition gets the union of each card's newest local matches."""
+    remaining = dict.fromkeys([mood] if mood else genres.MOOD_TITLES, LIBRARY_LIMIT_PER_MOOD)
     async with session_scope() as s:
         rows = await s.execute(mood_audio.cached_tracks().order_by(Track.acquired_at.desc(), Track.id.desc()).limit(1500))
         matches = []
@@ -104,14 +109,37 @@ async def library_candidates(mood=None):
             audio = (payload or {}).get("v", {})
             result = assess(ref, set(re.split(r"[;,/]", row.genre or "")), isrc=row.isrc,
                             energy=audio.get("energy"), tone=audio.get("tone"))
-            eligible = result.accepts(mood) if mood else bool(result.energy or result.tone)
-            if eligible:
-                matches.append(library_track(row).model_copy(update={
-                    "source": "nd", "id": row.nd_song_id, "ref": ref,
-                }))
-                if len(matches) == 300:
-                    break
+            eligible = [name for name in remaining if result.accepts(name)]
+            if not eligible:
+                continue
+            matches.append(library_track(row).model_copy(update={
+                "source": "nd", "id": row.nd_song_id, "ref": ref,
+            }))
+            for name in eligible:
+                remaining[name] -= 1
+                if not remaining[name]:
+                    del remaining[name]
+            if not remaining:
+                break
         return matches
+
+
+async def saved_candidates(user_id: int, mood: str) -> list[CatalogTrack]:
+    """Reuse the account's current mood mix as discovery input. The wave rechecks each recording."""
+    from app.mixes import personal_store
+
+    async with session_scope() as s:
+        snapshot = await personal_store.latest(s, user_id)
+        if not snapshot:
+            return []
+        mood_key = "sad" if mood == "calm_sad" else mood
+        stmt = select(MixItem.features_json).join(Mix, Mix.id == MixItem.mix_id).join(
+            PersonalMixSeries, PersonalMixSeries.id == Mix.personal_series_id,
+        ).where(Mix.personal_snapshot_id == snapshot.id, Mix.user_id == user_id, Mix.status == "active",
+                MixItem.state == "active", func.json_extract(PersonalMixSeries.anchors, "$.mood") == mood_key,
+        ).order_by(MixItem.position).limit(60)
+        return [CatalogTrack.model_validate(row["track"]) for row in await s.scalars(stmt)
+                if row and row.get("track")]
 
 
 def affinity(candidate, profile, similarity=0.):

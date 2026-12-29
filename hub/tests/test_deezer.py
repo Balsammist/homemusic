@@ -174,7 +174,8 @@ async def test_artist_page_paginates_sorts_and_maps(dz: DeezerClient, respx_mock
     assert len(page.top_tracks) == 10
     feat = next(t for t in page.top_tracks if t.artist == "Tritia")
     assert feat.artists == ["Tritia", "Три дня дождя"]
-    assert page.top_tracks[0].artists == ["Три дня дождя", "Лали"]
+    assert any(t.artists == ["Три дня дождя", "Лали"] for t in page.top_tracks)
+    assert [t.rank or 0 for t in page.top_tracks] == sorted((t.rank or 0 for t in page.top_tracks), reverse=True)
     assert page.top_tracks[0].cover_url and "1000x1000" in page.top_tracks[0].cover_url
     assert page.top_tracks[0].cover_small_url and "250x250" in page.top_tracks[0].cover_small_url
 

@@ -119,6 +119,7 @@ pub(super) const SEARCH_KINDS: &[&str] = &[
     "Альбомы",
     "Исполнители",
     "В библиотеке",
+    "Плейлисты и миксы",
 ];
 
 pub(super) fn default_search_scope() -> u32 {
@@ -2749,7 +2750,14 @@ pub(super) fn wave_language_index() -> u32 {
 }
 
 pub(super) fn wave_mood_index() -> u32 {
-    pref_index("wave_mood", 0, 6)
+    // Старое значение хранится как индекс прежнего списка.
+    match read_pref("wave_mood").as_u64() {
+        Some(1) => 2,
+        Some(2) => 4,
+        Some(3) => 3,
+        Some(4 | 5) => 1,
+        _ => 0,
+    }
 }
 
 fn normalize(key: gdk::Key, mods: gdk::ModifierType) -> Binding {

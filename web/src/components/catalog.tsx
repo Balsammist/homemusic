@@ -1,5 +1,5 @@
 import { playSearchTrack } from '../lib/wave';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import type { AlbumOut, CatalogArtist, TrackOut } from '../api/types';
 import { fmtDuration, recordTypeLabel, yearOf } from '../lib/format';
 import { downloadRef, listen, listenAll, shuffled, touchTrack, useListen, watchOnScreen, type ListenTrack } from '../lib/listen';
@@ -20,7 +20,7 @@ export function TrackStatus({
 }: {
   owned: boolean;
   downloading: boolean;
-  onDownload: () => void;
+  onDownload?: () => void;
   /** Owned and playable in the app's player: a play button instead of the «есть» mark. */
   onPlay?: () => void;
   busy?: boolean;
@@ -40,7 +40,7 @@ export function TrackStatus({
         качается
       </span>
     );
-  return <IconButton icon="download" label="Скачать трек" onClick={onDownload} busy={busy} className="text-muted hover:text-fg" />;
+  return onDownload ? <IconButton icon="download" label="Скачать трек" onClick={onDownload} busy={busy} className="text-muted hover:text-fg" /> : null;
 }
 
 /** What the page player needs to know about a catalog track. */
@@ -88,7 +88,7 @@ export function ListenButton({ track, onListen }: { track: { ref: string; title:
   );
 }
 
-/** A catalog track with ♥, ownership status and a download button. Owned tracks play in the app's player (in a
+/** A catalog track with ♥, ownership status and a track menu. Owned tracks play in the app's player (in a
  * browser: in the page); the rest can be listened to before downloading (a tap on the row or ▷), and the player
  * goes on through `queue` (the album or the list) after it. With app 1.2.0+ every track of the list plays in the
  * app's player; older apps and a browser play the ones that are not downloaded in the page. */
@@ -116,7 +116,6 @@ export function TrackRow({
   /** More actions of the row's ⋯ menu (a playlist's «Убрать из плейлиста»). */
   menuExtra?: MenuExtra[];
 }) {
-  const [busy, setBusy] = useState(false);
   const dl = useListen((s) => s.downloads.get(track.ref));
   const phase = useListen((s) => s.track?.ref === track.ref ? s.phase : null);
   const current = phase !== null;
@@ -125,11 +124,11 @@ export function TrackRow({
   const rowRef = useRef<HTMLDivElement>(null);
   // on screen: the Hub picks the file in the background, so a tap starts at once
   useEffect(() => (rowRef.current && !track.owned ? watchOnScreen(rowRef.current, track.ref) : undefined), [track.ref, track.owned]);
-  const download = async () => {
-    setBusy(true);
-    await downloadRef(track.ref);
-    setBusy(false);
-  };
+  const downloading = track.downloading || dl === 'queued';
+  const extra: MenuExtra[] = [...(menuExtra ?? [])];
+  if (!track.owned && dl !== 'done' && !downloading) {
+    extra.push({ icon: 'download', label: 'Скачать трек', onClick: () => void downloadRef(track.ref) });
+  }
   const all = canPlayAll();
   const listenHere = fromSearch ? () => void playSearchTrack(listenTrack(track)) : all
     ? () => playTracks(queue?.includes(track) ? queue : [track], track)
@@ -190,11 +189,11 @@ export function TrackRow({
         <LikeButton songId={track.owned ? track.nd_song_id : null} refId={track.ref} pending={track.star_pending} title={track.title} data={{ ...track }} className="w-10" />
         {track.owned ? (
           // a plain browser: the row itself plays it, a second ▷ would only take the title's room
-          STANDALONE && !(link && track.album_ref) && play ? null : <TrackStatus owned downloading={false} onDownload={download} onPlay={play} />
+          STANDALONE && !(link && track.album_ref) && play ? null : <TrackStatus owned downloading={false} onPlay={play} />
         ) : (
           <>
             <ListenButton track={track} onListen={listenHere} />
-            <TrackStatus owned={dl === 'done'} downloading={track.downloading || dl === 'queued'} onDownload={download} busy={busy} />
+            <TrackStatus owned={dl === 'done'} downloading={downloading} />
           </>
         )}
         <TrackMenuButton
@@ -209,7 +208,7 @@ export function TrackRow({
             nd_artist_id: track.nd_artist_id,
             listen: listenTrack(track),
           }}
-          extra={menuExtra}
+          extra={extra}
           className="-ml-1 w-8"
         />
       </div>

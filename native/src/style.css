@@ -89,7 +89,7 @@ button.queue-track { padding: 8px; border-radius: 12px; }
 .cover-frame { background: @hm_surface_container_high; color: @hm_on_surface_variant; border-radius: 8px; }
 .playing .track-title { color: @hm_primary; }
 .panel-tabs button { font-size: 12px; padding: 6px; min-height: 28px; border-radius: 12px; }
-.media-link:hover { color: @hm_primary; text-decoration: underline; }
+.media-link:hover:not(.bounded-link), .media-link.link-hover { color: @hm_primary; text-decoration: underline; }
 .artist-track { padding: 8px 12px; min-height: 48px; border-radius: 16px; }
 .artist-track .row-action { opacity: 0; transition: opacity 120ms ease-out; }
 .artist-track:hover .row-action, .artist-track:focus-within .row-action { opacity: 1; }
@@ -697,3 +697,20 @@ button.wave-chip:checked label { background: @hm_primary; color: @hm_on_primary;
     color: @hm_on_primary;
     border-color: @hm_primary;
 }
+
+/* Contained search with a docked suggestion list. */
+#catalog-search { min-height: 34px; padding: 5px 16px; border: 2px solid transparent; border-radius: 28px; outline: none; }
+#catalog-search text { font-size: 16px; }
+#catalog-search:hover { background: mix(@hm_surface_container_high,@hm_on_surface,0.08); }
+#catalog-search:focus-within { border-color: transparent; background: @hm_surface_container_highest; box-shadow: none; }
+.keyboard-navigation #catalog-search:focus-within { outline: 2px solid @hm_primary; outline-offset: -2px; }
+.search-dock { padding: 8px; border-radius: 24px; background: @hm_surface_container_high; color: @hm_on_surface; box-shadow: 0 4px 16px alpha(black,0.30); }
+.search-dock button.suggestion { padding: 6px 12px; border-radius: 16px; min-height: 40px; }
+.search-dock button.suggestion .md-icon { color: @hm_on_surface_variant; font-size: 20px; }
+.search-dock button.suggestion.selected { background: @hm_secondary_container; color: @hm_on_secondary_container; outline: 2px solid @hm_primary; outline-offset: -2px; }
+.search-dock .suggestion-title { font-size: 15px; font-weight: 500; }
+.search-dock button.suggestion:last-child .md-icon { color: @hm_primary; }
+.search-featured-track { background: @hm_surface_container_high; padding: 16px; border-radius: 24px; }
+.search-featured-track.search-featured-compact { padding: 12px; border-radius: 20px; }
+.search-featured-title { font-weight: 650; font-size: 19px; }
+.search-hint { padding: 8px 12px; }

@@ -63,7 +63,8 @@ async def work_languages(client: MusicBrainzClient, recording: dict[str, Any]) -
     return observations
 
 
-async def enrich_one(client: MusicBrainzClient, source: CatalogTrack, *, lastfm: bool = False) -> str:
+async def enrich_one(client: MusicBrainzClient, source: CatalogTrack, *, lastfm: bool = False,
+                     include_work: bool = True) -> str:
     ref = f"{source.source}:{source.id}"
     if source.ref != ref:
         raise ValueError("source reference does not match source and ID")
@@ -95,10 +96,11 @@ async def enrich_one(client: MusicBrainzClient, source: CatalogTrack, *, lastfm:
     now = utcnow().isoformat() + "Z"
     metadata: dict[str, Any] = {"feature_version": 1}
     unavailable = False
-    try:
-        metadata.update(work_observed_at=now, work_languages=await work_languages(client, recording))
-    except _PROVIDER_ERRORS:
-        unavailable = True
+    if include_work:
+        try:
+            metadata.update(work_observed_at=now, work_languages=await work_languages(client, recording))
+        except _PROVIDER_ERRORS:
+            unavailable = True
     if lastfm:
         try:
             tags = await lastfm_recording_tags(mbid)
@@ -152,7 +154,7 @@ async def _run(args: argparse.Namespace) -> int:
         if args.input:
             with args.input.open() as lines:
                 tracks = [CatalogTrack.model_validate_json(line)
-                          for _, line in zip(range(args.limit), lines)]
+                          for _, line in zip(range(args.limit), lines, strict=False)]
             cursor = None
         else:
             async with session_scope() as db:

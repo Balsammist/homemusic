@@ -320,7 +320,18 @@ class ArtistPageOut(BaseModel):
     compilations: list[AlbumOut] = []
 
 
+class SearchCollectionOut(BaseModel):
+    id: str
+    title: str
+    kind: Literal["playlist", "mix"]
+    cover_url: str | None = None
+
+
 class SearchOut(BaseModel):
+    suggestions: list[str] = []
+    track_order: list[str] = []
+    best_artist: bool = False
+    collections: list[SearchCollectionOut] = []
     library: list[LibTrackOut] = []
     artists: list[CatalogArtist] = []
     albums: list[AlbumOut] = []

@@ -15,7 +15,22 @@ impl Ui {
         artist: bool,
     ) {
         label.add_css_class("media-link");
-        label.set_cursor_from_name(Some("pointer"));
+        let hover = gtk::EventControllerMotion::new();
+        let update = |event: &gtk::EventControllerMotion, x, y| {
+            if let Some(widget) = event.widget() {
+                let over = click_inside(&widget, x, y);
+                widget.set_cursor_from_name(Some(if over { "pointer" } else { "default" }));
+                if over { widget.add_css_class("link-hover"); } else { widget.remove_css_class("link-hover"); }
+            }
+        };
+        hover.connect_enter(update);
+        hover.connect_motion(update);
+        hover.connect_leave(|event| {
+            if let Some(widget) = event.widget() { widget.remove_css_class("link-hover"); }
+        });
+        label.add_css_class("bounded-link");
+        label.add_controller(hover);
+        label.set_cursor_from_name(Some("default"));
         // Plain GtkLabels skip Tab traversal even with focusable set.
         label.set_selectable(true);
         label.set_focusable(true);
@@ -294,55 +309,122 @@ impl Ui {
                 }
             })
             .collect();
-        let overview = hbox(24);
-        overview.set_homogeneous(true);
-        let best = vbox(12);
-        best.append(&label("Лучший результат", "section-title"));
-        if let Some(Item::Card {
-            title,
-            sub,
-            path,
-            cover,
-        }) = entries
-            .iter()
-            .find(|e| matches!(e,Item::Card{path,..} if path.contains("artist")))
-        {
-            let card = self.media_card(title, sub, path, cover);
-            card.add_css_class("best-result");
-            best.append(&card);
-        } else if let Some((index, track)) = tracks.first() {
-            best.append(&self.search_track(*index, track));
+        let all = self.search_scope.selected() == 0 && self.search_kind.selected() == 0;
+        let artist_path = |path: &str| path.contains("/artist/") || path.contains("/artists/");
+        let album_path = |path: &str| path.contains("/album/");
+        let mut featured = None;
+        if all {
+            let summary = gtk::Box::new(self.search_overview_orientation(), 16);
+            let best = vbox(8);
+            best.set_hexpand(false);
+            best.add_css_class("search-best");
+            best.set_widget_name("search-best-result");
+            best.append(&label("Лучший результат", "section-title"));
+            let artist = entries.iter().find(|item| matches!(item, Item::Card {path, ..} if artist_path(path)));
+            let card = if self.search_dock.best_artist.get() {
+                artist
+            } else if tracks.is_empty() {
+                entries.iter().find(|item| matches!(item, Item::Card {..}))
+            } else {
+                None
+            };
+            if let Some(Item::Card { title, sub, path, cover }) = card {
+                let card = self.media_card(title, sub, path, cover);
+                card.set_halign(gtk::Align::Start);
+                best.append(&card);
+                featured = Some(path.as_str());
+            } else if let Some((index, track)) = tracks.first() {
+                best.append(&self.search_featured_track(*index, track));
+            }
+            if best.first_child().and_then(|heading| heading.next_sibling()).is_some() {
+                summary.append(&best);
+            }
+            if !tracks.is_empty() {
+                let list = vbox(2);
+                list.set_hexpand(true);
+                list.append(&label("Треки", "section-title"));
+                for (index, track) in tracks.iter().take(4) {
+                    list.append(&self.search_track(*index, track));
+                }
+                summary.append(&list);
+            }
+            if summary.first_child().is_some() {
+                self.search_dock.summary.set(Some(&summary));
+                self.artist_body.append(&summary);
+            }
         }
-        if !entries.is_empty() {
-            overview.append(&best);
-        }
-        let top = vbox(4);
-        top.append(&label("Треки", "section-title"));
-        for (index, track) in tracks.iter().take(5) {
-            top.append(&self.search_track(*index, track));
-        }
-        if !tracks.is_empty() {
-            overview.append(&top);
-        }
-        self.artist_body.append(&overview);
-        for (name, artist) in [("Исполнители", true), ("Альбомы и подборки", false)]
-        {
-            let cards:Vec<_>=entries.iter().filter(|e|matches!(e,Item::Card{path,..} if (path.contains("/artist/")||path.contains("/artists/"))==artist)).cloned().collect();
-            if !cards.is_empty() {
-                self.artist_body.append(&label(name, "section-title"));
+        for (name, kind) in [("Альбомы", 2), ("Исполнители", 3), ("Плейлисты и миксы", 5)] {
+            let cards: Vec<_> = entries.iter().filter(|entry| matches!(entry, Item::Card {path, ..}
+                if featured != Some(path.as_str()) && match kind {
+                    2 => album_path(path), 3 => artist_path(path), _ => !artist_path(path) && !album_path(path),
+                })).cloned().collect();
+            if cards.is_empty() {
+                continue;
+            }
+            self.artist_body.append(&label(name, "section-title"));
+            if all {
+                let shelf = hbox(10);
+                for card in &cards {
+                    if let Item::Card { title, sub, path, cover } = card {
+                        shelf.append(&self.media_card(title, sub, path, cover));
+                    }
+                }
+                let strip = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Automatic)
+                    .vscrollbar_policy(gtk::PolicyType::Never).kinetic_scrolling(true)
+                    .child(&shelf).build();
+                strip.set_widget_name(match kind {
+                    2 => "search-albums-row", 3 => "search-artists-row", _ => "search-collections-row",
+                });
+                self.artist_body.append(&strip);
+            } else {
                 self.artist_body.append(&self.card_flow(&cards));
             }
         }
-        if tracks.len() > 5 {
-            self.artist_body
-                .append(&label("Все треки", "section-title"));
-            for (index, track) in tracks.iter().skip(5) {
+        let shown = if all { 4 } else { 0 };
+        if tracks.len() > shown {
+            self.artist_body.append(&label(if all { "Все треки" } else { "Треки" }, "section-title"));
+            for (index, track) in tracks.iter().skip(shown) {
                 self.artist_body.append(&self.search_track(*index, track));
             }
         }
         self.artist_view.set_visible(true);
         self.content_list.set_visible(false);
     }
+    fn search_featured_track(self: &Rc<Self>, index: usize, track: &Track) -> gtk::Widget {
+        let card = vbox(10);
+        card.add_css_class("search-featured-track");
+        card.set_width_request(230);
+        self.search_dock.featured.set(Some(&card));
+        let picture = gtk::Picture::new();
+        picture.set_content_fit(gtk::ContentFit::Cover);
+        picture.set_can_shrink(true);
+        let cover = cover_frame(&picture, 96);
+        cover.set_halign(gtk::Align::Start);
+        self.defer_cover(&track.cover(), &picture);
+        card.append(&cover);
+        let text = vbox(6);
+        text.set_hexpand(true);
+        let title = label(&track.title, "search-featured-title");
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_max_width_chars(18);
+        let recording = track.clone();
+        self.link_track_title(&title, move || Some(recording.clone()));
+        text.append(&title);
+        let byline = label(&format!("Трек · {}", track.artist), "muted");
+        byline.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        byline.set_max_width_chars(20);
+        text.append(&byline);
+        let play = button("Слушать", Some("media-playback-start-symbolic"), "tonal");
+        play.set_halign(gtk::Align::Start);
+        let weak = Rc::downgrade(self);
+        play.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() { ui.activate_or_toggle(index); }
+        });
+        text.append(&play);
+        card.append(&text);
+        card.upcast()
+    }
+
     fn search_track(self: &Rc<Self>, index: usize, track: &Track) -> gtk::Widget {
         let u = self.clone();
         self.track_action_row(index, track, move || u.activate_or_toggle(index))
@@ -419,15 +501,6 @@ impl Ui {
         duration.set_xalign(1.);
         duration.set_width_chars(5);
         row.append(&duration);
-        if !track.owned {
-            let download = icon_button("folder-download-symbolic", "Скачать трек", "flat");
-            let recording = track.clone();
-            let u = Rc::downgrade(self);
-            download.connect_clicked(move |_| {
-                if let Some(u) = u.upgrade() { u.download(&recording); }
-            });
-            row.append(&download);
-        }
         row.append(&more);
         let activate_row = gtk::GestureClick::new();
         activate_row.set_button(1);

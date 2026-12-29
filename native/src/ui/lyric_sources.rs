@@ -64,6 +64,20 @@ impl Match {
             raw_ttml: None,
         }
     }
+
+    fn fits_duration(&self, track: &Track) -> bool {
+        let Some(duration) = track.duration_s.filter(|s| s.is_finite() && *s > 0.) else {
+            return true;
+        };
+        if self.duration_s.is_some_and(|declared| (duration - declared).abs() > 8.) {
+            return false;
+        }
+        match &self.lyrics {
+            Lyrics::Synced(lines) => lines.iter().rev().find(|line| !line.words.trim().is_empty())
+                .is_none_or(|last| last.seconds <= duration + 6.),
+            _ => true,
+        }
+    }
 }
 
 pub(super) fn lookup(
@@ -224,7 +238,7 @@ fn from_provider(
     track: &Track,
     provider: usize,
 ) -> Result<Option<Match>, ()> {
-    match provider {
+    let result = match provider {
         0 => lrclib(agent, track),
         1 => lrcred(agent, track),
         2 => kugou(agent, track),
@@ -232,7 +246,8 @@ fn from_provider(
         4 => better_lyrics(agent, track),
         5 => unison(agent, track),
         _ => Ok(None),
-    }
+    }?;
+    Ok(result.filter(|found| found.fits_duration(track)))
 }
 
 fn lrclib(agent: &ureq::Agent, track: &Track) -> Result<Option<Match>, ()> {
@@ -673,6 +688,16 @@ fn timestamp(value: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_timestamps_beyond_the_recording() {
+        let track = Track { duration_s: Some(50.), ..Track::default() };
+        let matched = Match::online(Lyrics::Synced(parse_lrc("[00:09]Fixture line")), 0, None);
+        assert!(matched.fits_duration(&track));
+        let wrong_timing = Match::online(Lyrics::Synced(parse_lrc("[01:05]Fixture line")), 0, None);
+        assert!(!wrong_timing.fits_duration(&track));
+        assert!(!Match { duration_s: Some(65.), ..matched }.fits_duration(&track));
+    }
 
     #[test]
     fn skipped_youtube_provider_is_not_an_empty_response() {

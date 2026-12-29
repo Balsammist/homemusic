@@ -63,6 +63,8 @@ HISTORY_MAX = 50
 ARTIST_GAP = 8  # an artist at most once in this many tracks
 SEED_ARTIST_GAP = 3  # ... the artist a wave started from: at most once in this many
 POOL_LOW = 25  # fewer candidates left: the pool is refilled in the background
+MOOD_ROTATION = "mood_rotation"
+MOOD_ROTATION_GAP = 4
 SIGNALS_MAX = 10  # the session's latest likes / skips its sound centers are made of
 SKIP_ARTIST_PENALTY = 0.6  # per early skip of the artist in this session
 SOUND_WEIGHT = 1.0  # × (closeness to the session's likes − to its skips)
@@ -79,6 +81,7 @@ ARTIST_SONGS_MAX = 60  # the seed artist's library songs put in the pool
 ARTIST_ALBUMS_MAX = 30  # ... read from this many of their albums
 SESSION_WEIGHTS = {"seed": 10.0, SESSION_RADIO: 1.2, ARTIST_SONGS: 1.2}
 TITLES = {"seed": "С чего началась волна", SESSION_RADIO: "Похоже на понравившееся",
+          MOOD_ROTATION: "Проверенное настроение из этой волны",
           ARTIST_SONGS: "Песни исполнителя", LANGUAGE_LIBRARY: "Подходит по языку вокала",
           GENRE_LIBRARY: "Подходит по жанру", RELATED_ARTISTS: "Похожие исполнители"}
 IDLE = timedelta(hours=24)  # a session not asked for this long is over
@@ -307,6 +310,9 @@ class Runtime:
     language_scan_done: bool = False
     language_task: asyncio.Task | None = None
     artist_task: asyncio.Task | None = None
+    mood_task: asyncio.Task | None = None
+    next_mood_catalog: float = 0.
+    mood_metadata_checked: set[str] = field(default_factory=set)
     # a session of another kind (the smart shuffle, app.mixes.smart) keeps its state in its own row, and a track
     # played to its end is not downloaded for it
     save: Callable[[str, Runtime], Awaitable[None]] | None = None
@@ -615,7 +621,8 @@ def _ranked_discovery_candidates(st: State) -> list[build.Cand]:
 def _refill_artists(sid: str, rt: Runtime) -> None:
     st = rt.state
     catalog = svc.deezer
-    if catalog is None or rt.artist_task is not None or not (st.strict_language or st.search_continuation):
+    if (catalog is None or rt.artist_task is not None
+            or not (st.strict_language or st.search_continuation or st.mood)):
         return
     primary = [*st.artist_frontier, *(c.track.artist_ref for c in _ranked_discovery_candidates(st)),
                *(c.track.artist_ref for c in st.out.values())]
@@ -697,6 +704,7 @@ def _refill(sid: str, rt: Runtime) -> None:
         return
     _refill_artists(sid, rt)
     _verify_language(rt)
+    _refill_mood(sid, rt)
     if rt.refilling or rt.state.search_continuation:
         return
     v2 = isinstance(rt.profile, V2Profile)
@@ -731,6 +739,73 @@ def _refill(sid: str, rt: Runtime) -> None:
     task = asyncio.create_task(run())
     rt.tasks.add(task)
     task.add_done_callback(rt.tasks.discard)
+
+
+def _refill_mood(sid: str, rt: Runtime) -> None:
+    st = rt.state
+    catalog = svc.deezer
+    musicbrainz = svc.musicbrainz
+    if not st.mood or rt.mood_task is not None:
+        return
+    mood = st.mood
+    initial = not rt.next_mood_catalog
+    theme = genres.MOOD_PLAYLISTS.get("sad" if mood == "calm_sad" else mood)
+    fetch_theme = (theme and callable(getattr(catalog, "playlist_candidates", None))
+                   and time.monotonic() >= rt.next_mood_catalog)
+    can_verify = (catalog is not None and musicbrainz is not None and sources.lastfm_configured()
+                  and not get_settings().disable_background)
+
+    def unseen_catalog_tracks() -> list[CatalogTrack]:
+        return [c.track for c in _ranked_discovery_candidates(st)
+                if not c.nd_song_id and c.track.source == "dz" and c.track.ref not in rt.mood_metadata_checked
+                and not (c.mood_evidence or {}).get("sources")][:6] if can_verify else []
+
+    if not (initial or fetch_theme or unseen_catalog_tracks()):
+        return
+
+    async def run() -> None:
+        try:
+            if initial or fetch_theme:
+                rt.next_mood_catalog = time.monotonic() + 180.
+                saved = await moods.saved_candidates(rt.user_id, mood) if initial else []
+                if saved:
+                    async with rt.lock:
+                        await absorb(rt, [build.GenResult("mood_library", saved)])
+                        await _save(sid, rt)
+                if fetch_theme:
+                    tracks = await asyncio.wait_for(catalog.playlist_candidates(theme), timeout=6)
+                    async with rt.lock:
+                        await absorb(rt, [build.GenResult("mood_playlist", tracks)])
+                        await _save(sid, rt)
+            tracks = unseen_catalog_tracks()
+            if tracks:
+                from app.catalog.enrich import enrich_one
+
+                slots = asyncio.Semaphore(3)
+
+                async def verify(candidate: CatalogTrack) -> None:
+                    rt.mood_metadata_checked.add(candidate.ref)
+                    try:
+                        async with slots, asyncio.timeout(5):
+                            track = candidate if candidate.isrc else await catalog.get_track(candidate.id)
+                            await enrich_one(musicbrainz, track, lastfm=True, include_work=False)
+                    except Exception as exc:
+                        log.debug("Wave mood metadata for %s unavailable: %s", candidate.ref, type(exc).__name__)
+
+                await asyncio.gather(*(verify(candidate) for candidate in tracks))
+                async with rt.lock:
+                    async with session_scope() as session:
+                        verified = await identities(session, {t.ref for t in tracks})
+                    st.verified_recordings.update(verified)
+                    await _save(sid, rt)
+        except Exception as exc:
+            log.debug("Wave mood discovery unavailable: %s", type(exc).__name__)
+        finally:
+            rt.mood_task = None
+
+    rt.mood_task = asyncio.create_task(run())
+    rt.tasks.add(rt.mood_task)
+    rt.mood_task.add_done_callback(rt.tasks.discard)
 
 
 # --- picking --------------------------------------------------------------------------------------------------------
@@ -1500,7 +1575,10 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         for language in set(languages):
             if languages.count(language) >= 2 and languages.count(language) * 2 > len(languages):
                 rt.state.language_anchor = language
-    rt.state.seed_artist = artist_key(seed_artist["name"]) if seed_artist else None
+    if seed_artist:
+        rt.state.seed_artist = artist_key(seed_artist["name"])
+    elif search and seed_track:
+        rt.state.seed_artist = artist_key(seed_track.artist)
     async with rt.lock:
         first = None
         if seed_track is not None:
@@ -1544,7 +1622,16 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
             source = LANGUAGE_LIBRARY if strict else GENRE_LIBRARY if tuning and tuning.strict_genre else "mood_library"
             await absorb(rt, [build.GenResult(source, local)])
         if seeds or seed_track is not None or seed_artist is not None:
-            await _gather(sid, rt, list(generators(profile, seed_track, seed_artist, seeds).items()),
+            retrievers = list(generators(profile, seed_track, seed_artist, seeds).items())
+            if search and seed_track and svc.deezer is not None:
+                async def anchor_artist_top() -> list[CatalogTrack]:
+                    ref = seed_track.artist_ref or await build.artist_by_name(seed_track.artist)
+                    if not ref or not ref.startswith("dz:"):
+                        return []
+                    return await svc.deezer.get_artist_top(split_ref(ref)[1], limit=10)
+
+                retrievers.insert(0, (ARTIST_SONGS, anchor_artist_top))
+            await _gather(sid, rt, retrievers,
                           lambda: (not strict or local_first) and len(rt.state.pool) >= BATCH,
                           defer=local_first and bool(rt.state.pool))
         if strict and not local_first:
@@ -1560,7 +1647,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         tracks = await _hand_out(sid, rt, set(), first)
         if rt.state.strict_filters:
             rt.strict_short = len(tracks) < BATCH
-        if (strict and rt.verified_ahead < WAVE_AHEAD) or search or ((seed_as_anchor or mood) and len(tracks) < BATCH):
+        if ((strict or mood) and rt.verified_ahead < WAVE_AHEAD) or search or (seed_as_anchor and len(tracks) < BATCH):
             _refill(sid, rt)
         return _batch(sid, rt, seed_json, tracks)
 
@@ -1586,7 +1673,8 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
                 seed_json = row.seed_json if row else None
                 recorded, _ = await record(s, sid, user.id, played)
             tracks = [st.out[ref] for ref in st.last_delivery if ref in st.out
-                      and (st.heard_recordings | st.recent_recordings).isdisjoint(st.recording_keys(st.out[ref]))]
+                      and (MOOD_ROTATION in st.out[ref].gens
+                           or (st.heard_recordings | st.recent_recordings).isdisjoint(st.recording_keys(st.out[ref])))]
             if st.strict_language:
                 labels = await vocal.observations(user.id, {playback_ref(track) for track in tracks})
                 tracks = [track for track in tracks if st.language_policy.accepts(
@@ -1624,9 +1712,39 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
                                  advance=True, request_id=request_id)
         if rt.state.strict_filters:
             rt.strict_short = len(tracks) < BATCH
-        if (strict and rt.verified_ahead < WAVE_AHEAD) or (st.search_continuation and len(tracks) + (len(queued) if append else 0) < WAVE_AHEAD):
+        if (((strict or st.mood) and rt.verified_ahead < WAVE_AHEAD)
+                or (st.search_continuation and len(tracks) + (len(queued) if append else 0) < WAVE_AHEAD)):
             _refill(sid, rt)
         return _batch(sid, rt, seed_json, tracks, recorded)
+
+
+def _mood_rotation(rt: Runtime, excluded: set[str]) -> list[build.Cand]:
+    """After fresh discovery runs short, offer previously played matches with space between repeats."""
+    st = rt.state
+    if st.mood not in genres.MOOD_TITLES or st.repeat_days not in (0, build.RECENT_DAYS):
+        return []
+    unavailable = set(st.recent_recordings)
+    skipped = [played for played in st.played if played.kind == "skip"
+               and (played.position_s or 0) < EARLY_SKIP_S]
+    for played in [*st.played[-MOOD_ROTATION_GAP:], *skipped]:
+        if played.track:
+            track = CatalogTrack.model_validate(played.track)
+            unavailable.update(st.recording_keys(build.Cand(track, {}, nd_song_id=played.nd_song_id)))
+    for c in st.out.values():
+        unavailable.update(st.recording_keys(c))
+    assert rt.profile is not None
+    cfg = get_settings().cfg.mixes
+    options = []
+    for rank, played in enumerate(st.played[:-MOOD_ROTATION_GAP]):
+        if not played.track or played.ref in excluded or played.ref in st.pool or played.ref == st.anchor_key:
+            continue
+        c = build.Cand(CatalogTrack.model_validate(played.track), {MOOD_ROTATION: rank},
+                       familiar=played.familiar, score=-float(rank), nd_song_id=played.nd_song_id)
+        keys = st.recording_keys(c)
+        if keys.isdisjoint(unavailable) and build.keep(c, rt.profile, cfg, repeat_days=0):
+            unavailable.update(keys)
+            options.append(c)
+    return options
 
 
 async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand | None = None, *,
@@ -1642,7 +1760,8 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         cfg = get_settings().cfg.mixes
         for pool in (st.pool, st.out):
             for ref, c in list(pool.items()):
-                if not build.keep(c, rt.profile, cfg, repeat_days=st.repeat_days):
+                repeat_days = 0 if MOOD_ROTATION in c.gens else st.repeat_days
+                if not build.keep(c, rt.profile, cfg, repeat_days=repeat_days):
                     del pool[ref]
         _session_weights(st, rt.profile)
     values: dict[str, float] = {}
@@ -1657,11 +1776,13 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         if append:
             unavailable.update(key for c in st.out.values() for key in st.recording_keys(c))
         excluded |= {ref for source in (st.pool, st.out) for ref, c in source.items()
-                     if not unavailable.isdisjoint(st.recording_keys(c))}
+                     if MOOD_ROTATION not in c.gens and not unavailable.isdisjoint(st.recording_keys(c))}
     preceding = tuple(c.artist for c in st.out.values()) if append else ()
     labels = {}
     policy = st.language_policy
     candidates = [c for source in (st.out, st.pool) for ref, c in source.items() if ref not in excluded]
+    rotation = _mood_rotation(rt, excluded) if append or advance else []
+    candidates.extend(rotation)
     if policy is not None:
         labeled = candidates if first is None else [*candidates, first]
         observations = await vocal.observations(rt.user_id, {playback_ref(c) for c in labeled})
@@ -1706,6 +1827,9 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         for ref, label in labels.items():
             if preferred in label.vocal_languages:
                 preferences[ref] = preferences.get(ref, 0) + vocal.AUTO_BONUS * label.language_confidence
+    if any(c.track.ref not in excluded and MOOD_ROTATION not in c.gens
+           and not _disliked(c, rt.profile) for c in candidates):
+        excluded |= {c.track.ref for c in rotation}
     started = time.perf_counter()
     vectors = await _vectors(rt, [candidate for candidate in candidates if candidate.track.ref not in excluded])
     embedded = time.perf_counter()
@@ -1713,7 +1837,7 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     tracks = pick(st, rt.profile, rt.mode, vectors, queued=queued, first=first, values=values,
                   excluded=excluded, preceding=preceding, previous_key=previous_key,
                   preferences=preferences, candidates=candidates)
-    if st.strict_language:
+    if st.strict_language or st.mood:
         available = {fp_of(c) for c in candidates if c.track.ref not in excluded and not _disliked(c, rt.profile)}
         if append:
             available.update(fp_of(st.out[ref]) for ref in queued if ref in st.out)

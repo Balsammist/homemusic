@@ -26,7 +26,7 @@ from app.config import get_settings
 from app.db import get_session
 from app.jobs.queue import notify
 from app.library.owned import annotate_tracks
-from app.mixes import core, personal_store
+from app.mixes import core, genres, personal_store
 from app.mixes import personal as personal_mixes
 from app.mixes.build import GENERATOR_TITLES, MODE_TITLES
 from app.models import Job, Mix, MixItem, MixSettings, PersonalMixSeries, Track, User
@@ -122,6 +122,20 @@ async def rebuild(body: MixRebuildIn | None = None, user: User = Depends(current
     return {"queued": queued}
 
 
+def personal_title(mix: Mix, series: PersonalMixSeries, daily_number: int) -> str:
+    if series.custom_title:
+        return series.custom_title
+    if personal_mixes.kind(series.anchors) == "daily":
+        return f"Микс дня №{series.anchors.get('series_number', daily_number)}"
+    return genres.MOOD_TITLES.get(series.anchors.get("mood"), mix.title)
+
+
+async def personal_rows(s: AsyncSession, snapshot_id: int) -> list[tuple[Mix, PersonalMixSeries]]:
+    return [(mix, series) for mix, series in (await s.execute(select(Mix, PersonalMixSeries).join(
+        PersonalMixSeries, PersonalMixSeries.id == Mix.personal_series_id,
+    ).where(Mix.personal_snapshot_id == snapshot_id, Mix.status == "active").order_by(Mix.id))).all()]
+
+
 @router.get("/api/mixes/personal")
 async def personal(user: User = Depends(current_user),
                    s: AsyncSession = Depends(get_session, scope="function")):
@@ -132,9 +146,7 @@ async def personal(user: User = Depends(current_user),
     groups = []
     stale_edition = False
     if snapshot:
-        rows = (await s.execute(select(Mix, PersonalMixSeries).join(
-            PersonalMixSeries, PersonalMixSeries.id == Mix.personal_series_id,
-        ).where(Mix.personal_snapshot_id == snapshot.id, Mix.status == "active").order_by(Mix.id))).all()
+        rows = await personal_rows(s, snapshot.id)
         stale_edition = any((mix.stats_json or {}).get("personal_edition") != personal_store.EDITION_VERSION
                             for mix, _ in rows)
         if stale_edition:
@@ -143,13 +155,12 @@ async def personal(user: User = Depends(current_user),
         daily_number = 0
         for mix, series in rows:
             kind = personal_mixes.kind(series.anchors)
-            group = {"id": series.id, "title": series.custom_title or mix.title, "mix_id": mix.id,
+            group = {"id": series.id, "title": personal_title(mix, series, daily_number + 1), "mix_id": mix.id,
                      "kind": kind, "tracks": tracks[mix.id], "custom_title": series.custom_title}
             if kind == "daily":
                 daily_number += 1
                 number = series.anchors.get("series_number", daily_number)
-                group.update(series_number=number, description=mix.title,
-                             title=series.custom_title or f"Микс дня №{number}")
+                group.update(series_number=number, description=mix.title)
             if kind == "mood":
                 group["mood"] = series.anchors["mood"]
                 count = len(group["tracks"])
@@ -210,7 +221,12 @@ async def get_mix(mix_id: int, user: User = Depends(current_user),
     mix = await s.get(Mix, mix_id)
     if mix is None or (mix.user_id != user.id and not user.is_admin):
         raise HTTPException(404, "Микс не найден")
-    return await mix_out(s, mix, mix.user_id)
+    out = await mix_out(s, mix, mix.user_id)
+    if mix.personal_series_id:
+        series = await s.get(PersonalMixSeries, mix.personal_series_id)
+        if series and (series.custom_title or series.anchors.get("mood") in genres.MOOD_TITLES):
+            out.title = personal_title(mix, series, 1)
+    return out
 
 
 async def library_artists(s: AsyncSession, limit: int = 20) -> list[CatalogArtist]:

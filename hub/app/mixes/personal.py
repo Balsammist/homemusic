@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from itertools import chain
@@ -16,18 +15,13 @@ DIRECTION_BUDGET_S = 29
 
 
 def group_tracks(profile, *, day_key=None, supermix=True):
-    from app.mixes.taste_select import facet_names
+    from app.mixes.taste_select import facet_names, weighted_priority
     positive = {t.key: t for t in profile.tracks.values()
                 if t.score > 0 and (t.ref or t.nd_song_id)}
     def ordered(members):
         if day_key is None:
             return sorted(members, key=lambda t: (-t.score, t.key))
-        def priority(t):
-            digest = hashlib.sha256(f"{day_key}|{t.key}".encode()).digest()
-            uniform = (int.from_bytes(digest[:8], "big") + 1) / (2**64 + 1)
-            return -math.log(uniform) / max(t.score, 0.001), t.key
-
-        return sorted(members, key=priority)
+        return sorted(members, key=lambda t: weighted_priority(day_key, t.key, max(t.score, 0.001)))
 
     groups = []
     used = set()

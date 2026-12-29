@@ -1,8 +1,8 @@
 use super::*;
 
-pub(super) const MOODS: [(&str, &str); 6] = [
-    ("Любое", ""), ("Спокойное", "calm"), ("Энергичное", "energetic"),
-    ("Радостное", "happy"), ("Меланхоличное", "sad"), ("Спокойное и грустное", "calm_sad"),
+pub(super) const MOODS: [(&str, &str); 5] = [
+    ("Без фильтра", ""), ("Грустное", "sad"), ("Спокойное", "calm"),
+    ("Весёлое", "happy"), ("Бодрое", "energetic"),
 ];
 pub(super) const CHARACTERS: [(&str, f64, f64); 3] = [
     ("Баланс", 0.50, 0.35), ("Больше знакомого", 0.15, 0.10), ("Больше нового", 0.80, 0.65),
@@ -21,6 +21,9 @@ impl Choice {
     pub(super) fn new(mut options: Value) -> Self {
         if !options.is_object() {
             options = json!({});
+        }
+        if options["mood"] == "calm_sad" {
+            options["mood"] = json!("sad");
         }
         let mut defaults = json!({
             "novelty": 0.5, "new_artists": 0.35, "audio_weight": 1.0, "session_weight": 1.0,
@@ -368,7 +371,7 @@ impl Ui {
                         if !tracks.is_empty() { return Ok((value, tracks)); }
                         if value["pending"] != true || Instant::now() >= deadline {
                             if value["deficit"] == "mood_candidates_exhausted" {
-                                return Err("Нет треков с подтверждённым настроением. Выберите «Любое» или измените фильтры.".into());
+                                return Err("Пока нет треков с подтверждённым настроением. Попробуйте изменить фильтры.".into());
                             }
                             if value["deficit"] == "genre_candidates_exhausted" {
                                 return Err("Нет новых треков с подтверждённым жанром. Измените фильтр жанра.".into());
@@ -563,7 +566,7 @@ impl Ui {
         }
         if personal {
             let status = if value["deficit"] == "mood_candidates_exhausted" {
-                "Мало подходящих треков. Чтобы расширить подбор, выберите «Любое»."
+                "Мало треков с подтверждённым настроением."
             } else { "" };
             self.confirm_wave_settings(choice, status);
         } else {

@@ -317,6 +317,7 @@ pub(super) struct TrackReader {
     pub switch: Rc<dyn Fn(Track, String, bool, bool)>,
     pub initial_tab: String,
     pub reload_lyrics: Rc<dyn Fn()>,
+    pub show_lyrics: Rc<dyn Fn(Option<super::lyric_sources::Match>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -345,6 +346,7 @@ impl LyricsEntrance {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct LyricsSurface {
     pub(super) root: gtk::Overlay,
     pub(super) body: gtk::Box,
@@ -354,6 +356,7 @@ pub(super) struct LyricsSurface {
     rows: Rc<RefCell<Vec<LyricRow>>>,
     gaps: Rc<RefCell<Vec<super::lyric_display::GapIndicator>>>,
     initial_anchor: Rc<Cell<bool>>,
+    document_revision: Rc<Cell<u64>>,
     building_rows: Rc<Cell<bool>>,
     entrance: Rc<Cell<Option<LyricsEntrance>>>,
     appearance: Rc<Cell<super::settings::LyricsAppearance>>,
@@ -447,6 +450,7 @@ impl LyricsSurface {
         Self {
             root: column, body: lyrics_box, scroll: lyrics_scroll, line_box: lines_box, sync,
             rows: Rc::default(), gaps: Rc::default(), initial_anchor: Rc::default(),
+            document_revision: Rc::default(),
             building_rows: Rc::default(),
             entrance: Rc::default(),
             appearance: Rc::new(Cell::new(appearance)),
@@ -462,6 +466,7 @@ impl LyricsSurface {
     }
 
     pub(super) fn clear(&self) {
+        self.document_revision.set(self.document_revision.get().wrapping_add(1));
         while let Some(child) = self.line_box.first_child() {
             self.line_box.remove(&child);
         }
@@ -652,7 +657,16 @@ impl LyricsSurface {
         let timer_playing = playing;
         let style = self.appearance.clone();
         let timer_offset = offset.clone();
+        let document_revision = self.document_revision.clone();
+        let previous_document = Cell::new(document_revision.get());
         lyrics_scroll.add_tick_callback(move |timer_scroll, clock| {
+            if previous_document.replace(document_revision.get()) != document_revision.get() {
+                anchor_aligned.set(false);
+                previous_focus.set(None);
+                stagger.set(None);
+                *camera.borrow_mut() = Default::default();
+                *playback_clock.borrow_mut() = Default::default();
+            }
             let appearance = style.get();
             let lines = timer_lines.borrow();
             if lines.is_empty() || building_rows.get() {
@@ -1225,6 +1239,7 @@ pub fn show(
     }
     let current_track = track_reader.as_ref().map(|reader| reader.current.clone());
     let reload_lyrics = track_reader.as_ref().map(|reader| reader.reload_lyrics.clone());
+    let show_lyrics = track_reader.as_ref().map(|reader| reader.show_lyrics.clone());
     let reference = track.reference.clone();
     let is_current = Rc::new(move || current_track.as_ref().is_some_and(|current| {
         current().is_some_and(|track| track.reference == reference)
@@ -1397,6 +1412,9 @@ pub fn show(
     let editor_result = editor.as_ref().map(|editor| (editor.toggle.downgrade(), editor.pending_text.clone()));
     let copy_text = Rc::new(RefCell::new(String::new()));
     let copy_result = lyrics_actions.as_ref().map(|(_, copy, _)| (copy.downgrade(), copy_text.clone()));
+    let loading_surface = surface.clone();
+    let loading_plain = (plain_lyrics.downgrade(), plain_translation.downgrade());
+    let loading_translation = (translate_button.downgrade(), translation_status.downgrade(), translation_id.clone());
     let lyrics_reader = Rc::downgrade(&reader);
     glib::MainContext::default().spawn_local(async move {
         let mut info_ready = false;
@@ -1414,6 +1432,9 @@ pub fn show(
                     // synced view would hide its rows while the camera is initialized again.
                     if !LyricDocument::should_show(displayed_lyrics, id, document) {
                         continue;
+                    }
+                    if let Some(show) = &show_lyrics {
+                        show(result.as_ref().ok().filter(|_| document.is_some()).cloned());
                     }
                     if let Some((button, copied)) = &copy_result {
                         let text = result.as_ref().ok().map_or_else(String::new, |found| {
@@ -1632,6 +1653,14 @@ pub fn show(
         let pencil = editor.as_ref().map(|editor| editor.toggle.downgrade());
         Rc::new(move |provider: u32, mode: LyricsRequest| {
             let Some(status) = loading.upgrade() else { return };
+            let id = lyric_request.get().wrapping_add(1);
+            lyric_request.set(id);
+            loading_surface.clear();
+            for label in [&loading_plain.0, &loading_plain.1, &loading_translation.1] {
+                if let Some(label) = label.upgrade() { label.set_visible(false); }
+            }
+            if let Some(button) = loading_translation.0.upgrade() { button.set_visible(false); }
+            loading_translation.2.set(loading_translation.2.get().wrapping_add(1));
             status.set_text("Ищем текст песни…");
             status.remove_css_class("lyrics-ready");
             status.set_visible(true);
@@ -1649,15 +1678,13 @@ pub fn show(
             {
                 pencil.set_sensitive(false);
             }
-            let id = lyric_request.get().wrapping_add(1);
-            lyric_request.set(id);
             let track = track.clone();
             let tx = tx.clone();
             let store = super::metadata_disk::Store::new(&request_api);
             let working_lyrics = working_lyrics.as_deref().cloned();
             let failure = tx.clone();
             let queue_request = move || {
-                let local = (mode == LyricsRequest::Open)
+                let local = (mode == LyricsRequest::Open && provider == 0)
                     .then(|| custom_lyrics(&track).or_else(|| saved_lyrics(&track))).flatten();
                 let disk_result = local.clone().or_else(|| {
                     if mode == LyricsRequest::Open {
@@ -1690,6 +1717,10 @@ pub fn show(
                     };
                     let result = if manually_selected {
                         super::lyric_sources::lookup_one(&agent, &track, provider as usize - 1)
+                            .or_else(|error| {
+                                (mode == LyricsRequest::Open).then(|| custom_lyrics(&track).or_else(|| saved_lyrics(&track)))
+                                    .flatten().ok_or(error)
+                            })
                     } else if mode == LyricsRequest::Refetch || refresh {
                         search_lyrics(&agent, &track, &mut publish)
                     } else {
@@ -2352,7 +2383,7 @@ fn save_track_lyric_pref(key: &str, track: &Track, value: Option<Value>) -> std:
     crate::config::update_settings(&[(key, Value::Object(saved))], &[])
 }
 
-fn preferred_lyrics_provider(track: &Track) -> Option<usize> {
+pub(super) fn preferred_lyrics_provider(track: &Track) -> Option<usize> {
     let saved = crate::config::preference(LYRIC_PROVIDER_PREF);
     let name = saved[&track.reference].as_str()?;
     super::lyric_sources::PROVIDERS.iter().position(|(provider, _, _)| *provider == name)
@@ -2386,12 +2417,12 @@ pub(super) fn fetch_lyrics_with_updates(
     track: &Track,
     on_improved: impl FnMut(&super::lyric_sources::Match),
 ) -> Result<super::lyric_sources::Match, String> {
-    if let Some(found) = custom_lyrics(track) {
-        return Ok(found);
-    }
     if let Some(provider) = preferred_lyrics_provider(track) {
         return super::lyric_sources::lookup_one(agent, track, provider)
-            .or_else(|error| saved_lyrics(track).ok_or(error));
+            .or_else(|error| custom_lyrics(track).or_else(|| saved_lyrics(track)).ok_or(error));
+    }
+    if let Some(found) = custom_lyrics(track) {
+        return Ok(found);
     }
     if let Some(found) = saved_lyrics(track) {
         return Ok(found);

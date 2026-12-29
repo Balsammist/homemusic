@@ -26,7 +26,7 @@ PARENT = {
     "downtempo": "electronic", "house": "electronic", "dance pop": "pop", "synthpop": "pop",
     "bebop": "jazz", "smooth jazz": "jazz",
 }
-MOOD_TITLES = {"calm": "Спокойное", "energetic": "Энергичное", "happy": "Радостное", "sad": "Меланхоличное"}
+MOOD_TITLES = {"calm": "Спокойное", "energetic": "Бодрое", "happy": "Весёлое", "sad": "Грустное"}
 MOOD_PLAYLISTS = {"calm": "Chill Hits", "energetic": "Workout Hits", "happy": "Feel Good", "sad": "Sad Songs"}
 NOISE = {"music", "favorite", "favorites", "seen live", "all", "unknown", "00s", "90s", "80s"}
 

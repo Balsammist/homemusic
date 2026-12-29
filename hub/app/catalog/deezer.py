@@ -259,6 +259,36 @@ class DeezerClient:
         data = await self._get(f"search/{kind}", {"q": q, "limit": limit})
         return list(data.get("data") or [])
 
+    async def search_playlist_metadata(self, q: str, *, descriptive: bool = False) -> list[CatalogTrack]:
+        """Look for catalog credits omitted by direct search. No audio or preview URLs."""
+        async def produce():
+            data = await self._get("search/playlist", {"q": q, "limit": 25})
+            titles = {}
+            for item in data.get("data") or []:
+                title = _norm(item.get("title") or "")
+                if _norm(q) in title and item.get("id"):
+                    titles.setdefault(title, item["id"])
+            # More specific playlist names help disambiguate a description from a literal band name.
+            choices = sorted(titles, key=lambda title: title.startswith(_norm(q)) if descriptive else title != _norm(q))
+            async def credits(title: str):
+                try:
+                    page = await self._get(f"playlist/{titles[title]}/tracks", {"limit": 50})
+                except (CatalogNotFound, DeezerError, httpx.HTTPError):
+                    return []
+                return page.get("data") or []
+
+            tracks = {}
+            for rows in await asyncio.gather(*(credits(title) for title in choices[:2])):
+                for row in rows:
+                    if row.get("id") and row.get("title") and (row.get("artist") or {}).get("name"):
+                        track = map_track(row)
+                        track.preview_url = None
+                        tracks[track.ref] = track
+            return list(tracks.values())
+
+        return await self._cached_list(_key("dz:search_credits", descriptive, q), self.cfg.ttl_search_s,
+                                       CatalogTrack, produce)
+
     async def playlist_candidates(self, theme: str) -> list[CatalogTrack]:
         """Use matching public playlist metadata as a discovery source for one theme."""
         async def produce():
@@ -425,9 +455,19 @@ class DeezerClient:
         return await self._cached_list(f"dz:artist_albums:{id_}", self.cfg.ttl_artist_s, CatalogAlbum, produce)
 
     async def get_artist_page(self, id_: str | int) -> ArtistPage:
-        artist, top, albums = await asyncio.gather(
-            self.get_artist(id_), self.get_artist_top(id_), self.get_artist_albums(id_)
+        artist, popular, albums = await asyncio.gather(
+            self.get_artist(id_), self.get_artist_top(id_, limit=25), self.get_artist_albums(id_)
         )
+        top = {t.ref: t for t in popular}
+        if len(top) < 5:
+            try:
+                rows, _ = await asyncio.wait_for(self.search_track_page(artist.name, 0, 50), 2)
+            except (TimeoutError, DeezerError, CatalogNotFound, httpx.HTTPError):
+                rows = []
+            for track in rows:
+                if track.artist_ref == artist.ref:
+                    top.setdefault(track.ref, track)
+        top = sorted(top.values(), key=lambda t: t.rank or 0, reverse=True)
         return ArtistPage(artist=artist, top_tracks=top, albums=albums)
 
     # --- albums and tracks -----------------------------------------------------------------------------------

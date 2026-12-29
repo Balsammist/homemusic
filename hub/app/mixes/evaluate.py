@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from app.mixes.feedback import playback_events
 from app.mixes.taste_math import (
     EXPERIMENTS,
     V2Profile,
@@ -24,6 +25,7 @@ from app.mixes.taste_math import (
     calculate_offline,
     calculate_profile,
     recommended,
+    self_selected,
     visible_events,
 )
 from app.mixes.taste_snapshot import TasteEvent, TasteSnapshot, utc
@@ -146,6 +148,65 @@ def outcomes(snapshot, *, until, timezone, model, mode):
     return rows
 
 
+def holdout(snapshot: TasteSnapshot, *, split: datetime, until: datetime, timezone: str,
+            model: str, seed: int) -> dict:
+    """Freeze profiles before split. Compare scores on the same subsequent playback starts."""
+    split, until = utc(split), utc(until)
+    if split >= until:
+        raise ValueError("split must precede until")
+    zone = ZoneInfo(timezone)
+    events = visible_events(snapshot, until, "available-at")
+    signals = {"start", "finish", "skip", "like", "unlike", "dislike", "undislike"}
+    training = tuple(e for e in events if e.ts < split and e.received_at < split and e.kind in signals)
+    # Mutable aliases, current decisions and catalog metadata have no historical snapshots.
+    past = TasteSnapshot(snapshot.user_id, training)
+    listens = replace(past, events=tuple(e for e in training if e.kind in ("start", "finish", "skip")))
+    at = split - timedelta(microseconds=1)
+    profiles = {name: profile_for(past, until=at, timezone=timezone, model=name, mode="available-at")
+                for name in dict.fromkeys(("v1", "v2", model))}
+    profiles["v2_listens"] = calculate_profile(listens, now=at, timezone=timezone, mode="available-at")
+
+    starts = {}
+    groups = {name: [] for name in ("recommended", "manual", "unknown")}
+    for event in playback_events(events):
+        if event.target_type != "track" or not event.playback_id:
+            continue
+        key = event.client, event.device_id, event.playback_id
+        if event.kind == "start":
+            starts.setdefault(key, event)
+            continue
+        start = starts.get(key)
+        if not start or start.ts < split or not (start.ref or start.nd_song_id):
+            continue
+        if ((start.ref and event.ref and start.ref != event.ref) or
+                (start.nd_song_id and event.nd_song_id and start.nd_song_id != event.nd_song_id)):
+            continue
+        # playback_events uses heard time when available and drops repeated terminal reports.
+        if event.kind != "finish" and not (event.kind == "skip" and event.position_s is not None
+                                           and event.position_s < 30):
+            continue
+        group = ("recommended" if recommended(start.context) else
+                 "manual" if self_selected(start.context) else "unknown")
+        row = {"label": int(event.kind == "finish"),
+               "day": start.ts.replace(tzinfo=UTC).astimezone(zone).date().isoformat()}
+        for name, profile in profiles.items():
+            track = profile.find(ref=start.ref, nd_song_id=start.nd_song_id)
+            row[name] = track.score if track else 0.
+        groups[group].append(row)
+
+    quality = {}
+    for group, rows in groups.items():
+        scores = {}
+        for name in profiles:
+            scored = [{"label": row["label"], "day": row["day"], "score": row[name]} for row in rows]
+            scores[name] = dict(bootstrap_days(scored, seed=seed), nonzero=sum(row[name] != 0 for row in rows))
+        quality[group] = {"n": len(rows), "finishes": sum(row["label"] for row in rows), "scores": scores}
+    return {"schema": 1, "split": split.isoformat(), "until": until.isoformat(), "timezone": timezone,
+            "mode": "available-at", "model": model, "seed": seed,
+            "metric": "frozen track score AUC on linked starts: finish vs skip before 30s heard (position fallback)",
+            "quality": quality, "limitations": list(snapshot.limitations)}
+
+
 def _ranking(profile):
     return [t.key for t in sorted(profile.tracks.values(), key=lambda t: (-t.score, t.key)) if t.score > 0][:20]
 
@@ -220,6 +281,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--until", type=parse_time, required=True, help="UTC ISO timestamp")
+    parser.add_argument("--split", type=parse_time, help="Freeze profiles before this UTC time and evaluate later starts")
     parser.add_argument("--user-id", type=int, required=True)
     parser.add_argument("--model", choices=("v1", "v2", *EXPERIMENTS), required=True)
     parser.add_argument("--seed", type=int, required=True)
@@ -228,6 +290,8 @@ def main(argv=None) -> int:
     parser.add_argument("--mode", choices=("occurred-at", "available-at"), default="available-at")
     parser.add_argument("--exclude-user-id", type=int, action="append", default=[], help="explicit known QA ids")
     args = parser.parse_args(argv)
+    if args.split and (args.mode != "available-at" or args.split >= args.until):
+        parser.error("--split requires available-at and must precede --until")
     database = args.db.resolve()
     output = args.output.resolve()
     if (output in {database, Path(str(database) + "-wal"), Path(str(database) + "-shm"),
@@ -237,8 +301,12 @@ def main(argv=None) -> int:
     with readonly_db(args.db) as connection:
         snapshot = read_snapshot(connection, user_id=args.user_id, until=args.until,
                                  excluded_user_ids=frozenset(args.exclude_user_id))
-    result = evaluate(snapshot, until=args.until, timezone=args.timezone, model=args.model, seed=args.seed,
-                      mode=args.mode)
+    if args.split:
+        result = holdout(snapshot, split=args.split, until=args.until, timezone=args.timezone, model=args.model,
+                         seed=args.seed)
+    else:
+        result = evaluate(snapshot, until=args.until, timezone=args.timezone, model=args.model, seed=args.seed,
+                          mode=args.mode)
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n",
                            encoding="utf-8")
     return 0

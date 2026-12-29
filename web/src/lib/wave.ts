@@ -31,7 +31,7 @@ const LANGUAGE_UNSUPPORTED = 'Сервер не подтвердил выбор 
 const LANGUAGE_EMPTY = 'Не нашлось треков с выбранным языком. Можно выбрать другой язык или снять ограничение.';
 
 export function deficitMessage(deficit: WaveOut['deficit']) {
-  if (deficit === 'mood_candidates_exhausted') return 'Мало треков с подтверждённым настроением. Выберите «Любое настроение» или измените фильтры.';
+  if (deficit === 'mood_candidates_exhausted') return 'Пока мало треков с подтверждённым настроением. Попробуйте изменить фильтры.';
   if (deficit === 'genre_candidates_exhausted') return 'Мало треков выбранного жанра. Измените жанр или снимите ограничение.';
   return LANGUAGE_EMPTY;
 }
@@ -334,9 +334,11 @@ export async function playSearchTrack(track: ListenTrack) {
   }
 }
 
-function retry(s: Session) {
+function retry(s: Session, delay = RETRY_MS) {
   window.clearTimeout(s.retry);
-  s.retry = window.setTimeout(() => { if (session === s) void ask(); }, RETRY_MS);
+  s.retry = window.setTimeout(() => {
+    if (session === s && getListenState().context === s.context) void ask();
+  }, delay);
 }
 
 /** The events since the last call and the refs still ahead go to the Hub; its picks replace them. */
@@ -373,13 +375,18 @@ async function ask() {
     remember(s, w);
     s.bufferRevision = w.buffer_revision;
     s.requestId = undefined;
-    if (w.tracks.length || s.languagePolicy || s.mood || w.deficit) replaceUpcoming(w.tracks.map((track) => listenTrack(track, s.languagePolicy)), s.context);
+    const retainMoodBuffer = !!s.mood && w.pending && !w.tracks.length
+      && !played.some((event) => event.kind === 'dislike');
+    if (!retainMoodBuffer && (w.tracks.length || s.languagePolicy || s.mood || w.deficit)) {
+      replaceUpcoming(w.tracks.map((track) => listenTrack(track, s.languagePolicy)), s.context);
+    }
     const deficit = w.deficit ?? null;
     if (s.deficit !== deficit) {
       s.deficit = deficit;
       emit();
     }
     if (w.tracks.length < 5 && w.pending) retry(s);
+    else if (s.mood && !w.tracks.length && deficit === 'mood_candidates_exhausted') retry(s, 15000);
   } catch (e) {
     if (e instanceof ApiError && (e.status === 404 || e.status === 409)) {
       if (e.status === 409) toast('Сессия волны обновилась в другом окне. Запустите волну снова.', 'error');

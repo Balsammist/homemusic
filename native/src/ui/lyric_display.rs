@@ -764,7 +764,11 @@ impl NowLyrics {
                 }
                 let store = metadata_disk::Store::new(&api);
                 let key = metadata_disk::track_key(&track, "lyrics");
-                let cached = details::custom_lyrics(&track).or_else(|| details::saved_lyrics(&track)).or_else(|| store.as_ref().and_then(|store| store.read(&key)));
+                let preferred = details::preferred_lyrics_provider(&track);
+                let cached = preferred.is_none().then(|| {
+                    details::custom_lyrics(&track).or_else(|| details::saved_lyrics(&track))
+                        .or_else(|| store.as_ref().and_then(|store| store.read(&key)))
+                }).flatten();
                 let publish = move |found: &super::lyric_sources::Match, track: &Track, tx: &async_channel::Sender<Event>| {
                     let mut found = found.clone();
                     found.lyrics = details::sanitize_lyrics(found.lyrics, track);
@@ -783,7 +787,7 @@ impl NowLyrics {
                     });
                     if let Ok(found) = result {
                         if !published { publish(&found, &track, &tx); }
-                        if found.source.is_some() && let Some(store) = store {
+                        if preferred.is_none() && found.source.is_some() && let Some(store) = store {
                             store.write(&key, &found);
                         }
                     } else if !published {
@@ -806,8 +810,14 @@ impl NowLyrics {
                 _ => Vec::new(),
             };
             self.document.replace(found.map(Rc::new));
+            self.visible_line.set(None);
             self.update(position);
         }
+    }
+
+    pub(super) fn show_selected(&self, found: Option<super::lyric_sources::Match>, position: f64) {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        self.loaded(generation, found, position);
     }
 
     /// Playback state gates the instrumental-gap animation. Call alongside timeline updates.

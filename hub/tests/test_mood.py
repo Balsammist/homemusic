@@ -83,6 +83,9 @@ async def test_published_mood(env, monkeypatch, mood):
     async with session_scope() as s:
         items = (await s.scalars(select(MixItem).order_by(MixItem.position))).all()
     refs = [item.ref for item in items]
+    from app.mixes.moods import saved_candidates
+
+    assert [track.ref for track in await saved_candidates(p.user_id, mood)] == refs
     print("mix", mood, refs)
     for item in items:
         evidence = item.features_json["mood_evidence"]
@@ -164,6 +167,22 @@ async def test_audio_cache_is_local_versioned_and_bounded(env, monkeypatch):
     assert await mood_audio.enrich() == 0
 
 
+async def test_joint_library_keeps_rare_moods_beyond_a_full_direction(env):
+    from app.mixes import moods
+    from app.models import Track
+
+    async with session_scope() as s:
+        # The oldest match belongs to two scarce directions. Newer ones fill the other two.
+        for i in range(302):
+            s.add(Track(uid=str(i), nd_song_id=str(i), title=str(i), artist=f"Band {i}", path=f"{i}.wav",
+                        acquired_at=NOW, duration_s=180, fingerprint=str(i),
+                        genre="Calm; Sad" if i == 0 else "Energetic; Happy"))
+    joint = [t.ref for t in await moods.library_candidates()]
+    assert joint == [f"nd:{i}" for i in range(301, 1, -1)] + ["nd:0"]
+    assert len(await moods.library_candidates("happy")) == 300
+    assert [t.ref for t in await moods.library_candidates("calm_sad")] == ["nd:0"]
+
+
 async def test_mood_evidence_follows_the_playable_edition(env):
     from app.mixes import moods
     from app.models import Track
@@ -204,3 +223,84 @@ def test_audio_requires_three_non_silent_consistent_windows(tmp_path, monkeypatc
         stream = iter(windows)
         monkeypatch.setattr(mood_audio.subprocess, "run", lambda *a, stream=stream, **kw: SimpleNamespace(stdout=next(stream)))
         assert mood_audio.measure(tmp_path, path.name, 180).get("energy") == expected
+
+
+@pytest.mark.parametrize("mood", ["sad", "calm", "happy", "energetic"])
+async def test_wave_mood_replenishes_after_initial_pool_without_repeats(env, monkeypatch, mood):
+    from app.mixes import moods
+    from app.services import svc
+
+    eligible = [tr(i) for i in range(8000, 8030)]
+    opposite = tr(8040)
+    fake_sources(monkeypatch, eligible[:5])
+
+    async def saved(account_id, requested):
+        assert account_id == env["admin"] and requested == mood
+        return eligible[5:10]
+
+    async def playlist(theme):
+        assert theme == genres.MOOD_PLAYLISTS[mood]
+        return [*eligible[:5], *eligible[10:], opposite]
+
+    async def evidence(refs):
+        return {t.ref: {mood} for t in eligible if t.ref in refs}
+
+    monkeypatch.setattr(moods, "saved_candidates", saved)
+    monkeypatch.setattr(svc.deezer, "playlist_candidates", playlist, raising=False)
+    monkeypatch.setattr(genres, "evidence", evidence)
+    c = env["client"]
+    initial = await c.post("/api/wave/start", json={
+        "seed": {"ref": "dz:100"}, "seed_as_anchor": True, "mood": mood,
+    })
+    assert initial.status_code == 200, initial.text
+    batch = initial.json()
+    sid = batch["session_id"]
+    refs = [t["ref"] for t in batch["tracks"]]
+    assert batch["mood"] == mood and len(refs) == 5
+    await wave.settle(sid)
+    await wave.reset()  # Refills and the offered queue survive a process restart.
+    for _ in range(5):
+        response = await c.post(f"/api/wave/{sid}/next", json={"append": True, "queued": refs})
+        assert response.status_code == 200, response.text
+        batch = response.json()
+        assert batch["mood"] == mood and len(batch["tracks"]) == 5
+        refs.extend(t["ref"] for t in batch["tracks"])
+    assert len(refs) == len(set(refs)) == 30
+    assert set(refs) == {t.ref for t in eligible}
+
+
+@pytest.mark.parametrize("mood", ["sad", "calm", "happy", "energetic"])
+async def test_mood_wave_rotates_confirmed_tracks_only_after_exhausting_fresh_pool(env, monkeypatch, mood):
+    from tests.test_wave import ev
+
+    tracks = [tr(i) for i in range(8110, 8116)]
+    fake_sources(monkeypatch, [*tracks, tr(8199)])
+    monkeypatch.setattr(wave, "_refill", lambda *args: None)
+
+    async def evidence(refs):
+        return {t.ref: {mood} for t in tracks if t.ref in refs}
+
+    monkeypatch.setattr(genres, "evidence", evidence)
+    c = env["client"]
+    options = {"seed": {"ref": "dz:100"}, "seed_as_anchor": True, "mood": mood}
+    start = (await c.post("/api/wave/start", json=options)).json()
+    sid = start["session_id"]
+    upcoming = [t["ref"] for t in start["tracks"]]
+    played = []
+    for index in range(25):
+        assert upcoming, index
+        ref = upcoming.pop(0)
+        assert ref not in played[-wave.MOOD_ROTATION_GAP:]
+        played.append(ref)
+        response = await c.post(f"/api/wave/{sid}/next", json={
+            "append": True, "queued": upcoming, "played": [ev("start", ref)],
+        })
+        assert response.status_code == 200, response.text
+        batch = response.json()
+        assert batch["mood"] == mood
+        upcoming += [t["ref"] for t in batch["tracks"]]
+        assert len(upcoming) == len(set(upcoming))
+    assert set(played[:6]) == set(played) == {t.ref for t in tracks}
+    await wave.reset()
+    state = wave.State(mood=mood, tuning=wave.WaveTuning(repeat_days=10))
+    assert not wave._mood_rotation(wave.Runtime(env["admin"], "normal", state), set())

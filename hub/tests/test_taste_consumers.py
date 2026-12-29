@@ -97,6 +97,20 @@ def test_facet_seeds_are_daily_deterministic_cover_minority_and_limit_artists():
     assert [t.key for t in selected] != [t.key for t in p.seeds(8)]
 
 
+def test_seed_priority_is_stable_when_one_track_enters_or_leaves_the_pool():
+    tracks = [seed_track(i) for i in range(40)]
+    p = vp(*tracks)
+    before = [t.key for t in p.seeds(9)]
+    # Remove an unselected key early in sort order, then remove the leader.
+    other = next(t for t in sorted(tracks, key=lambda t: t.key) if t.key not in before)
+    other.score = .99
+    assert [t.key for t in p.seeds(8)] == before[:8]
+    p.explicit_negative_keys.add(before[0])
+    assert [t.key for t in p.seeds(8)] == before[1:]
+    other.score = 1
+    assert [t.key for t in p.seeds(8)] == before[1:]
+
+
 def test_fallback_is_blocked_by_recent_positive_even_below_score_or_missing_names():
     weak = seed_track(1, score=.2)
     weak.artist = weak.title = ""

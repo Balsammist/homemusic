@@ -899,11 +899,11 @@ def check_wave_redesign(fourth, display, fixture, captures, checks, report, stri
 
     wave_control('wave-presets')
     fourth.until(lambda s: fourth.rpc(probe_widget='wave-preset-discover')['widget_rect'])
-    for duplicate in ('calm', 'energetic', 'instrumental'):
+    for duplicate in ('sad', 'calm', 'happy', 'energetic', 'instrumental'):
         assert not fourth.rpc(probe_widget=f'wave-preset-{duplicate}')['widget_rect']
     wave_capture('redesign-wave-hd')
     fixture.wave_strict_pending = True
-    wave_control('wave-mood-1')
+    wave_control('wave-mood-calm')
     fourth.until(lambda s: s['wave_tuning_pending'] and s['wave_options_selected'].get('mood') == 'calm')
     empty = fourth.until(lambda s: not s['wave_tuning_pending'])
     assert empty['canonical_ref'] == strict['canonical_ref'] and empty['queue_refs'][1] == manual, empty
@@ -916,8 +916,8 @@ def check_wave_redesign(fourth, display, fixture, captures, checks, report, stri
     fourth.rpc('seek', position=24.)
     fourth.until(lambda s: 24 <= s['position'] < 26 and s['timeline_display']['seek'] >= 24)
     fixture.delays['/api/wave/start'] = .6
-    wave_control('wave-mood-1')
-    wave_control('wave-mood-2')
+    wave_control('wave-mood-calm')
+    wave_control('wave-mood-energetic')
     wave_control('wave-preset-discover', 'Return')
     preset_wave = fourth.until(lambda s: not s['wave_tuning_pending'] and s['wave_id'] != recovered['wave_id'])
     fixture.delays.pop('/api/wave/start', None)
@@ -1712,8 +1712,21 @@ def run(output):
             assert first.socket.stat().st_ino != second.socket.stat().st_ino
             checks.append('two_instances_have_independent_ipc_and_queue')
             second.resize(1920,1080)
+            second.rpc('fixture_focus', widget='catalog-search')
             second.rpc('search',query='all')
+            second.until(lambda s: any(r['path']=='/api/search' and r['query'].get('q')==['all']
+                                       and 'local_only' not in r['query'] for r in requests))
+            second.until(lambda s: second.rpc(probe_widget='search-suggestions')['widget_rect'])
+            state = second.rpc()
+            assert state['page'] == 'home'
+            down = 'Down' if isinstance(display, NativeDisplay) else 'ArrowDown'
+            display.pointer(state, [2, 2, 4, 4], 0, key_only=down)
+            display.pointer(state, [2, 2, 4, 4], 0, key_only='Escape')
+            second.until(lambda s: not second.rpc(probe_widget='search-suggestions')['widget_rect'])
+            assert second.rpc()['page'] == 'home'
+            display.pointer(state, [2, 2, 4, 4], 0, key_only='Return')
             second.until(lambda s:s['page']=='search:all' and s['items']==8 and s['status']=='')
+            checks.append('keyboard_search_suggestions_dismiss_and_submit')
             second.until(lambda s:any(r['path']=='/fixture/cover.png' and r['query'].get('id')==['9000'] for r in requests))
             assert second.rpc()['search_sections']
             captures.append(second.screenshot('full-hd-sectioned-search'))

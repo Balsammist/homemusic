@@ -25,6 +25,17 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
   const [q, setQ] = useState(initialQuery);
   const [tab, setTab] = useState<SearchTab>(initialTab);
   const dq = useDebounced(q.trim(), 400);
+  const catalogQ = useDebounced(q.trim(), 210);
+  const localQ = useDebounced(q.trim(), 40);
+  const [focused, setFocused] = useState(false);
+  const suggest = focused && tab === 'catalog' && localQ.length >= 2 && localQ === q.trim();
+  const local = useAsync((s) => api.searchLocal(localQ, s).then((out) => ({ q: localQ, out })), [localQ], suggest);
+  const hints = suggest && local.data?.q === localQ ? local.data.out : undefined;
+  const completions = [...new Set([
+    ...(hints?.suggestions ?? []),
+    ...(hints?.collections ?? []).map((collection) => collection.title),
+    ...(hints?.library ?? []).map((t) => t.artist + ' ' + t.title),
+  ])].filter((v) => v.toLowerCase() !== localQ.toLowerCase()).slice(0, 4);
   const inputRef = useRef<HTMLInputElement>(null);
   const [historyError, setHistoryError] = useState<string>();
 
@@ -60,30 +71,54 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
     <div>
       <header className="pt-safe sticky top-0 z-20 bg-bg/95 px-4 pb-3 backdrop-blur">
         <h1 className="pb-3 pt-4 text-2xl font-bold">Поиск</h1>
-        <div className="relative">
-          <Icon name="search" size={20} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-dim" />
-          <input
-            ref={inputRef}
-            type="search"
-            maxLength={512}
-            enterKeyHint="search"
-            className="input h-12 rounded-full pl-11 pr-11"
-            placeholder="Исполнитель, альбом или трек"
-            aria-label="Поиск"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-          />
-          {q && (
-            <IconButton
-              icon="x"
-              label="Очистить"
-              className="absolute right-0.5 top-1/2 -translate-y-1/2 text-muted"
-              onClick={() => {
-                setQ('');
-                inputRef.current?.focus();
+        <div className="relative" onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) setFocused(false);
+        }}>
+          <div className="relative">
+            <Icon name="search" size={20} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-dim" />
+            <input
+              ref={inputRef}
+              type="search"
+              maxLength={512}
+              enterKeyHint="search"
+              className="input h-14 rounded-full pl-11 pr-11"
+              placeholder="Исполнитель, альбом или трек"
+              aria-label="Поиск"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              onFocus={() => setFocused(true)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === 'Escape' && completions.length) {
+                  e.preventDefault();
+                  setFocused(false);
+                }
+                if (e.key === 'Enter') e.currentTarget.blur();
               }}
+              onInput={() => setFocused(true)}
             />
+            {q && (
+              <IconButton
+                icon="x"
+                label="Очистить"
+                className="absolute right-0.5 top-1/2 -translate-y-1/2 text-muted"
+                onClick={() => {
+                  setQ('');
+                  inputRef.current?.focus();
+                }}
+              />
+            )}
+          </div>
+          {completions.length > 0 && (
+            <div className="no-scrollbar mt-2 flex gap-2 overflow-x-auto" aria-label="Подсказки" role="group" aria-live="polite">
+              {completions.map((name) => (
+                <button type="button" key={name}
+                  className="min-h-11 max-w-full shrink-0 truncate rounded-full bg-accent/10 px-4 text-sm text-accent hover:bg-accent/20"
+                  onClick={() => { setQ(name); setFocused(false); }}>
+                  {name}
+                </button>
+              ))}
+            </div>
           )}
         </div>
         <div className="mt-3">
@@ -102,14 +137,14 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
 
       {historyError && <div className="px-4 pb-3"><Notice>{historyError}</Notice></div>}
 
-      {!dq ? (
+      {!(tab === 'catalog' ? catalogQ : dq) ? (
         <>
           <MixCard />
           <WaveCard />
           <RecentSearches onPick={setQ} />
         </>
       ) : tab === 'catalog' ? (
-        <CatalogResults q={dq} />
+        <CatalogResults q={catalogQ} />
       ) : tab === 'files' ? (
         <ProviderResults q={dq} />
       ) : (
@@ -277,16 +312,39 @@ function useMoreTracks(q: string, first: SearchOut | undefined) {
 
 function CatalogResults({ q }: { q: string }) {
   const res = useAsync((s) => api.search(q, s).then((out) => ({ q, out })), [q]);
-  const fresh = res.data?.q === q ? res.data.out : peekCache<SearchOut>(withQuery('/api/search', { q }));
-  // while a new search loads, the results of the previous one stay on screen
-  const [dataQ, data] = fresh ? [q, fresh] : res.data ? [res.data.q, res.data.out] : [q, undefined];
-  const more = useMoreTracks(dataQ, data);
+  const data = res.data?.q === q ? res.data.out : peekCache<SearchOut>(withQuery('/api/search', { q }));
+  const more = useMoreTracks(q, data);
   const artistsRow = useRememberScrollX(`search:${q}:artists`);
   const albumsRow = useRememberScrollX(`search:${q}:albums`);
   if (res.loading && !data) return <SkeletonRows n={8} />;
   if (res.error) return <ErrorState text={res.error} onRetry={() => res.reload()} />;
   if (!data) return null;
-  const empty = !data.library.length && !data.artists.length && !data.albums.length && !data.tracks.length;
+  const owned = new Set(data.tracks.map((t) => t.library_track_id));
+  const library = data.library.filter((t) => !owned.has(t.id));
+  const order = data.track_order?.length ? data.track_order : data.tracks.map((t) => t.ref);
+  const top = data.best_artist === false ? order.filter((ref) =>
+    data.tracks.some((t) => t.ref === ref) || library.some((t) => t.nd_song_id && ref === 'nd:' + t.nd_song_id),
+  ).slice(0, 3) : [];
+  const lead = data.tracks.filter((t) => top.includes(t.ref)).length;
+  const otherLocal = library.filter((t) => !top.includes('nd:' + t.nd_song_id));
+  const localRow = (t: LibTrackOut) => (
+    <LibraryTrackRow key={'local-' + t.id} t={t} onPlay={t.nd_song_id ? () => void playSearchTrack({
+      ref: 'nd:' + t.nd_song_id, nd_song_id: t.nd_song_id, title: t.title, artist: t.artist,
+      album: t.album ?? undefined, duration_s: t.duration_s,
+    }) : undefined} />
+  );
+  const trackRow = (t: TrackOut, i: number) => (
+    <div key={t.ref}>
+      {i === more.trigger && <div ref={more.sentinel} aria-hidden />}
+      <TrackRow track={t} showAlbum fromSearch />
+    </div>
+  );
+  const collections = data.collections ?? [];
+  const topTrack = data.tracks.find((t) => t.ref === top[0]);
+  const topLocal = library.find((t) => top[0] === 'nd:' + t.nd_song_id);
+  const topArtist = data.best_artist ? data.artists[0] : undefined;
+  const hero = topTrack ?? topLocal;
+  const empty = !data.library.length && !data.artists.length && !data.albums.length && !data.tracks.length && !collections.length;
   return (
     <div className="pb-4">
       {data.errors.length > 0 && (
@@ -296,26 +354,82 @@ function CatalogResults({ q }: { q: string }) {
       )}
       {empty && <Empty icon="search" title="Ничего не найдено" text="Попробуйте другое написание или поищите среди файлов в источниках." />}
 
-      {data.library.length > 0 && (
-        <section aria-label="В библиотеке">
-          <SectionTitle>В библиотеке</SectionTitle>
-          {data.library.slice(0, 5).map((t) => (
-            <LibraryTrackRow key={t.id} t={t} onPlay={t.nd_song_id ? () => void playSearchTrack({
-              ref: `nd:${t.nd_song_id}`, nd_song_id: t.nd_song_id, title: t.title, artist: t.artist,
-              album: t.album ?? undefined, duration_s: t.duration_s,
-            }) : undefined} />
-          ))}
+      {(hero || topArtist || top.length > 0) && (
+        <div className="grid gap-3 px-2 md:grid-cols-[minmax(215px,1fr)_minmax(0,2fr)]">
+          {(hero || topArtist) && (
+            <section aria-label="Лучший результат" className="min-w-0">
+              <SectionTitle>Лучший результат</SectionTitle>
+              <div className="rounded-3xl bg-fg/5 p-4">
+                {topArtist ? <ArtistBubble artist={topArtist} /> : hero && (
+                  <button type="button" className="block w-full text-left" onClick={() => {
+                    if (topTrack) void playSearchTrack({
+                      ref: topTrack.ref, title: topTrack.title, artist: topTrack.artist, album: topTrack.album_title ?? undefined,
+                      duration_s: topTrack.duration_s, nd_song_id: topTrack.nd_song_id,
+                    });
+                    else if (topLocal?.nd_song_id) void playSearchTrack({
+                      ref: 'nd:' + topLocal.nd_song_id, title: topLocal.title, artist: topLocal.artist,
+                      album: topLocal.album ?? undefined, nd_song_id: topLocal.nd_song_id, duration_s: topLocal.duration_s,
+                    });
+                  }}>
+                    {topTrack?.cover_small_url && <img src={topTrack.cover_small_url} alt="" className="mb-3 size-24 rounded-2xl object-cover" />}
+                    <span className="block truncate text-xl font-semibold">{hero.title}</span>
+                    <span className="block truncate text-sm text-muted">Трек · {hero.artist}</span>
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+          {top.length > 0 && (
+            <section aria-label="Лучшие совпадения" className="min-w-0">
+              <SectionTitle>Треки</SectionTitle>
+              <div className="rounded-3xl bg-fg/5">
+                {top.map((ref) => {
+                  const index = more.tracks.findIndex((t) => t.ref === ref);
+                  if (index >= 0) return trackRow(more.tracks[index], index);
+                  const item = library.find((t) => ref === 'nd:' + t.nd_song_id);
+                  return item && localRow(item);
+                })}
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+
+      {collections.length > 0 && (
+        <section aria-label="Плейлисты и миксы">
+          <SectionTitle>Плейлисты и миксы</SectionTitle>
+          <div className="no-scrollbar flex gap-3 overflow-x-auto px-4">
+            {collections.map((item) => (
+              <Link key={item.kind + ':' + item.id} to={`/${item.kind}/${encodeURIComponent(item.id)}`}
+                className="w-36 shrink-0 rounded-2xl p-2 hover:bg-fg/5">
+                {item.cover_url
+                  ? <img src={item.cover_url} alt="" className="mb-2 aspect-square w-full rounded-xl object-cover" />
+                  : <span className="mb-2 flex aspect-square items-center justify-center rounded-xl bg-accent/10 text-accent">
+                    <Icon name="playlist" size={32} />
+                  </span>}
+                <span className="block truncate text-sm font-semibold">{item.title}</span>
+                <span className="text-xs text-muted">{item.kind === 'mix' ? 'Микс' : 'Плейлист'}</span>
+              </Link>
+            ))}
+          </div>
         </section>
       )}
 
-      {data.artists.length > 0 && (
+      {data.artists.length > (topArtist ? 1 : 0) && (
         <section aria-label="Исполнители">
           <SectionTitle>Исполнители</SectionTitle>
           <div ref={artistsRow} className="no-scrollbar flex gap-3 overflow-x-auto px-4 pb-1">
-            {data.artists.map((a) => (
+            {data.artists.filter((a) => a.ref !== topArtist?.ref).map((a) => (
               <ArtistBubble key={a.ref} artist={a} />
             ))}
           </div>
+        </section>
+      )}
+
+      {otherLocal.length > 0 && (
+        <section aria-label="В библиотеке">
+          <SectionTitle>В библиотеке</SectionTitle>
+          {otherLocal.slice(0, 5).map(localRow)}
         </section>
       )}
 
@@ -332,15 +446,10 @@ function CatalogResults({ q }: { q: string }) {
         </section>
       )}
 
-      {more.tracks.length > 0 && (
+      {(more.tracks.length > lead || more.loading || more.failed) && (
         <section aria-label="Треки">
-          <SectionTitle>Треки</SectionTitle>
-          {more.tracks.map((t, i) => (
-            <div key={t.ref}>
-              {i === more.trigger && <div ref={more.sentinel} aria-hidden />}
-              <TrackRow track={t} showAlbum fromSearch />
-            </div>
-          ))}
+          {more.tracks.length > lead && <SectionTitle>Треки</SectionTitle>}
+          {more.tracks.slice(lead).map((t, i) => trackRow(t, i + lead))}
           {more.loading && (
             <div className="flex justify-center py-4 text-muted" role="status" aria-label="Загружаю ещё">
               <Spinner size={20} />

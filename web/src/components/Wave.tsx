@@ -127,7 +127,8 @@ export function WavePresetControls({ language, disabled, exhausted, origin }: {
               const next = presets.find((p) => p.id === e.target.value);
               setSelectedId(e.target.value);
               setName(next?.name ?? '');
-              setMood(next?.options.mood ?? null);
+              const savedMood = next?.options.mood;
+              setMood(savedMood === 'calm_sad' ? 'sad' : savedMood ?? null);
               setAnchor(false);
               setValues(next?.options.tuning ?? {});
               setGenres(next?.options.tuning?.genres?.join(', ') ?? '');
@@ -180,9 +181,9 @@ export function WavePresetControls({ language, disabled, exhausted, origin }: {
             value={name} onChange={(e) => setName(e.target.value)} />
           <select className="input w-auto" aria-label="Настроение" value={mood ?? ''}
             onChange={(e) => setMood((e.target.value || null) as WaveOptions['mood'])}>
-            <option value="">Любое настроение</option><option value="calm">Спокойное</option><option value="energetic">Энергичное</option>
-            <option value="happy">Радостное</option><option value="sad">Меланхоличное</option>
-            <option value="calm_sad">Спокойное и грустное</option>
+            <option value="">Без фильтра по настроению</option>
+            <option value="sad">Грустное</option><option value="calm">Спокойное</option>
+            <option value="happy">Весёлое</option><option value="energetic">Бодрое</option>
           </select>
           <button type="button" disabled={busy} onClick={() => void startWave(null, origin, null, undefined, draft())}>
             Запустить с этими настройками

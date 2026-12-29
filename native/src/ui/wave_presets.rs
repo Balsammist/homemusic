@@ -298,14 +298,18 @@ pub(super) fn open(ui: &Rc<Ui>) {
     let moods = {
         let applied = applied.clone();
         let change = change.clone();
-        fill_chips(&mood_chips, &MOODS.map(|item| item.0), move |index| {
+        let labels = MOODS.iter().skip(1).map(|item| item.0).collect::<Vec<_>>();
+        fill_chips(&mood_chips, &labels, move |index| {
             let mut choice = applied.borrow().clone();
-            choice.options["mood"] = if index == 0 { Value::Null } else { json!(MOODS[index].1) };
+            let mood = MOODS[index + 1].1;
+            choice.options["mood"] = if choice.options["mood"] == mood { Value::Null } else { json!(mood) };
             choice.preset = None;
             change(choice, false);
         })
     };
-    for (index, chip) in moods.iter().enumerate() { chip.set_widget_name(&format!("wave-mood-{index}")); }
+    for (chip, (_, mood)) in moods.iter().zip(MOODS.iter().skip(1)) {
+        chip.set_widget_name(&format!("wave-mood-{mood}"));
+    }
     let languages = {
         let applied = applied.clone();
         let change = change.clone();
@@ -354,7 +358,7 @@ pub(super) fn open(ui: &Rc<Ui>) {
             advanced.set_draft(&previous, &choice, reset_draft.replace(false));
             highlight(&characters, choice.character());
             custom.set_visible(choice.character().is_none());
-            highlight(&moods, Some(MOODS.iter().position(|(_, key)| choice.options["mood"] == *key).unwrap_or(0)));
+            highlight(&moods, MOODS.iter().skip(1).position(|(_, key)| choice.options["mood"] == *key));
             highlight(&languages, choice.language());
             for (chip, id) in builtins.borrow().iter() {
                 let active = choice.preset.as_ref().is_some_and(|preset| preset["id"] == id.as_str())
@@ -372,7 +376,7 @@ pub(super) fn open(ui: &Rc<Ui>) {
             while let Some(child) = preset_chips.first_child() { preset_chips.remove(&child); }
             let rows: Vec<_> = list.as_array().into_iter().flatten().filter(|row| {
                 row["builtin"] != true
-                    || !matches!(row["id"].as_str(), Some("calm" | "energetic" | "russian" | "english" | "instrumental"))
+                    || !matches!(row["id"].as_str(), Some("sad" | "calm" | "happy" | "energetic" | "russian" | "english" | "instrumental"))
             }).cloned().collect();
             let labels: Vec<_> = rows.iter().map(|row| row["name"].as_str().unwrap_or("Пресет")).collect();
             let picked = rows.clone();

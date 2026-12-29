@@ -54,6 +54,8 @@ impl Ui {
         let seek_track = track.reference.clone();
         let lyrics_track = seek_track.clone();
         let reload_track = track.reference.clone();
+        let show_ui = seek_ui.clone();
+        let show_track = track.reference.clone();
         let audio_ui = Rc::downgrade(self);
         let audio_track = track.clone();
         let reader = details::TrackReader {
@@ -68,6 +70,13 @@ impl Ui {
                 }
             }),
             initial_tab: tab.into(),
+            show_lyrics: Rc::new(move |found| {
+                if let Some(ui) = show_ui.upgrade()
+                    && ui.current.borrow().as_ref().is_some_and(|t| t.reference == show_track)
+                {
+                    ui.now_lyrics.show_selected(found, ui.player.position().unwrap_or(0.));
+                }
+            }),
             reload_lyrics: Rc::new(move || {
                 if let Some(ui) = reload_ui.upgrade()
                     && let Some(track) = ui.current.borrow().as_ref().filter(|t| t.reference == reload_track)
@@ -310,10 +319,11 @@ impl Ui {
                 }
             }
             Ok(v) => {
+                let previous = if v["mood"].is_string() { self.index.get().saturating_sub(3) } else { 0 };
                 let fresh: Vec<_> = api::tracks(&v["tracks"])
                     .into_iter()
                     .filter(|t| {
-                        !self.queue.borrow().iter()
+                        !self.queue.borrow().iter().skip(previous)
                             .any(|q| q.reference == t.reference)
                     })
                     .collect();
@@ -328,7 +338,7 @@ impl Ui {
                     }
                     self.refill_after.set(Instant::now() + Duration::from_secs(15));
                     let message = if v["deficit"] == "mood_candidates_exhausted" {
-                        "Треки с выбранным настроением закончились. Для расширения выберите «Любое»."
+                        "Пока не нашли продолжение с выбранным настроением"
                     } else if v["deficit"] == "genre_candidates_exhausted" {
                         "Не хватает треков выбранного жанра"
                     } else if v["deficit"].as_str() == Some("language_candidates_exhausted") {

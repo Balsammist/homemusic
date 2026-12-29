@@ -25,6 +25,7 @@ mod queue;
 mod recommendation_events;
 mod ripple;
 mod search;
+mod search_dock;
 mod settings;
 mod taste;
 mod timeline;
@@ -202,7 +203,7 @@ struct Ui {
     taste: taste::Picker,
     empty: gtk::Box,
     search: gtk::SearchEntry,
-    search_timer: RefCell<Option<glib::SourceId>>,
+    search_dock: search_dock::Dock,
     search_scope: gtk::DropDown,
     search_kind: gtk::DropDown,
     search_filters: gtk::Box,
@@ -509,7 +510,8 @@ pub fn build(app: &gtk::Application, present: bool) {
     let search = gtk::SearchEntry::new();
     search.set_widget_name("catalog-search");
     search.add_css_class("search");
-    search.set_placeholder_text(Some("Что хотите послушать?"));
+    search.set_placeholder_text(Some("Трек, исполнитель или альбом"));
+    search.update_property(&[gtk::accessible::Property::Label("Поиск музыки")]);
     search.set_hexpand(false);
     search.set_width_request(480);
     let search_group = hbox(8);
@@ -517,6 +519,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     search_group.append(&home);
     search_group.append(&search);
     bar.set_center_widget(Some(&search_group));
+    let search_dock = search_dock::Dock::new(&interactive_root, &search);
     let right_controls = hbox(4);
     bar.set_end_widget(Some(&right_controls));
     let refresh = icon_button("view-refresh-symbolic", "Обновить", "flat");
@@ -688,6 +691,8 @@ pub fn build(app: &gtk::Application, present: bool) {
         });
         search_filters.append(&tab);
     }
+    search_kind.set_visible(search_scope.selected() == 0);
+    search_filters.append(&search_kind);
     search_filters.set_visible(false);
     center.insert_child_after(&search_filters, Some(&page_header));
     let wave_controls = hbox(8);
@@ -1201,7 +1206,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         taste,
         empty,
         search,
-        search_timer: RefCell::new(None),
+        search_dock,
         search_scope: search_scope.clone(),
         search_kind: search_kind.clone(),
         search_filters,
@@ -1528,9 +1533,18 @@ pub fn build(app: &gtk::Application, present: bool) {
             }
         });
     }
+    {
+        let weak = Rc::downgrade(&ui);
+        search_scope.connect_selected_notify(move |_| {
+            if let Some(u) = weak.upgrade() {
+                u.cache.borrow_mut().retain(|(route, _)| !route.starts_with("search:"));
+            }
+        });
+    }
     for filter in [&search_scope, &search_kind] {
         let u = ui.clone();
         filter.connect_selected_notify(move |_| {
+            u.search_kind.set_visible(u.search_scope.selected() == 0);
             let query = u.search.text().trim().to_string();
             if !query.is_empty() && u.page.borrow().starts_with("search") {
                 u.navigate(&format!("search:{query}"), true);
@@ -1712,43 +1726,7 @@ pub fn build(app: &gtk::Application, present: bool) {
             u.navigate(&key, true);
         });
     }
-    {
-        let u = ui.clone();
-        ui.search.connect_changed(move |s| {
-            if let Some(id) = u.search_timer.borrow_mut().take() {
-                id.remove();
-            }
-            let q = s.text().trim().to_string();
-            let weak = Rc::downgrade(&u);
-            let id = glib::timeout_add_local_once(Duration::from_millis(450), move || {
-                if let Some(u) = weak.upgrade() {
-                    u.search_timer.borrow_mut().take();
-                    if q.chars().count() >= 2 {
-                        if !u.page.borrow().starts_with("search:") && u.search.focus_child().is_some() {
-                            u.capture_navigation_source(&u.search);
-                        }
-                        u.navigate(&format!("search:{q}"), false);
-                    }
-                }
-            });
-            *u.search_timer.borrow_mut() = Some(id);
-        });
-    }
-    {
-        let u = ui.clone();
-        ui.search.connect_activate(move |s| {
-            if let Some(id) = u.search_timer.borrow_mut().take() {
-                id.remove();
-            }
-            let q = s.text().trim().to_string();
-            if !q.is_empty() {
-                if !u.page.borrow().starts_with("search:") {
-                    u.capture_navigation_source(s);
-                }
-                u.navigate(&format!("search:{q}"), false);
-            }
-        });
-    }
+    ui.install_search();
     taste::Picker::install(&ui);
     {
         let ui = Rc::downgrade(&ui);
@@ -2393,6 +2371,7 @@ impl Ui {
             self.navigate("home", refresh);
             return;
         }
+        self.search_dock.close();
         self.animate_navigation(key, refresh);
         viewer::close_inline();
         self.artwork_layer.cancel();
@@ -2871,20 +2850,11 @@ impl Ui {
                 }
             }
             Some(Item::Track(track)) => {
-                self.invalidate_continuation();
                 if self.page.borrow().starts_with("search") {
-                    self.wave_tuning.cancel_launch();
-                    self.wave.borrow_mut().take();
-                    self.set_wave_buffer(&Value::Null);
-                    self.set_queue_source(sources::SEARCH_WAVE_SOURCE);
-                    self.queue_context.set("search");
-                    self.user_queue_end.set(0);
-                    self.queue_original.replace(vec![track.clone()]);
-                    self.queue.replace(vec![track.clone()]);
-                    self.play_index(0);
-                    self.continue_from_track(Some(&track), "search");
+                    self.play_search_track(track);
                     return;
                 }
+                self.invalidate_continuation();
                 if self.page.borrow().as_str() == "wave_preview" {
                     self.accept_wave_session(&self.preview_wave.borrow());
                 }
@@ -3359,10 +3329,7 @@ impl Ui {
             self.volume_control.set_width_request(volume_width);
         }
         self.flush_deferred_covers();
-        let width = if self.window.width() < 1000 { 320 } else { 480 };
-        if self.search.width_request() != width {
-            self.search.set_width_request(width);
-        }
+        self.resize_search();
         self.update_panels();
         if let Some(position) = self.restore_position.get() {
             let duration = self.player.number("duration");
@@ -3605,7 +3572,7 @@ impl Ui {
                             }
                         }
                         drop(items);
-                        self.render_items();
+                        self.apply_list_options();
                         self.more_offset.set(v["next_offset"].as_u64());
                         self.more_button
                             .set_visible(self.more_offset.get().is_some());
@@ -3780,6 +3747,7 @@ impl Ui {
                             self.rendered_metadata_page.set(generation);
                         }
                         if (!kind.starts_with("wave") || kind.starts_with("wave_preview:") && v["pending"] != true)
+                            && !(kind.starts_with("search:") && v["errors"][0].is_string())
                             && !matches!(kind.as_str(), "likes" | "downloads" | "download_jobs")
                         {
                             self.remember_page(&kind, &v);
@@ -3979,13 +3947,14 @@ impl Ui {
                                     .set_text(if title.is_empty() { &name } else { &title });
                             }
                             let playlist = kind.starts_with("/api/playlists/");
+                            let mix = kind.starts_with("/api/mixes/");
                             self.subtitle.set_text(&format!(
                                 "{} · {} треков",
-                                if playlist { "Плейлист".into() } else { text(&v, "artist") },
+                                if playlist { "Плейлист".into() } else if mix { "Микс".into() } else { text(&v, "artist") },
                                 items.len()
                             ));
                             let cover = v["cover_url"].as_str().map(str::to_owned).or_else(|| {
-                                if playlist {
+                                if playlist || mix {
                                     items.iter().find_map(|item| match item {
                                         Item::Track(track) if !track.cover().is_empty() => Some(track.cover()),
                                         _ => None,
@@ -4021,14 +3990,17 @@ impl Ui {
                                     })
                                     .collect();
                             } else {
-                                let library = api::tracks(&v["library"]);
-                                if self.search_kind.selected() == 4 {
-                                    items.clear();
-                                }
-                                for t in library.into_iter().rev() {
-                                    if !items.iter().any(|i| matches!(i,Item::Track(x) if x.reference == t.reference)) {
-                                        items.insert(0,Item::Track(t));
-                                    }
+                                self.search_dock.best_artist.set(v["best_artist"] == true);
+                                let mut tracks = if self.search_kind.selected() == 4 { vec![] } else {
+                                    items.into_iter().filter_map(|item| match item {
+                                        Item::Track(t) => Some(t), _ => None,
+                                    }).collect()
+                                };
+                                search_dock::merge_library(&mut tracks, &v);
+                                items = tracks.into_iter().map(Item::Track).collect();
+                                if !matches!(self.search_kind.selected(), 0 | 1) {
+                                    self.more_offset.set(None);
+                                    self.more_button.set_visible(false);
                                 }
                             }
                             for (field, route) in [("albums", "album"), ("artists", "artist")] {
@@ -4063,12 +4035,20 @@ impl Ui {
                                     });
                                 }
                             }
+                            items.extend(v["collections"].as_array().into_iter().flatten().filter_map(|c| {
+                                let (path, sub) = search_dock::collection_route(c)?;
+                                Some(Item::Card {
+                                    title: text(c, "title"), sub: sub.into(), path, cover: text(c, "cover_url"),
+                                })
+                            }));
                         }
                         if kind.starts_with("search:") && self.search_scope.selected() == 0 {
                             match self.search_kind.selected() {
                                 1 | 4 => items.retain(|i| matches!(i,Item::Track(_))),
                                 2 => items.retain(|i| matches!(i,Item::Card{path,..} if path.contains("/album/"))),
                                 3 => items.retain(|i| matches!(i,Item::Card{path,..} if path.contains("/artist/"))),
+                                5 => items.retain(|i| matches!(i,Item::Card{path,..}
+                                    if path.starts_with("/api/playlists/") || path.starts_with("/api/mixes/"))),
                                 _ => (),
                             }
                             let errors = v["errors"]

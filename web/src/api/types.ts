@@ -342,6 +342,10 @@ export interface SearchHistoryOut {
 }
 
 export interface SearchOut {
+  suggestions?: string[];
+  track_order?: string[];
+  best_artist?: boolean;
+  collections?: { id: string; title: string; kind: 'playlist' | 'mix'; cover_url?: string | null }[];
   library: LibTrackOut[];
   artists: CatalogArtist[];
   albums: AlbumOut[];

@@ -108,11 +108,18 @@ The old unscoped `hm.recentSearches` localStorage key is not imported into an ac
 
 | Method | Path | Response |
 |---|---|---|
-| GET | `/api/search?q=` | `SearchOut`: library tracks + Deezer (fallback hitmoz) artists/albums (12 each) and the first 25 tracks with ownership; `tracks_next` — offset of the next page of tracks, `null` if there is none (the hitmoz fallback has no pages) |
+| GET | `/api/search?q=&local_only=false` | `SearchOut` includes up to 20 library tracks, `suggestions` (query completions), artists, albums and `collections` (up to 12 each), the first 25 Deezer tracks plus verified matches and ownership. Collections include the account's saved mixes and own Navidrome playlists. With `local_only=true`, the Hub searches its local records and mixes without contacting providers or rebuilding a cold taste profile. |
 | GET | `/api/search/tracks?q=&offset=&limit=25` | `SearchTracksOut` `{tracks, next_offset}` — further tracks of the same search from `offset` (`tracks_next`, then `next_offset`; `null` — the end). Offsets count Deezer's results, so a page may hold fewer tracks than `limit` (repeats are dropped) and may repeat a track of an earlier page: the client drops those by `ref`. `502` if Deezer fails |
 | GET | `/api/search/providers?q=&provider=&group=` | `ProviderSearchOut`: raw downloadable files from hitmoz / hitmos_fm / ytdlp and re-uploads by small channels: `yt_reupload` (plain YouTube without official copies) and `soundcloud` (for a Russian track both are regular sources of downloads and listening, ahead of YouTube Music). `provider` — one source; `group=sources` — only the regular ones, `group=reuploads` — only re-uploads (slower: SoundCloud takes seconds, so the PWA asks for the two groups separately); no `group` — all. A re-upload has `extra.reupload=true`, `extra.channel`, `extra.original_title` (its own title; `artist`/`title` are parsed from it, either order of "Artist - Title"), `extra.uncensored` — the uploader's word: `true` for "(без цензуры)"/"(правильная версия)", `false` for "(без мата)"/clean, absent otherwise. The Hub remembers every file it returns (30 days): it can be listened to (`/api/listen*`) and downloaded (`track_refs`) by its ref `file:<provider>:<provider_id>` |
 | GET | `/api/catalog/artist/{ref}` | `ArtistPageOut` — `ref` like `dz:4505880` or `hm:123`; albums/singles/compilations sorted newest first |
 | GET | `/api/catalog/album/{ref}` | `AlbumOut` with `tracks: TrackOut[]` (`owned`, `nd_song_id`, `downloading`, `star_pending`) |
+
+Full search ranks the first page by text match, then by popularity and the account's local listening and ratings.
+`collections[]` includes `id`, `title`, `kind` and optional `cover_url`. Open `mix` with `/api/mixes/{id}` and
+`playlist` with `/api/playlists/{id}`.
+`track_order` contains the combined ordering of catalog refs and playable `nd:<song_id>` library refs.
+`best_artist` indicates whether to lead with an artist. `tracks_next` is the original provider offset or
+`null` at the end. Extra matches do not advance it. Keep deduplicating further pages by ref.
 
 `AlbumOut.owned_status`: `full` / `partial` / `none` (badge «в библиотеке» / «частично» / «нет»).
 `TrackOut.explicit` → badge `E`. `TrackOut.cover_small_url` — the cover for lists (Deezer `cover_medium`, 250 px, ~10× fewer bytes than `cover_url`, the 1000 px `cover_xl`); null when the source has only one size, then `cover_url` is used. Same for `CatalogAlbum` (`cover_small_url`) and `CatalogArtist` (`picture_small_url`), the PWA shows `cover_url` only on the screen of the track or album itself. `TrackOut.downloading` — a download of the track is under way (not counting ones
@@ -347,12 +354,14 @@ when the queue item's catalog reference is different. Queue item identity and ev
 
 `wave_composition_v1` adds explicit soft language preference and two optional fields to the start body.
 `seed_as_anchor: true` requires a track seed and uses it to select similar tracks while omitting it from
-the queue. The anchor can have a different language than the strict policy. `mood` accepts `calm`, `energetic`, `happy`, `sad` or
-`calm_sad` (both low energy and melancholic tone). An explicit mood requires recording evidence
-for each selected axis before ranking. Use `wave_playback_ref` for playback. A short or empty
-batch with `pending: false` reports `mood_candidates_exhausted`. Offer the user a new start
-without `mood` to broaden the selection. Never relax the other filters automatically.
-The response echoes `mood`, and both settings persist for subsequent batches.
+the queue. The anchor can have a different language than the strict policy. The four client moods are
+`sad`, `calm`, `happy` and `energetic`. Hub accepts legacy `calm_sad` sessions and inputs for older clients.
+The wave requires recording evidence for each selected mood. Use `wave_playback_ref` for playback.
+The Hub replenishes the buffer with matching library and catalog recordings as the session progresses.
+When fresh matches run out, sessions using the default repeat setting or zero repeat days may reuse
+previously played matches. Rotation skips the last four played recordings and still applies mood, genre,
+language and dislike filters. A short batch with `pending: false` reports `mood_candidates_exhausted`.
+Retry when new sources become available. The response echoes `mood` for all following batches.
 
 ### Wave presets and buffer revisions
 

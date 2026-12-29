@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.mixes.evaluate import auc, bootstrap_days, evaluate, main, outcomes, read_snapshot, readonly_db
+from app.mixes.evaluate import auc, bootstrap_days, evaluate, holdout, main, outcomes, read_snapshot, readonly_db
 from app.mixes.taste_math import calculate_baseline, calculate_profile
 from app.mixes.taste_snapshot import TasteEvent, TasteSnapshot
 
@@ -83,6 +83,53 @@ def test_pre_outcome_prediction_never_sees_own_label_future_likes_or_metadata():
     assert [r["event_id"] for r in result] == ["good", "bad"]
     assert result[1]["score"] == 0
     assert auc([r["label"] for r in result], [r["score"] for r in result]) == 1
+
+
+def test_holdout_freezes_available_signals_and_compares_the_same_starts():
+    before = NOW - timedelta(days=1)
+    later = NOW + timedelta(minutes=5)
+    rows = (
+        ev("liked", "like", at=before),
+        ev("delayed", "like", "dz:2", before, received_at=NOW),
+        ev("boundary", "finish", "dz:2", NOW),
+        ev("start1", "start", context="wave:one", playback_id="first"),
+        ev("good", at=later, playback_id="first"),
+        ev("retry", at=later, playback_id="first"),
+        ev("future", "like", "dz:2", later),
+        ev("start2", "start", "dz:2", later, context="mix:two", playback_id="second"),
+        ev("bad", "skip", "dz:2", later + timedelta(seconds=2), playback_id="second",
+           position_s=120, listened_ms=2000),
+    )
+    report = holdout(TasteSnapshot(1, rows), split=NOW, until=later + timedelta(days=1),
+                     timezone="UTC", model="continuous", seed=42)
+    group = report["quality"]["recommended"]
+    assert (group["n"], group["finishes"]) == (2, 1)
+    assert group["scores"]["v2"]["auc"] == group["scores"]["continuous"]["auc"] == 1
+    assert group["scores"]["v2"]["nonzero"] == 1
+    assert group["scores"]["v2_listens"]["auc"] == .5
+    assert group["scores"]["v2_listens"]["nonzero"] == 0
+
+
+def test_holdout_separates_context_and_excludes_unlinked_or_ineligible_outcomes():
+    later = NOW + timedelta(minutes=2)
+    rows = (
+        ev("old", "start", at=NOW - timedelta(seconds=1), playback_id="old"),
+        ev("crosses", at=later, playback_id="old"),
+        ev("manual", "start", context="album:one", playback_id="manual"),
+        ev("finished", at=later, playback_id="manual"),
+        ev("unknown", "start", playback_id="other"),
+        ev("skip", "skip", at=later, playback_id="other", position_s=1),
+        ev("orphan", at=later, playback_id="missing"),
+        ev("start", "start", playback_id="late"),
+        ev("late", "skip", at=later, playback_id="late", position_s=1, listened_ms=30000),
+        ev("wrong", "start", playback_id="conflict"),
+        ev("conflict", ref="dz:2", at=later, playback_id="conflict"),
+    )
+    groups = holdout(TasteSnapshot(1, rows), split=NOW, until=later, timezone="UTC", model="v2", seed=42)["quality"]
+    assert groups["manual"]["n"] == groups["manual"]["finishes"] == 1
+    assert groups["unknown"]["n"] == 1 and not groups["unknown"]["finishes"]
+    assert groups["recommended"]["n"] == 0
+    assert groups["manual"]["scores"]["v2"]["auc"] is None
 
 
 @pytest.mark.parametrize("labels,scores,expected", [

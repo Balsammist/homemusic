@@ -14,15 +14,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import listen
 from app.api.library import track_out
-from app.api.schemas import ProviderSearchOut, SearchHistoryIn, SearchHistoryOut, SearchOut, SearchTracksOut
+from app.api.mixes import personal_rows, personal_title
+from app.api.playlists import list_playlists
+from app.api.schemas import (
+    ProviderSearchOut,
+    SearchCollectionOut,
+    SearchHistoryIn,
+    SearchHistoryOut,
+    SearchOut,
+    SearchTracksOut,
+)
 from app.auth import current_user
-from app.catalog.models import CatalogTrack, SearchResults
+from app.catalog.models import CatalogArtist, CatalogTrack, SearchResults
+from app.catalog.search_rank import Intent, dots, initials, library, match, profile, words
 from app.config import get_settings
 from app.db import get_session
 from app.events import bus
 from app.library.owned import annotate_albums, annotate_tracks
 from app.matching.normalize import has_cyrillic, normalize_title
 from app.matching.select import rank_candidates
+from app.mixes import core, personal_store
+from app.mixes.personal import kind as mix_kind
 from app.models import SearchHistory, Track, User, utcnow
 from app.providers.base import Candidate, TrackQuery, file_ref
 from app.services import svc
@@ -103,34 +115,144 @@ async def search_library(s: AsyncSession, q: str, limit: int = 20) -> list[Track
     return out
 
 
+async def _extras(intent: Intent, catalog, primary: list[CatalogTrack], result: SearchResults) -> None:
+    """Collect alternative spellings only when verifiable against the returned credits."""
+    tokens = intent.query.split()
+    if not intent.artist and not intent.morse and len(tokens) > 1:
+        # Unknown initials can be resolved by artist search even on a brand new profile.
+        acronym = next((t for t in (tokens[0], tokens[-1]) if 3 <= len(t) <= 7 and t.isalpha()
+                        and (t.upper() in intent.raw or not set(t) & set("aeiouаеёиоуыэюя"))), None)
+        if not acronym and not any(intent.score(t)[0] >= 60 for t in primary):
+            # Initialisms containing vowels look like regular words in lower case.
+            acronym = next((t for t in (tokens[0], tokens[-1]) if 3 <= len(t) <= 5 and t.isalpha()), None)
+        if acronym:
+            hits = await catalog.search(acronym, kinds=("artist",), limit=6)
+            named = [a for a in hits.artists if initials(a.name) == acronym]
+            intent.resolve(a.name for a in named)
+            result.artists = named
+    if intent.morse:
+        candidates = await catalog.search_playlist_metadata("morse code", descriptive=True)
+        result.tracks = [t for t in candidates if dots(t.artist) and dots(t.title)][:8]
+    elif intent.artist and intent.title and len(intent.title) >= 3:
+        def exact(t):
+            return words(t.artist) == words(intent.artist) and words(t.title) == intent.title
+
+        if not any(exact(t) for t in primary):
+            expanded = f"{intent.artist} {intent.title}"
+            if words(expanded) != intent.query:
+                tracks, _ = await catalog.search_track_page(expanded, 0, TRACK_PAGE)
+                result.tracks = [t for t in tracks if words(t.artist) == words(intent.artist)
+                                 and match(intent.title, words(t.title)) >= 60]
+            if not any(exact(t) for t in result.tracks):
+                credits = await catalog.search_playlist_metadata(expanded)
+                result.tracks.extend([t for t in credits if words(t.artist) == words(intent.artist)
+                                      and match(intent.title, words(t.title)) >= 80][:8])
+
+
+def _catalog_query(q: str) -> str:
+    return dots(q).translate(str.maketrans(".-", "･－")) or q
+
+
+async def _catalog(intent: Intent, out: SearchOut) -> SearchResults:
+    catalog = svc.deezer
+    res = SearchResults()
+    if catalog is None:
+        return res
+    q = _catalog_query(intent.raw)
+    sections, page = await asyncio.gather(
+        asyncio.wait_for(catalog.search(q, kinds=("artist", "album"), limit=ROW_LIMIT), 4),
+        asyncio.wait_for(catalog.search_track_page(q, 0, TRACK_PAGE), 4),
+        return_exceptions=True,
+    )
+    if isinstance(sections, SearchResults):
+        res = sections
+    if isinstance(page, tuple):
+        res.tracks, out.tracks_next = page
+    if isinstance(sections, Exception) or isinstance(page, Exception):
+        out.errors.append("Каталог Deezer недоступен полностью или частично")
+    if not intent.artist:
+        intent.resolve([a.name for a in res.artists] + [t.artist for t in res.tracks])
+    if isinstance(page, tuple) or intent.morse or (intent.artist and intent.title):
+        extra = SearchResults()
+        try:
+            await asyncio.wait_for(_extras(intent, catalog, res.tracks, extra), timeout=3)
+        except Exception as exc:
+            log.debug("Additional search metadata unavailable: %s", type(exc).__name__)
+        # Keep verified matches even if the last fallback exhausted the budget.
+        res.tracks.extend(extra.tracks)
+        for track in extra.tracks:
+            if track.artist_ref and track.artist_ref.startswith("dz:"):
+                extra.artists.append(CatalogArtist(ref=track.artist_ref, source="dz",
+                                                   id=track.artist_ref[3:], name=track.artist))
+        seen = {a.ref for a in res.artists}
+        for artist in extra.artists:
+            if artist.ref not in seen:
+                res.artists.append(artist)
+                seen.add(artist.ref)
+    return res
+
+
 @router.get("", response_model=SearchOut)
-async def search(q: str = Query(min_length=1), user: User = Depends(current_user),
-                 s: AsyncSession = Depends(get_session, scope="function")):
+async def search(q: str = Query(min_length=1, max_length=512), user: User = Depends(current_user),
+                 s: AsyncSession = Depends(get_session, scope="function"), local_only: bool = False):
     q = q.strip()
-    out = SearchOut(library=[track_out(t) for t in await search_library(s, q)])
-    res: SearchResults | None = None
-    if svc.deezer is not None:
+    if not q:
+        return SearchOut()
+    intent = Intent(q, await profile(s, user.id, quick=local_only))
+    local = await library(s, intent, quick=local_only)
+    out = SearchOut(library=[track_out(t) for t in local], suggestions=intent.completions)
+    if local_only:
+        out.collections = await _collections(s, user, intent.query, local_only=True)
+        return out
+    res, out.collections = await asyncio.gather(_catalog(intent, out), _collections(s, user, intent.query))
+    if not (res.artists or res.tracks) and has_cyrillic(q) and svc.hitmoz_catalog is not None:
         try:
-            res, (tracks, out.tracks_next) = await asyncio.gather(
-                svc.deezer.search(q, kinds=("artist", "album"), limit=ROW_LIMIT),
-                svc.deezer.search_track_page(q, 0, TRACK_PAGE),
-            )
-            res.tracks = tracks
-        except Exception as e:
-            log.warning("deezer search failed: %r", e)
-            out.errors.append("Каталог Deezer недоступен")
-    if (res is None or not (res.artists or res.tracks)) and has_cyrillic(q) and svc.hitmoz_catalog is not None:
-        try:
-            artists = await svc.hitmoz_catalog.search_artists(q)
-            res = SearchResults(artists=artists, albums=res.albums if res else [], tracks=res.tracks if res else [])
+            res.artists = await asyncio.wait_for(svc.hitmoz_catalog.search_artists(q), 3)
         except Exception as e:
             log.warning("hitmoz catalog search failed: %r", e)
             out.errors.append("Каталог hitmoz недоступен")
-    if res is not None:
-        out.artists = res.artists
-        out.albums = await annotate_albums(s, res.albums, user.id)
-        out.tracks = await annotate_tracks(s, _unique(res.tracks), user.id)
+    out.artists = sorted(res.artists, key=intent.artist_score, reverse=True)[:ROW_LIMIT]
+    out.albums = await annotate_albums(s, sorted(res.albums, key=intent.score, reverse=True), user.id)
+    out.tracks = sorted(await annotate_tracks(s, _unique(res.tracks), user.id), key=intent.score, reverse=True)
+    # Use the same order for the native combined view without changing either API collection.
+    combined = sorted([*out.tracks, *local], key=intent.score, reverse=True)
+    out.track_order = [t.ref if isinstance(t, CatalogTrack) else f"nd:{t.nd_song_id}" for t in combined
+                       if isinstance(t, CatalogTrack) or t.nd_song_id]
+    if out.artists:
+        artist_score = intent.artist_match(out.artists[0].name)
+        out.best_artist = artist_score > 0 and (not combined or artist_score > intent.score(combined[0])[0]
+                                                or intent.morse or bool(intent.symbols))
     return out
+
+
+async def _collections(s: AsyncSession, user: User, q: str, *, local_only: bool = False) -> list[SearchCollectionOut]:
+    if not q:
+        return []
+    results: list[SearchCollectionOut] = []
+    snapshot = await personal_store.latest(s, user.id)
+    if snapshot:
+        daily_number = 0
+        rows = await personal_rows(s, snapshot.id)
+        if all((mix.stats_json or {}).get("personal_edition") == personal_store.EDITION_VERSION for mix, _ in rows):
+            for mix, series in rows:
+                daily_number += mix_kind(series.anchors) == "daily"
+                results.append(SearchCollectionOut(id=str(mix.id), title=personal_title(mix, series, daily_number),
+                                                   kind="mix"))
+    mix = await core.current_mix(s, user.id)
+    if mix and all(result.id != str(mix.id) for result in results):
+        results.append(SearchCollectionOut(id=str(mix.id), title=mix.title, kind="mix"))
+    if not local_only:
+        try:
+            playlists = await asyncio.wait_for(list_playlists(user), timeout=0.5)
+        except Exception:
+            log.debug("Local playlist index unavailable", exc_info=True)
+        else:
+            results.extend(SearchCollectionOut(
+                id=p.id, title=p.name, kind="playlist",
+                cover_url=f"/api/nd/cover/{p.cover_art}?size=144" if p.cover_art else None,
+            ) for p in playlists)
+    ranked = [(match(q, words(item.title)), item) for item in results]
+    return [item for score, item in sorted(ranked, key=lambda pair: -pair[0]) if score][:ROW_LIMIT]
 
 
 def _unique(tracks: list[CatalogTrack]) -> list[CatalogTrack]:
@@ -147,7 +269,7 @@ async def search_tracks(q: str = Query(min_length=1), offset: int = Query(0, ge=
     if svc.deezer is None:
         return SearchTracksOut()
     try:
-        tracks, nxt = await svc.deezer.search_track_page(q.strip(), offset, limit)
+        tracks, nxt = await svc.deezer.search_track_page(_catalog_query(q.strip()), offset, limit)
     except Exception as e:
         log.warning("deezer search page failed: %r", e)
         raise HTTPException(502, "Каталог Deezer недоступен") from e
@@ -215,7 +337,7 @@ async def search_providers(q: str = Query(min_length=1), provider: str | None = 
         ][:3]}
         indices = sorted(lead)[:2 if picker else 12]
         inspected = await asyncio.gather(*(details(out.candidates[i]) for i in indices))
-        for index, candidate in zip(indices, inspected):
+        for index, candidate in zip(indices, inspected, strict=True):
             out.candidates[index] = candidate
     await listen.remember_files(out.candidates)
     return out

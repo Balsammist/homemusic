@@ -1052,9 +1052,14 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
   if (p === '/api/search') {
     const q = (url.searchParams.get('q') ?? '').toLowerCase();
     const artists = ARTISTS.filter((a) => a.name.toLowerCase().includes(q) || q.length < 3);
+    const library = libTracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)).map(libTrackOut);
+    const suggestions = artists.filter((a) => a.name.toLowerCase().startsWith(q)).map((a) => a.name);
+    if (url.searchParams.get('local_only') === 'true') {
+      return send(res, 200, { library, suggestions, artists: [], albums: [], tracks: [], errors: [] }), true;
+    }
     return (
       send(res, 200, {
-        library: libTracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)).map(libTrackOut),
+        library, suggestions, best_artist: artists.some((a) => a.name.toLowerCase() === q),
         artists,
         albums: RELEASES.map((_, i) => albumOut(i)).slice(0, 6),
         tracks: searchTracks().slice(0, SEARCH_PAGE),

@@ -19,8 +19,10 @@ BUILTINS = {
                  tuning=WaveTuning(novelty=.15, new_artists=.10)),
         _builtin("discover", "Открытия", revision=2, mode="discover",
                  tuning=WaveTuning(novelty=.80, new_artists=.65)),
+        _builtin("sad", "Грустное", mood="sad"),
         _builtin("calm", "Спокойное", mood="calm"),
-        _builtin("energetic", "Энергичное", mood="energetic"),
+        _builtin("happy", "Весёлое", mood="happy"),
+        _builtin("energetic", "Бодрое", mood="energetic"),
         _builtin("russian", "Русское", language_policy=LanguagePolicy(mode="strict", languages=["ru"])),
         _builtin("english", "Английское", language_policy=LanguagePolicy(mode="strict", languages=["en"])),
         _builtin("instrumental", "Без вокала",
@@ -35,6 +37,8 @@ BUILTINS = {
 
 def from_row(row: WavePreset) -> WavePresetOut:
     options = WaveOptions.model_validate(row.options)
+    if options.mood == "calm_sad":
+        options.mood = "sad"
     policy = options.language_policy
     if policy and policy.languages:
         options.language_policy = policy.model_copy(update={"mode": "strict", "allow_unknown": False})

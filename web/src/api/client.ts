@@ -254,6 +254,8 @@ export const api = {
 
   // search / catalog
   search: (q: string, signal?: AbortSignal) => cachedGet<SearchOut>(withQuery('/api/search', { q }), signal),
+  searchLocal: (q: string, signal?: AbortSignal) =>
+    request<SearchOut>('GET', withQuery('/api/search', { q, local_only: true }), { signal }),
   searchHistory: (signal?: AbortSignal) => request<SearchHistoryOut>('GET', '/api/search/history', { signal }),
   rememberSearch: (query: string) => request<OkOut>('POST', '/api/search/history', { json: { query } }),
   clearSearchHistory: () => request<OkOut>('DELETE', '/api/search/history'),

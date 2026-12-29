@@ -506,12 +506,11 @@ scrollbar slider:active, scrollbar .dragging slider { background: @hm_primary; }
 .favorites-cover .md-icon { color: @hm_on_secondary_container; }
 
 .reader-title { font-size: 30px; font-weight: 720; }
-.reader-byline button { padding: 5px 8px; min-height: 28px; }
-.reader-byline label { font-size: 14px; }
-.reader-byline .media-link:hover,
-.reader-byline .media-link:active,
-.reader-byline .media-link:focus-visible { color: @hm_primary; }
-.reader-byline .media-link:focus-visible { outline: 2px solid @hm_primary; outline-offset: -2px; }
+.reader-byline label { font-size: 14px; min-height: 38px; }
+.reader-byline .media-link:focus-visible, .reader-title.media-link:focus-visible {
+  outline: 2px solid @hm_primary;
+  outline-offset: -2px;
+}
 .now-byline-text { font-size: 14px; font-weight: 500; color: @hm_on_surface; }
 .now-byline-album { color: @hm_on_surface_variant; }
 button.flat.now-like { min-width: 24px; padding: 4px; }

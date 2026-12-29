@@ -64,6 +64,7 @@ class Fixture:
         self.delays = {}
         self.extra_audio = {}
         self.listen_stream = False
+        self.search_unavailable = False
         self.lock = threading.Lock()
         buffer = io.BytesIO()
         with wave.open(buffer, 'wb') as audio:
@@ -232,6 +233,8 @@ class Fixture:
                 'bitrate_kbps': 256, 'size_bytes': len(self.audio),
                 'duration_s': 45.0, 'downloaded': refs[0].startswith('nd:'),
             }
+        if path == '/api/search' and self.search_unavailable:
+            return 503, {'detail': 'Fixture search unavailable'}
         if path == '/api/search' and query.get('q') == ['all']:
             return 200, {'tracks':TRACKS,'library':[{'id':401,'nd_song_id':'fixture-1','title':'Fixture Track 1','artist':'Fixture Artist','album':'Fixture Album','duration_s':45}],'albums':[{'ref':'dz:fixture-album','title':'Search Album','artist':'Fixture Artist','year':2001}], 'artists':[{'ref':'dz:fixture-artist','name':'Search Artist','picture_url':'/fixture/cover.png?id=9000'}]}
         if path == '/api/search' and self.listen_stream:

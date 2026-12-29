@@ -773,10 +773,14 @@ impl Ui {
             let title = label("", "track-title");
             title.set_ellipsize(gtk::pango::EllipsizeMode::End);
             let binding = item.downgrade();
+            title.set_widget_name("history-track-title");
             ui.link_track_title(&title, move || history_track(&binding));
             texts.append(&title);
             let binding = item.downgrade();
-            texts.append(&ui.metadata_line(move || history_track(&binding)));
+            let metadata = ui.metadata_line(move || history_track(&binding));
+            child(metadata.upcast_ref(), 0).set_widget_name("history-track-artist");
+            child(metadata.upcast_ref(), 2).set_widget_name("history-track-album");
+            texts.append(&metadata);
             row.append(&texts);
             button.set_child(Some(&row));
             let context = gtk::GestureClick::new();

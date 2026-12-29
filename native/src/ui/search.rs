@@ -46,6 +46,7 @@ impl Ui {
             let label = label(text, "small muted");
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             if i != 1 {
+                label.set_widget_name(if i == 0 { "track-artist" } else { "track-album" });
                 let getter = track.clone();
                 self.link_track_field(&label, move || getter(), i == 0);
             }
@@ -380,14 +381,24 @@ impl Ui {
         let text = vbox(6);
         text.set_hexpand(true);
         let title = label(&track.title, "search-featured-title");
+        title.set_widget_name("search-featured-title");
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         title.set_max_width_chars(18);
         let recording = track.clone();
         self.link_track_title(&title, move || Some(recording.clone()));
         text.append(&title);
-        let byline = label(&format!("Трек · {}", track.artist), "muted");
-        byline.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        byline.set_max_width_chars(20);
+        let byline = hbox(4);
+        byline.append(&label("Трек", "muted"));
+        if !track.artist.trim().is_empty() {
+            byline.append(&metadata_dot());
+            let artist = label(&track.artist, "muted");
+            artist.set_widget_name("search-featured-artist");
+            artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            artist.set_max_width_chars(20);
+            let recording = track.clone();
+            self.link_track_field(&artist, move || Some(recording.clone()), true);
+            byline.append(&artist);
+        }
         text.append(&byline);
         let play = button("Слушать", Some("media-playback-start-symbolic"), "tonal");
         play.set_halign(gtk::Align::Start);
@@ -422,6 +433,7 @@ impl Ui {
         texts.set_hexpand(true);
         texts.set_valign(gtk::Align::Center);
         let title = label("", "track-title");
+        title.set_widget_name("track-row-title");
         title.set_halign(gtk::Align::Start);
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         self.link_track_title(&title, get_track.clone());

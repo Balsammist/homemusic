@@ -1018,16 +1018,28 @@ pub fn show(
     heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     heading.set_lines(2);
     heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let (artist_action, album_action) = navigation.unzip();
+    let bind = |title: &gtk::Label, name: &str, action: Rc<dyn Fn()>| {
+        title.set_widget_name(name);
+        super::search::set_link_enabled(title, true);
+        let reader = reader.clone();
+        super::search::bind_link(title, move || {
+            reader.close();
+            action();
+        });
+    };
+    if let Some(action) = album_action.clone() {
+        bind(&heading, "reader-track-title", action);
+    }
     identity.append(&heading);
     let byline = super::hbox(8);
     byline.add_css_class("reader-byline");
-    let (artist_action, album_action) = navigation.unzip();
     let artist = (!artist_only && !track.artist.trim().is_empty()).then_some(track.artist.as_str());
     let album = (!album_only).then_some(track.album_title.as_deref()).flatten()
         .filter(|album| !album.trim().is_empty());
-    for (caption, action) in [
-        (artist.map(str::to_owned), artist_action),
-        (album.map(|album| format!("Альбом: {album}")), album_action),
+    for (caption, name, action) in [
+        (artist.map(str::to_owned), "reader-track-artist", artist_action),
+        (album.map(str::to_owned), "reader-track-album", album_action),
     ] {
         let Some(caption) = caption else { continue };
         if byline.first_child().is_some() {
@@ -1037,20 +1049,9 @@ pub fn show(
         title.set_single_line_mode(true);
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         if let Some(action) = action {
-            let link = gtk::Button::new();
-            link.add_css_class("flat");
-            link.add_css_class("media-link");
-            link.set_cursor_from_name(Some("pointer"));
-            link.set_child(Some(&title));
-            let reader = reader.clone();
-            link.connect_clicked(move |_| {
-                reader.close();
-                action();
-            });
-            byline.append(&link);
-        } else {
-            byline.append(&title);
+            bind(&title, name, action);
         }
+        byline.append(&title);
     }
     if byline.first_child().is_some() {
         identity.append(&byline);

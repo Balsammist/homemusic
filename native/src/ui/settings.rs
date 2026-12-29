@@ -2265,6 +2265,8 @@ impl Ui {
                     focus.is::<gtk::Editable>()
                         || focus.is::<gtk::TextView>()
                         || focus.has_css_class("shortcut-editor")
+                        || focus.has_css_class("media-link") && binding.1.is_empty()
+                            && matches!(binding.0, gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter)
                         || focus == *ui.search.upcast_ref::<gtk::Widget>()
                         || focus.is_ancestor(&ui.search)
                         || focus.is_ancestor(&ui.taste.widget)

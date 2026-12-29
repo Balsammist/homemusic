@@ -1194,6 +1194,116 @@ def run_redesign(output):
     return int(report['status'] != 'passed')
 
 
+def check_panel_geometry(app):
+    def check(state):
+        ux = state['ux']
+        x, y, width, height = ux['main_pane']
+        centers = []
+        if state['sidebar_width'] > 0:
+            left, _, size, _ = ux['sidebar']
+            centers.append((left + size + x) / 2)
+        if state['panel_width'] > 0:
+            centers.append((x + width + ux['right_pane'][0]) / 2)
+        lines = sorted(c['rect'] for c in ux['controls'] if 'resize-line' in c['classes'])
+        if not centers or len(lines) != len(centers):
+            return False
+        for center, (lx, ly, lw, lh) in zip(centers, lines):
+            if abs(lx + lw / 2 - center) > 1 or abs(ly + lh / 2 - y - height / 2) > 1:
+                return False
+        scrolls = [sc for sc in ux['scrolls'] if sc['upper'] > sc['page_size'] + 1
+                   and sc['bar_rect'] and sc['bar_rect'][2] > 0]
+        return bool(scrolls) and all(abs(sum(sc['rect'][::2]) - sum(sc['bar_rect'][::2])) <= 1
+                                     for sc in scrolls)
+
+    app.resize(1920, 1080)
+    app.rpc('navigate', page='/api/playlists/large')
+    app.until(lambda s: s['items'] == 300)
+    app.rpc('panel_tab', tab='queue')
+    app.until(lambda s: s['panel_tab'] == 'queue' and s['panel_width'] > 200)
+    for sign, left, right in [(-1, 200, 240), (1, 480, 480)]:
+        app.rpc('resize_panel', side='left', dx=sign * 10000)
+        app.rpc('resize_panel', side='right', dx=-sign * 10000)
+        app.until(lambda s: s['chrome']['sidebar_preferred'] == left and
+                  s['chrome']['right_preferred'] == right and s['ux']['sidebar'][2] == left and
+                  right <= s['ux']['right_pane'][2] < right + 64 and check(s))
+    app.rpc('close_panel')
+    app.resize(800, 680)
+    app.until(lambda s: s['sidebar_width'] > 0 and s['panel_width'] == 0 and check(s))
+    app.rpc('panel_tab', tab='queue')
+    app.until(lambda s: s['sidebar_width'] == 0 and s['panel_width'] > 0 and check(s))
+
+
+def check_keyboard_links(output, display):
+    with backend() as (fixture, base):
+        app = Instance(output, 'keyboard', base)
+
+        def likes():
+            app.rpc('navigate', page='likes')
+            app.until(lambda s: s['page'] == 'likes' and s['items'] == 6 and not s['status'])
+
+        def activate(name, key='Return'):
+            before = app.rpc('fixture_focus', widget=name, probe_widget=name)
+            assert before['widget_rect'], name
+            display.pointer(before, before['widget_rect'], 0, key_only=key)
+            if name.endswith('artist'):
+                after = app.until(lambda s: s['artist_visible'] and s['artist_more_rect'])
+            else:
+                after = app.until(lambda s: s['page'] == '/api/nd/albums/fixture-album' and s['items'] == 6)
+            assert not after['reader_inline'] and after['paused'], name
+            assert before['queue_refs'] == after['queue_refs'], name
+
+        try:
+            app.until(lambda s: s['page'] == 'home' and not s['status'])
+            app.rpc('motion', mode=0)
+            for name in ('home-artist-mix-open', 'home-artist-mix-play', 'home-collection-open',
+                         'home-collection-play', 'home-mood-open', 'home-wave-play'):
+                app.until(lambda _: app.rpc(probe_widget=name)['widget_rect'])
+                app.rpc('fixture_focus', widget=name)
+                app.until(lambda s: any(c['name'] == name and c['focused'] and c['can_target']
+                                        and c['opacity'] == 1 for c in s['ux']['controls']))
+
+            fixture.search_unavailable = True
+            app.rpc('search', query='all')
+            failed = app.until(lambda s: s['page'] == 'search:all' and s['status'] and
+                               any(r['path'] == '/api/search' and r['status'] == 503 for r in fixture.requests))
+            assert not failed['items']
+            fixture.search_unavailable = False
+            for query, count in [('fixture', 6), ('all', 8)]:
+                app.rpc('search', query=query)
+                app.until(lambda s: s['page'] == 'search:' + query and s['items'] == count and not s['status'])
+            likes()
+            app.rpc('play', index=1)
+            app.until(lambda s: s['playing'] and s['history_count'] > 0)
+            app.rpc('pause')
+            app.until(lambda s: s['paused'])
+            space = 'space' if isinstance(display, NativeDisplay) else 'Space'
+            for width, height in [(800, 680), (1920, 1080)]:
+                app.resize(width, height)
+                for name in ('search-featured-title', 'search-featured-artist', 'track-row-title',
+                             'track-artist', 'track-album'):
+                    app.rpc('search', query='all')
+                    app.until(lambda s: s['page'] == 'search:all' and s['items'] == 8 and not s['status'])
+                    app.until(lambda _: app.rpc(probe_widget=name)['widget_rect'])
+                    activate(name)
+                for field in ('artist', 'title', 'album'):
+                    likes()
+                    app.rpc('details_index', index=0)
+                    name = 'reader-track-' + field
+                    app.until(lambda s: s['reader_inline'] and app.rpc(probe_widget=name)['widget_rect'])
+                    activate(name, space)
+                for field in ('title', 'artist', 'album'):
+                    likes()
+                    app.rpc('panel_tab', tab='history')
+                    name = 'history-track-' + field
+                    app.until(lambda s: s['details'] and s['panel_tab'] == 'history' and
+                              s['history_rendered'] and app.rpc(probe_widget=name)['widget_rect'])
+                    activate(name)
+                app.rpc('close_panel')
+            check_panel_geometry(app)
+        finally:
+            app.close()
+
+
 def run(output):
     output.mkdir()
     (output/'theme.json').write_text(json.dumps({'primary': '#c3b4ff', 'on_primary': '#2d1761'}))
@@ -1209,6 +1319,11 @@ def run(output):
     display = test_display(output)
     try:
         display.start()
+        check_keyboard_links(output, display)
+        checks.append('keyboard_search_reader_history_links_preserve_paused_queue')
+        checks.append('home_card_controls_accept_focus_and_reveal_play')
+        checks.append('search_recovers_after_http_503')
+        checks.append('panel_dividers_centered_and_scrollbars_at_right_edge')
         check_cold_start(output, display, captures)
         checks.append('cold_start_artist_picker_search_limits_retries_save_and_wave')
         checks.append('status_above_player_beside_sidebar')

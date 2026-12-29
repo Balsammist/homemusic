@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { api } from '../api/client';
 import type { NdAlbumOut, NdArtistOut, NdSongOut } from '../api/types';
-import { playAll, TrackRow } from '../components/catalog';
+import { playAll, PopularTracks, TrackRow } from '../components/catalog';
 import { Icon } from '../components/Icon';
 import { LikeButton } from '../components/LikeButton';
 import { Button, Cover, Empty, ErrorState, IconButton, PageHeader, SectionTitle, SkeletonRows, Spinner, cx } from '../components/ui';
@@ -271,13 +271,20 @@ const albumsWord = (n: number) => {
   return `${n} ${w}`;
 };
 
-export function NdArtistPage({ id }: { id: string }) {
+export function NdArtistPage({ id, tracksOnly = false }: { id: string; tracksOnly?: boolean }) {
   const res = useAsync((s) => api.ndArtist(id, s), [id]);
-  const [expanded, setExpanded] = useState(false);
   const { starting } = useWave();
   if (res.loading) return (<><PageHeader title="Исполнитель" back="/artists" /><SkeletonRows /></>);
   if (!res.data) return (<><PageHeader title="Исполнитель" back="/artists" /><ErrorState text={res.error ?? 'Исполнитель не найден'} onRetry={() => res.reload()} /></>);
   const { artist, albums, top_tracks: popular = [] } = res.data;
+  const tracks = (
+    <PopularTracks artist={artist.name} path={`/lib/artist/${enc(id)}`} label="Популярные треки в библиотеке" tracks={popular} tracksOnly={tracksOnly}>
+      {(track, i) => (
+        <TrackRow key={track.nd_song_id} track={track} number={i + 1} queue={popular} link={false} showAlbum />
+      )}
+    </PopularTracks>
+  );
+  if (tracksOnly) return tracks;
   return (
     <div>
       <PageHeader
@@ -303,19 +310,7 @@ export function NdArtistPage({ id }: { id: string }) {
           )
         }
       />
-      {popular.length > 0 && (
-        <section aria-label="Популярные треки в библиотеке">
-          <SectionTitle>Популярные треки в библиотеке</SectionTitle>
-          {popular.slice(0, expanded ? popular.length : 5).map((track, i) => (
-            <TrackRow key={track.nd_song_id} track={track} number={i + 1} queue={popular} link={false} showAlbum />
-          ))}
-          {popular.length > 5 && (
-            <Button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-              {expanded ? 'Свернуть' : 'Показать все'}
-            </Button>
-          )}
-        </section>
-      )}
+      {tracks}
       <div className="grid grid-cols-2 gap-4 px-4 pb-4 sm:grid-cols-3">
         {albums.map((a) => (
           <NdAlbumCard key={a.id} album={a} showArtist={false} />

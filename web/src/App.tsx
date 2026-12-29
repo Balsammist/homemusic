@@ -53,6 +53,7 @@ const STANDALONE_ROUTES: RouteDef[] = [
   ['/lib/albums', 'library', () => <NdAlbumsPage />],
   ['/lib/album/:id', 'library', (p) => <NdAlbumPage key={p.id} id={p.id} />],
   ['/lib/artist/:id', 'library', (p) => <NdArtistPage key={p.id} id={p.id} />],
+  ['/lib/artist/:id/tracks', 'library', (p) => <NdArtistPage key={p.id} id={p.id} tracksOnly />],
 ];
 
 /** Where an unknown or empty route goes. */
@@ -62,6 +63,7 @@ const ROUTES: RouteDef[] = [
   ...(STANDALONE ? STANDALONE_ROUTES : []),
   ['/search', 'search', (_, r) => <SearchPage initialQuery={r.query.get('q') ?? ''} initialTab={searchTab(r.query.get('tab'))} />],
   ['/artist/:ref', 'search', (p) => <ArtistPage key={p.ref} refId={p.ref} />],
+  ['/artist/:ref/tracks', 'search', (p) => <ArtistPage key={p.ref} refId={p.ref} tracksOnly />],
   ['/album/:ref', 'search', (p) => <AlbumPage key={p.ref} refId={p.ref} />],
   ['/mix/:id', 'search', (p) => <MixPage key={p.id} id={Number(p.id)} />],
   ['/taste', 'search', () => <TastePage />],

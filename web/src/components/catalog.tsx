@@ -1,15 +1,15 @@
 import { playSearchTrack } from '../lib/wave';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import type { AlbumOut, CatalogArtist, TrackOut } from '../api/types';
 import { fmtDuration, recordTypeLabel, yearOf } from '../lib/format';
 import { downloadRef, listen, listenAll, shuffled, touchTrack, useListen, watchOnScreen, type ListenTrack } from '../lib/listen';
 import { canPlay, canPlayAll, playSongs, playTracks } from '../lib/player';
 import { STANDALONE } from '../lib/embedded';
-import { Link, enc } from '../lib/router';
+import { Link, enc, navigate } from '../lib/router';
 import { Icon } from './Icon';
 import { LikeButton } from './LikeButton';
 import { TrackMenuButton, type MenuExtra } from './TrackMenu';
-import { Cover, ExplicitBadge, IconButton, OwnedBadge, Spinner, cx } from './ui';
+import { Button, Cover, ExplicitBadge, IconButton, OwnedBadge, PageHeader, SectionTitle, Spinner, cx } from './ui';
 
 function TrackStatus({
   owned,
@@ -250,5 +250,32 @@ export function ReleaseCard({ album, showArtist = false, onDownload, busy }: { a
         )}
       </div>
     </div>
+  );
+}
+
+// Both routes keep the artist component mounted so the preview and playlist share one snapshot.
+export function PopularTracks<T>({ artist, path, label, tracks, tracksOnly, children }: {
+  artist: string;
+  path: string;
+  label: string;
+  tracks: T[];
+  tracksOnly: boolean;
+  children: (track: T, index: number) => ReactNode;
+}) {
+  if (!tracksOnly && !tracks.length) return null;
+  return (
+    <>
+      {tracksOnly && <PageHeader title={artist} sub={label} back={path} />}
+      <section aria-label={label}>
+        {!tracksOnly && <SectionTitle>{label}</SectionTitle>}
+        {(tracksOnly ? tracks : tracks.slice(0, 5)).map(children)}
+        {!tracks.length && <p className="p-4 text-muted">Популярных треков пока нет</p>}
+        {!tracksOnly && tracks.length > 5 && (
+          <div className="px-4 pt-1">
+            <Button small variant="ghost" onClick={() => navigate(`${path}/tracks`)}>Показать все</Button>
+          </div>
+        )}
+      </section>
+    </>
   );
 }

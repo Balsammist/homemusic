@@ -1,20 +1,19 @@
 import { useState } from 'react';
 import { api } from '../api/client';
 import type { AlbumOut } from '../api/types';
-import { ReleaseCard, TrackRow } from '../components/catalog';
+import { ReleaseCard, PopularTracks, TrackRow } from '../components/catalog';
 import { LikeButton } from '../components/LikeButton';
 import { Button, Cover, ErrorState, IconButton, Loading, SectionTitle } from '../components/ui';
 import { startDownload } from '../lib/actions';
 import { useAsync } from '../lib/hooks';
 import { playList } from '../lib/player';
-import { goBack } from '../lib/router';
+import { enc, goBack } from '../lib/router';
 import { plural } from '../lib/format';
 import { confirmDialog } from '../lib/ui';
 import { canWave, seedKey, startWave, useWave } from '../lib/wave';
 
-export function ArtistPage({ refId }: { refId: string }) {
+export function ArtistPage({ refId, tracksOnly = false }: { refId: string; tracksOnly?: boolean }) {
   const res = useAsync((s) => api.artist(refId, s), [refId]);
-  const [showAllTop, setShowAllTop] = useState(false);
   const [busyRef, setBusyRef] = useState<string | null>(null);
   const [allBusy, setAllBusy] = useState(false);
   const wave = useWave();
@@ -64,7 +63,14 @@ export function ArtistPage({ refId }: { refId: string }) {
     res.reload(true);
   };
 
-  const top = showAllTop ? top_tracks : top_tracks.slice(0, 5);
+  const tracks = (
+    <PopularTracks artist={artist.name} path={`/artist/${enc(refId)}`} label="Популярные треки" tracks={top_tracks} tracksOnly={tracksOnly}>
+      {(t, i) => (
+        <TrackRow key={t.ref} track={t} number={i + 1} showAlbum onPlay={() => playList(top_tracks.filter((x) => x.owned), (x) => x.nd_song_id, t)} queue={top_tracks} />
+      )}
+    </PopularTracks>
+  );
+  if (tracksOnly) return tracks;
   const groups: Array<[string, AlbumOut[]]> = [
     ['Альбомы', albums],
     ['Синглы и EP', singles],
@@ -95,21 +101,7 @@ export function ArtistPage({ refId }: { refId: string }) {
         </div>
       </div>
 
-      {top_tracks.length > 0 && (
-        <section aria-label="Популярные треки">
-          <SectionTitle>Популярные треки</SectionTitle>
-          {top.map((t, i) => (
-            <TrackRow key={t.ref} track={t} number={i + 1} showAlbum onPlay={() => playList(top_tracks.filter((x) => x.owned), (x) => x.nd_song_id, t)} queue={top_tracks} />
-          ))}
-          {top_tracks.length > 5 && (
-            <div className="px-4 pt-1">
-              <Button small variant="ghost" onClick={() => setShowAllTop((v) => !v)}>
-                {showAllTop ? 'Свернуть' : 'Показать все'}
-              </Button>
-            </div>
-          )}
-        </section>
-      )}
+      {tracks}
 
       {groups.map(([title, list]) =>
         list.length ? (

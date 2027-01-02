@@ -114,6 +114,10 @@ impl Ui {
     }
 
     pub(super) fn save_playback(&self) {
+        // Before first login the empty queue is a placeholder, not a user edit.
+        if !self.settings.has_logged_in() && self.queue.borrow().is_empty() {
+            return;
+        }
         let mut snapshot = self.playback_snapshot();
         snapshot["suspended_wave"] = self.suspended_wave.borrow().clone();
         self.save_preferences(&[("playback", snapshot)], &[]);

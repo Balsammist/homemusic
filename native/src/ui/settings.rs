@@ -237,6 +237,10 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    pub(super) fn has_logged_in(&self) -> bool {
+        self.authenticated.get()
+    }
+
     pub(super) fn new() -> Self {
         let saved = read_pref("shortcuts");
         let defaults = || {

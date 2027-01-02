@@ -532,6 +532,51 @@ pub(super) fn same_release(local: &Value, candidate: &Value) -> bool {
         }
 }
 
+impl Ui {
+    pub(super) fn display_artist(self: &Rc<Self>, v: &Value) {
+        search::set_link_enabled(&self.title, true);
+        self.fill_artist(v);
+        self.artist_view.set_visible(true);
+        self.content_list.set_visible(false);
+        self.page_tools.set_visible(false);
+        self.title.set_text(&text(&v["artist"], "name"));
+        let albums = v["albums"].as_array().map_or(0, Vec::len);
+        let singles = v["singles"].as_array().map_or(0, Vec::len);
+        self.subtitle.set_text(&format!(
+            "{} · {}",
+            artist::count_label(albums, ["альбом", "альбома", "альбомов"]),
+            artist::count_label(singles, ["сингл / EP", "сингла / EP", "синглов / EP"]),
+        ));
+        if let Some(url) = v["artist"]["picture_url"]
+            .as_str()
+            .or(v["artist"]["cover_url"].as_str())
+        {
+            self.page_cover.set_visible(true);
+            self.load_cover(url, &self.page_cover);
+        }
+        self.notice("", false);
+    }
+    pub(super) fn receive_artist_metadata(
+        self: &Rc<Self>,
+        generation: Generation,
+        result: Result<String, String>,
+    ) {
+        if generation != self.page.generation() {
+            return;
+        }
+        match result {
+            Ok(route) => {
+                self.resume_navigation_source(generation);
+                self.navigate(&route, false);
+            }
+            Err(message) => {
+                self.pending_origin.borrow_mut().take();
+                self.notice(&message, true);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

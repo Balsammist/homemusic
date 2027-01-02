@@ -315,6 +315,15 @@ fn import_box() -> gtk::Box {
     content
 }
 
+impl Ui {
+    pub(super) fn receive_import(self: &Rc<Self>, r: Result<Value, String>) {
+        match r {
+            Ok(v) => self.preview_import(v),
+            Err(e) => self.notice(&e, true),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

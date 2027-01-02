@@ -667,3 +667,118 @@ pub(super) fn click_on_release(widget: &impl IsA<gtk::Widget>, action: impl Fn()
     motion.connect_leave(move |_| press.set(None));
     widget.add_controller(motion);
 }
+
+impl Ui {
+    pub(super) fn search_results(&self, v: &Value, mut items: Vec<Item>) -> Vec<Item> {
+        if self.search_scope.selected() > 0 {
+            items = v["candidates"]
+                .as_array()
+                .unwrap_or(&vec![])
+                .iter()
+                .map(|c| {
+                    Item::Track(Track {
+                        reference: format!(
+                            "file:{}:{}",
+                            text(c, "provider"),
+                            text(c, "provider_id")
+                        ),
+                        title: text(c, "title"),
+                        artist: text(c, "artist"),
+                        duration_s: c["duration_s"].as_f64(),
+                        cover_url: c["cover_url"].as_str().map(String::from),
+                        ..Track::default()
+                    })
+                })
+                .collect();
+        } else {
+            self.search_dock.best_artist.set(v["best_artist"] == true);
+            let mut tracks = if self.search_kind.selected() == 4 {
+                vec![]
+            } else {
+                items
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        Item::Track(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            search_dock::merge_library(&mut tracks, v);
+            items = tracks.into_iter().map(Item::Track).collect();
+            if !matches!(self.search_kind.selected(), 0 | 1) {
+                self.more_offset.set(None);
+                self.more_button.set_visible(false);
+            }
+        }
+        for (field, route) in [("albums", "album"), ("artists", "artist")] {
+            for x in v[field].as_array().unwrap_or(&vec![]) {
+                let path = format!("/api/catalog/{route}/{}", text(x, "ref"));
+                items.push(Item::Card {
+                    title: x["title"]
+                        .as_str()
+                        .or(x["name"].as_str())
+                        .unwrap_or("")
+                        .into(),
+                    sub: if field == "artists" {
+                        self.artist_album_subtitle(&path)
+                    } else {
+                        [year_text(x), text(x, "artist")]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    },
+                    path,
+                    cover: x["cover_url"]
+                        .as_str()
+                        .or(x["picture_url"].as_str())
+                        .map(String::from)
+                        .or_else(|| {
+                            x["cover_art"]
+                                .as_str()
+                                .map(|id| format!("/api/nd/cover/{id}?size=96"))
+                        })
+                        .unwrap_or_default(),
+                });
+            }
+        }
+        items.extend(
+            v["collections"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| {
+                    let (path, sub) = search_dock::collection_route(c)?;
+                    Some(Item::Card {
+                        title: text(c, "title"),
+                        sub: sub.into(),
+                        path,
+                        cover: text(c, "cover_url"),
+                    })
+                }),
+        );
+        if self.search_scope.selected() == 0 {
+            match self.search_kind.selected() {
+                                1 | 4 => items.retain(|i| matches!(i,Item::Track(_))),
+                                2 => items.retain(|i| matches!(i,Item::Card{path,..} if path.contains("/album/"))),
+                                3 => items.retain(|i| matches!(i,Item::Card{path,..} if path.contains("/artist/"))),
+                                5 => items.retain(|i| matches!(i,Item::Card{path,..}
+                                    if path.starts_with("/api/playlists/") || path.starts_with("/api/mixes/"))),
+                                _ => (),
+                            }
+            let errors = v["errors"]
+                .as_array()
+                .map(|e| {
+                    e.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                })
+                .unwrap_or_default();
+            if !errors.is_empty() {
+                self.subtitle.set_text(&errors);
+            }
+        }
+        items
+    }
+}

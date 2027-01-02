@@ -364,3 +364,21 @@ fn update_control(button: &gtk::Button, title: &str, active: bool) {
         }
     }
 }
+
+impl Ui {
+    pub(super) fn receive_collection(
+        self: &Rc<Self>,
+        generation: u64,
+        source: u64,
+        collection: collection_playback::Collection,
+        result: Result<Value, String>,
+    ) {
+        if !self.wave_tuning.is_latest(generation) || source != self.resolve.get() {
+            return;
+        }
+        match result {
+            Ok(value) => self.play_loaded_collection(collection, &value),
+            Err(error) => self.notice(&error, true),
+        }
+    }
+}

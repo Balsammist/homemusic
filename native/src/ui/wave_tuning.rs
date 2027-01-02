@@ -440,7 +440,7 @@ impl Ui {
                     Ok(Err(message)) if unchanged() => {
                         if message == "wave_needs_artists" && !replace {
                             ui.finish_wave_request(generation, "", false);
-                            ui.handle(Event::WaveNeedsArtists(ui.page.generation()));
+                            ui.receive_wave_needs_artists(ui.page.generation());
                         } else {
                             ui.finish_wave_request(generation, &message, true);
                         }
@@ -617,4 +617,18 @@ impl Ui {
 
 fn remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))
+}
+
+impl Ui {
+    pub(super) fn receive_wave_needs_artists(self: &Rc<Self>, generation: Generation) {
+        if self.wave_start_request.get() == Some(generation) {
+            self.wave_start_request.set(None);
+            self.update_play_control();
+        }
+        if generation == self.page.generation() {
+            self.taste.wave_needs_artists.set(true);
+            self.show_taste(true);
+            self.navigate("home", false);
+        }
+    }
 }

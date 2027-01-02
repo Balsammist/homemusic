@@ -303,7 +303,7 @@ impl Ui {
             self.notice("Подбор продолжения занят; повторим попытку", false);
         }
     }
-    pub(super) fn receive_continuation(self: &Rc<Self>, result: Result<Value, String>) {
+    fn apply_continuation(self: &Rc<Self>, result: Result<Value, String>) {
         self.autoplay_pending.set(false);
         match result {
             Err(e) => {
@@ -375,6 +375,105 @@ impl Ui {
                     self.fill_queue_panel();
                 }
             }
+        }
+    }
+}
+
+impl Ui {
+    pub(super) fn receive_resolved(
+        self: &Rc<Self>,
+        generation: u64,
+        result: Result<Value, String>,
+    ) {
+        if generation != self.resolve.get() {
+            return;
+        }
+        let paused = self.resolving_pause.take().unwrap_or(false);
+        let start_paused = paused || self.restore_position.get().is_some();
+        match result {
+            Err(e) => {
+                if self.playback_failed(&e, paused) {
+                    return;
+                }
+            }
+            Ok(v) if v["kind"] == "preview" => {
+                if self.playback_failed("Доступно только превью. Выберите другой источник.", paused)
+                {
+                    return;
+                }
+            }
+            Ok(v) => {
+                if let Some(path) = v["local_path"].as_str() {
+                    let buffer = read_pref("audio_buffer").as_u64().unwrap_or(0);
+                    if self
+                        .player
+                        .load_local(std::path::Path::new(path), start_paused, buffer)
+                    {
+                        self.source_loaded(&v, paused);
+                    } else if self.playback_failed("Не удалось открыть выбранный файл", paused)
+                    {
+                        return;
+                    }
+                } else if let Some(path) = v["stream_url"].as_str() {
+                    let mut url = format!("{}{path}", self.api.base);
+                    if path.starts_with("/api/listen/stream?") {
+                        url.push_str("&full=1");
+                    }
+                    if path.starts_with("/api/listen/stream?")
+                        && read_pref("audio_quality") == "mobile"
+                    {
+                        url.push_str("&q=mobile");
+                    }
+                    let buffer = read_pref("audio_buffer").as_u64().unwrap_or(0);
+                    let loaded = self
+                        .player
+                        .load(&url, &self.api.cookie(), start_paused, buffer);
+                    if loaded {
+                        self.source_loaded(&v, paused);
+                    } else if self.playback_failed(
+                        "Аудиоплеер не смог открыть поток. Нажмите Play, чтобы повторить",
+                        paused,
+                    ) {
+                        return;
+                    }
+                } else if self.playback_failed(
+                    "Сервер не вернул аудиопоток. Нажмите Play, чтобы повторить",
+                    paused,
+                ) {
+                    return;
+                }
+            }
+        }
+        self.update_play_control();
+        self.show_timeline();
+        if let Some(reference) = self
+            .current
+            .borrow()
+            .as_ref()
+            .map(|track| track.reference.clone())
+        {
+            let download = self.source_download.borrow().clone();
+            self.offer_imported_source(&reference, &download);
+        }
+    }
+}
+
+impl Ui {
+    pub(super) fn receive_continuation(
+        self: &Rc<Self>,
+        generation: u64,
+        session: String,
+        result: Result<Value, String>,
+    ) {
+        if generation != self.continuation_generation.get() {
+            return;
+        }
+        let active = self.wave.borrow().clone();
+        if session.is_empty() || active.as_deref() == Some(session.as_str()) {
+            self.apply_continuation(result);
+        } else {
+            self.autoplay_pending.set(false);
+            self.wave_waiting.set(false);
         }
     }
 }

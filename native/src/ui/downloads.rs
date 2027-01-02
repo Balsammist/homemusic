@@ -1318,3 +1318,39 @@ impl Ui {
         });
     }
 }
+
+impl Ui {
+    pub(super) fn receive_current_download(
+        self: &Rc<Self>,
+        reference: String,
+        value: Option<Value>,
+    ) {
+        if self
+            .current
+            .borrow()
+            .as_ref()
+            .is_some_and(|track| track.reference == reference)
+        {
+            if let Some(download) = value {
+                let mut current = self.source_download.borrow_mut();
+                let expanding = current["expanding_batch"].as_bool() == Some(true);
+                if download["expanding_batch"] == true {
+                    self.source_download_started.set(Some(Instant::now()));
+                    *current = download;
+                } else if !expanding
+                    || !download.is_null()
+                    || self
+                        .source_download_started
+                        .get()
+                        .is_none_or(|started| started.elapsed() > Duration::from_secs(90))
+                {
+                    self.source_download_started.set(None);
+                    *current = download;
+                }
+            }
+            let download = self.source_download.borrow().clone();
+            self.update_audio_source_badge();
+            self.offer_imported_source(&reference, &download);
+        }
+    }
+}

@@ -378,3 +378,37 @@ pub(super) fn bind(ui: &Rc<Ui>, source_button: gtk::Button, about_track: gtk::Bu
         });
     }
 }
+
+impl Ui {
+    pub(super) fn receive_now_metadata(self: &Rc<Self>, generation: u64, metadata: Option<Track>) {
+        if generation == self.resolve.get()
+            && let Some(metadata) = metadata
+            && let Some(track) = self.current.borrow_mut().as_mut()
+        {
+            if let Some(title) = metadata
+                .album_title
+                .filter(|title| !title.trim().is_empty())
+            {
+                self.now_album.set_text(&title);
+                self.now_album.set_visible(true);
+                self.now_separator.set_visible(self.now_artist.is_visible());
+                self.mini_album.set_text(&title);
+                self.mini_album.set_visible(true);
+                track.album_title = Some(title);
+            }
+            if track.album_ref.is_none() {
+                track.album_ref = metadata.album_ref;
+            }
+            if track.nd_album_id.is_none() {
+                track.nd_album_id = metadata.nd_album_id;
+            }
+            if let Some(entry) = self.queue.borrow_mut().get_mut(self.index.get())
+                && entry.reference == track.reference
+            {
+                entry.album_title = track.album_title.clone();
+                entry.album_ref = track.album_ref.clone();
+                entry.nd_album_id = track.nd_album_id.clone();
+            }
+        }
+    }
+}

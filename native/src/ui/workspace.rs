@@ -930,3 +930,11 @@ fn home_shape(style: usize, size: i32) -> gtk::DrawingArea {
     });
     shape
 }
+
+impl Ui {
+    pub(super) fn receive_sidebar(self: &Rc<Self>, result: Result<Value, String>) {
+        if let Ok(v) = result {
+            self.fill_sidebar(&v);
+        }
+    }
+}

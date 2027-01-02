@@ -136,6 +136,22 @@ fn reopen_window() {
         ui.repeat_button.emit_clicked();
         assert_eq!(ui.repeat.get(), 1);
         ui.fill_sidebar(&json!([{"id":"fixture","name":"Fixture"}]));
+        // A queued reply may outlive both its route and its selected source.
+        let old_page = ui.page.request();
+        ui.page.navigate("likes");
+        ui.page.request();
+        ui.status_loader.set_visible(true);
+        ui.handle(Event::Page(old_page, "home".into(), Err("stale".into())));
+        assert!(ui.status_loader.get_visible());
+        assert_eq!(ui.page.route().as_str(), "likes");
+        ui.resolving_pause.set(Some(true));
+        ui.restore_position.set(Some(42.));
+        ui.handle(Event::Resolved(
+            ui.resolve.get().wrapping_sub(1),
+            Err("stale".into()),
+        ));
+        assert_eq!(ui.resolving_pause.get(), Some(true));
+        assert_eq!(ui.restore_position.get(), Some(42.));
         let window = ui.window.downgrade();
         let provider = ui.theme.provider.downgrade();
         ui.window.destroy();

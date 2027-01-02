@@ -1127,3 +1127,11 @@ fn mark_insertion(widget: &gtk::Widget, gap: Option<usize>, len: usize) {
         current = child.next_sibling();
     }
 }
+
+impl Ui {
+    pub(super) fn receive_recent(self: &Rc<Self>, result: Result<Value, String>) {
+        if let Ok(v) = result {
+            self.set_played_history(api::tracks(&v["tracks"]).into_iter().take(100).collect());
+        }
+    }
+}

@@ -172,3 +172,47 @@ impl Ui {
         dialog.panel(&content, Some(entry.upcast_ref()));
     }
 }
+
+impl Ui {
+    pub(super) fn load_home_mix(&self) {
+        let revision = self.taste.mix_revision.get() + 1;
+        self.taste.mix_revision.set(revision);
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        self.enrichment.run(move || {
+            if let Ok(mix) = api.get_with_timeout("/api/mixes/today", Duration::from_secs(12)) {
+                let _ = tx.send_blocking(Event::HomeMix(revision, mix));
+            }
+        });
+    }
+
+    pub(super) fn receive_home_mix(self: &Rc<Self>, revision: u64, mix: Value) {
+        if revision != self.taste.mix_revision.get() {
+            return;
+        }
+        let needed =
+            self.taste.wave_needs_artists.get() || mix["onboarding"].as_bool() == Some(true);
+        self.show_taste(needed);
+        if needed && self.page.route().as_str() == "home" && self.status.text() == api::NOT_FOUND {
+            self.notice("", false);
+        }
+        let tracks: Vec<_> = api::tracks(&mix["mix"]["tracks"])
+            .into_iter()
+            .take(4)
+            .collect();
+        let daily = tracks
+            .first()
+            .map(|track| (text(&mix["mix"], "nd_playlist_id"), track.cover()));
+        if *self.daily_playlist.borrow() != daily {
+            self.daily_playlist.replace(daily);
+            self.refresh_playlist_index();
+        }
+        for (p, t) in self.mix_pictures.iter().zip(tracks.iter()) {
+            self.load_cover(&t.cover(), p);
+        }
+    }
+    pub(super) fn receive_personal_refreshed(self: &Rc<Self>) {
+        self.mixes.borrow_mut().refresh_finished();
+        self.poll_mixes();
+    }
+}

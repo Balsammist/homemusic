@@ -13,7 +13,7 @@ impl Ui {
         let cached = self.page.cached("playlists");
         if let Some(value) = cached {
             self.remember_list_anchor();
-            self.handle(Event::Page(self.page.generation(), "playlists".into(), Ok((*value).clone())));
+            self.receive_page(self.page.generation(), "playlists".into(), Ok((*value).clone()));
         }
     }
 
@@ -225,5 +225,31 @@ impl Ui {
                 }
             }
         });
+    }
+}
+
+impl Ui {
+    pub(super) fn receive_playlist_changed(
+        self: &Rc<Self>,
+        path: String,
+        result: Result<Value, String>,
+        deleted: bool,
+    ) {
+        match result {
+            Err(e) => self.notice(&e, true),
+            Ok(_) => {
+                self.cache
+                    .borrow_mut()
+                    .retain(|(k, _)| k != &path && k != "playlists");
+                self.load_sidebar();
+                if *self.page.route() == path {
+                    if deleted {
+                        self.navigate("playlists", true)
+                    } else {
+                        self.navigate(&path, true)
+                    }
+                }
+            }
+        }
     }
 }

@@ -56,7 +56,24 @@ pub fn path() -> PathBuf {
         });
     state.join("quickshell/user/generated/colors.json")
 }
-pub fn install() -> (gtk::CssProvider, Option<gio::FileMonitor>) {
+pub struct Theme {
+    pub provider: gtk::CssProvider,
+    _monitor: Option<gio::FileMonitor>,
+    scheme: Option<(gtk::Settings, gtk::glib::SignalHandlerId)>,
+}
+
+impl Drop for Theme {
+    fn drop(&mut self) {
+        if let Some((settings, id)) = self.scheme.take() {
+            settings.disconnect(id);
+        }
+        if let Some(display) = gtk::gdk::Display::default() {
+            gtk::style_context_remove_provider_for_display(&display, &self.provider);
+        }
+    }
+}
+
+pub fn install() -> Theme {
     let provider = gtk::CssProvider::new();
     reload(&provider);
     // App-owned widgets share one provider so GTK user CSS cannot split the
@@ -80,14 +97,15 @@ pub fn install() -> (gtk::CssProvider, Option<gio::FileMonitor>) {
             }
         });
     }
-    if let Some(settings) = gtk::Settings::default() {
+    let scheme = gtk::Settings::default().and_then(|settings| {
         let property = "gtk-interface-color-scheme";
-        if settings.find_property(property).is_some() {
-            let provider = provider.clone();
-            settings.connect_notify_local(Some(property), move |_, _| reload(&provider));
-        }
-    }
-    (provider, monitor)
+        settings.find_property(property)?;
+        let provider = provider.clone();
+        let id = settings.connect_notify_local(Some(property), move |_, _| reload(&provider));
+        Some((settings, id))
+    });
+    Theme { provider, _monitor: monitor, scheme }
+
 }
 pub fn reload(provider: &gtk::CssProvider) {
     let value: Value = fs::read_to_string(path())

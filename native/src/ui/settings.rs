@@ -586,9 +586,9 @@ impl Ui {
         ].into_iter().map(|key| settings[key].clone()).collect::<Vec<_>>();
         if self.settings.palette_preferences.replace(palette.clone()) != palette {
             if settings["palette_source"].as_str() == Some("cover") {
-                theme::update_cover(&self._theme, &self.mini_picture);
+                theme::update_cover(&self.theme.provider, &self.mini_picture);
             }
-            theme::reload(&self._theme);
+            theme::reload(&self.theme.provider);
         }
         if bars_changed {
             theme::repaint_controls();

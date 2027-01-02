@@ -49,8 +49,9 @@ impl Ui {
             ));
             row.append(&label(title, "mix-label"));
             b.set_child(Some(&row));
-            let u = self.clone();
+            let weak_u = Rc::downgrade(self);
             b.connect_clicked(move |source| {
+                let Some(u) = weak_u.upgrade() else { return };
                 if path == "wave" {
                     u.play_personal_wave()
                 } else {
@@ -70,9 +71,12 @@ impl Ui {
             Some("emblem-favorite-symbolic"),
             "library-item",
         );
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         likes.set_widget_name("sidebar-likes");
-        likes.connect_clicked(move |source| u.navigate_from_widget("likes", source));
+        likes.connect_clicked(move |source| {
+            let Some(u) = weak_u.upgrade() else { return };
+            u.navigate_from_widget("likes", source)
+        });
         self.sidebar_items.append(&likes);
         for p in value.as_array().unwrap_or(&vec![]) {
             let b = button(
@@ -82,14 +86,18 @@ impl Ui {
             );
             b.set_tooltip_text(Some(&text(p, "name")));
             let path = format!("/api/playlists/{}", text(p, "id"));
-            let u = self.clone();
+            let weak_u = Rc::downgrade(self);
             let page_path = path.clone();
-            b.connect_clicked(move |source| u.navigate_from_widget(&page_path, source));
+            b.connect_clicked(move |source| {
+                let Some(u) = weak_u.upgrade() else { return };
+                u.navigate_from_widget(&page_path, source)
+            });
             let gesture = gtk::GestureClick::new();
             gesture.set_button(3);
-            let u = self.clone();
+            let weak_u = Rc::downgrade(self);
             let name = text(p, "name");
             gesture.connect_pressed(move |g, _, _, _| {
+                let Some(u) = weak_u.upgrade() else { return };
                 if let Some(w) = g.widget() {
                     u.playlist_menu(path.clone(), name.clone(), &w);
                 }
@@ -120,8 +128,11 @@ impl Ui {
                 let b = button("", None, "library-item");
                 b.set_child(Some(&row));
                 let path = format!("personal:{}", group["id"].as_str().unwrap_or(""));
-                let u = self.clone();
-                b.connect_clicked(move |source| u.navigate_from_widget(&path, source));
+                let weak_u = Rc::downgrade(self);
+                b.connect_clicked(move |source| {
+                    let Some(u) = weak_u.upgrade() else { return };
+                    u.navigate_from_widget(&path, source)
+                });
                 self.personal_sidebar.append(&b);
             }
         }
@@ -539,9 +550,10 @@ impl Ui {
         let create = button("Создать", None, "primary");
         content.append(&create);
         dialog.panel(&content, Some(entry.upcast_ref()));
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         let d = dialog.clone();
         create.connect_clicked(move |_| {
+            let Some(u) = weak_u.upgrade() else { return };
             if !entry.text().trim().is_empty() {
                 let api = u.api.clone();
                 let tx = u.tx.clone();
@@ -673,12 +685,13 @@ impl Ui {
                 row.append(&icon_widget(icon));
                 row.append(&label(title, ""));
                 b.set_child(Some(&row));
-                let u = self.clone();
+                let weak_u = Rc::downgrade(self);
                 let track = t.clone();
                 let menu = pop.clone();
                 let origin = anchor.downgrade();
 
                 b.connect_clicked(move |_| {
+                    let Some(u) = weak_u.upgrade() else { return };
                     if matches!(action, 3 | 4) && let Some(origin) = origin.upgrade() {
                         u.capture_navigation_source(&origin);
                     }
@@ -775,8 +788,9 @@ impl Ui {
             }
             if path.contains("/album") {
                 let b = button("Об альбоме", Some("text-x-generic-symbolic"), "menu-item");
-                let u = self.clone();
+                let weak_u = Rc::downgrade(self);
                 b.connect_clicked(move |_| {
+                    let Some(u) = weak_u.upgrade() else { return };
                     details::show_album(&u.window, u.api.clone(), title.clone(), sub.clone())
                 });
                 actions.append(&b);
@@ -795,9 +809,10 @@ impl Ui {
                 }
             }
             let b = button("Открыть", None, "flat");
-            let u = self.clone();
+            let weak_u = Rc::downgrade(self);
             let menu = pop.clone();
             b.connect_clicked(move |_| {
+                let Some(u) = weak_u.upgrade() else { return };
                 menu.popdown();
                 if let Some(id) = path.strip_prefix("download:").or_else(|| path.strip_prefix("download-track:"))
                     .and_then(|id| id.parse().ok()) {

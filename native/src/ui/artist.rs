@@ -137,13 +137,14 @@ impl Ui {
             Some("media-playlist-shuffle-symbolic"),
             "primary",
         );
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         let seed = if reference.is_empty() {
             json!({"nd_artist_id":local_id})
         } else {
             json!({"artist_ref":reference})
         };
         wave.connect_clicked(move |_| {
+            let Some(u) = weak_u.upgrade() else { return };
             u.request(
                 "wave".into(),
                 "/api/wave/start".into(),
@@ -153,9 +154,10 @@ impl Ui {
         });
         actions.insert(&wave, -1);
         let info = button("Об исполнителе", Some("text-x-generic-symbolic"), "tonal");
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         let artist_name = name.clone();
         info.connect_clicked(move |_| {
+            let Some(u) = weak_u.upgrade() else { return };
             details::show_artist(&u.window, u.api.clone(), artist_name.clone())
         });
         actions.insert(&info, -1);
@@ -195,13 +197,14 @@ impl Ui {
                 });
         let liked = Rc::new(Cell::new(initial));
         set_like_icon(&like, initial);
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         let target = if reference.is_empty() {
             json!({"target_type":"artist","nd_artist_id":local_id,"target_data":{"name":name}})
         } else {
             json!({"target_type":"artist","ref":reference,"target_data":{"name":name}})
         };
-        like.connect_clicked(move |button|{let desired=!liked.get();let (tx,rx)=async_channel::bounded(1);let api=u.api.clone();let target=target.clone();u.net.run(move ||{let r=api.post("/api/star",json!({"targets":[target],"unstar":!desired,"event_id":unique(),"client":"native/0.4"}));let _=tx.send_blocking(r);});let b=button.clone();let state=liked.clone();let u=u.clone();glib::spawn_future_local(async move{match rx.recv().await{Ok(Ok(_))=>{state.set(desired);set_like_icon(&b,desired);let api=u.api.clone();let tx=u.tx.clone();u.net.run(move ||{let _=tx.send_blocking(Event::Stars(api.get("/api/starred")));});},Ok(Err(e))=>u.notice(&e,true),_=>()}});});
+        like.connect_clicked(move |button| {
+                let Some(u) = weak_u.upgrade() else { return };let desired=!liked.get();let (tx,rx)=async_channel::bounded(1);let api=u.api.clone();let target=target.clone();u.net.run(move ||{let r=api.post("/api/star",json!({"targets":[target],"unstar":!desired,"event_id":unique(),"client":"native/0.4"}));let _=tx.send_blocking(r);});let b=button.clone();let state=liked.clone();let u=u.clone();glib::spawn_future_local(async move{match rx.recv().await{Ok(Ok(_))=>{state.set(desired);set_like_icon(&b,desired);let api=u.api.clone();let tx=u.tx.clone();u.net.run(move ||{let _=tx.send_blocking(Event::Stars(api.get("/api/starred")));});},Ok(Err(e))=>u.notice(&e,true),_=>()}});});
         actions.insert(&like, -1);
         self.artist_body.append(&actions);
         let top: Vec<_> = api::tracks(&v["top_tracks"])
@@ -283,10 +286,11 @@ impl Ui {
             self.artist_body.append(&flow);
             if releases.len() > 12 {
                 let more = button("Показать ещё", None, "tonal");
-                let u = self.clone();
+                let weak_u = Rc::downgrade(self);
                 let flow = flow.clone();
                 let offset = Rc::new(Cell::new(12));
                 more.connect_clicked(move |b| {
+                    let Some(u) = weak_u.upgrade() else { return };
                     let start = offset.get();
                     u.append_releases(&flow, &releases, start, 12);
                     offset.set(start + 12);

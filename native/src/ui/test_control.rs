@@ -32,9 +32,10 @@ pub(super) fn install(ui: &Rc<Ui>) {
             }
         }
     });
-    let u = ui.clone();
+    let weak = Rc::downgrade(ui);
     glib::spawn_future_local(async move {
         while let Ok((cmd, reply)) = rx.recv().await {
+            let Some(u) = weak.upgrade() else { break };
             let mut capture = Value::Null;
             match cmd["action"].as_str().unwrap_or("") {
                 "navigation_fence" => {

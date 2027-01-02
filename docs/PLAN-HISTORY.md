@@ -4,6 +4,12 @@
 
 ## 2 января 2027 года
 
+### Подписки окна GTK
+
+2 января 2027, balsam-laptop, Xvfb, отдельный D-Bus. На 8daa4e0 [после уничтожения окна осталось 50 сильных ссылок на Ui](../../evidence/hm-architecture/q0102/reopenold). В [трёх циклах открытия](../../evidence/hm-architecture/q0102/reopen6) освобождались Ui, окно и CSS-провайдер. Повторная активация оставляет одно окно, одно нажатие меняет повтор на один шаг, действие quit снимается, MPRIS регистрируется заново. Владение подписками сосредоточено в [lifetime.rs](../native/src/ui/lifetime.rs), созданием и сигналами панелей занимаются [now_panel](../native/src/ui/now_panel.rs) и [player_bar](../native/src/ui/player_bar.rs). ui.rs уменьшился с 5256 до 4682 строк.
+
+[Исправление 8daa4e0](../../evidence/hm-architecture/q0102/parity1.json) сохранило навигацию. Первый [замер p95](../../evidence/hm-architecture/q0102/bench1.json) превысил порог на 3,5 мс. [Повтор](../../evidence/hm-architecture/q0102/bench1b.json) прошёл, но пересёкся со сборкой. Для панелей проверены [15 шагов](../../evidence/hm-architecture/q0102/parity2.json), [Rust](../../evidence/hm-architecture/q0102/unit2), [ICU](../../evidence/hm-architecture/q0102/icu2) и [Python](../../evidence/hm-architecture/q0102/python2). [Холодный запуск](../../evidence/hm-architecture/q0102/bench2.json) p50 136.0 → 134.1 мс, p95 205.4 → 186.5 мс, пик 122556 КиБ. После замера заменён эквивалентный выход из обработчика drag на оператор ?. Рабочая установка пока прежняя.
+
 ### Выход до входа в Hub
 
 2 января 2027, balsam-laptop, Linux, Xvfb и отдельная сеть. [Сценарий](../native/verify_offline.py) на 4c58e91 с рабочим GTK 96944a716900 [воспроизвёл потерю](../../evidence/hm-architecture/q0102/original.log) шести записей при закрытии без Hub. [Исправленная сборка](../../evidence/hm-architecture/q0102/fixed.log) оставляет playback без изменений до первого входа при пустой очереди. После входа восстановлены порядок, индекс 1, пауза и позиция 1,025 с. Явный сброс через тестовый IPC после входа пережил перезапуск. [Rust](../../evidence/hm-architecture/q0102/unit1) 72, ICU отдельно, [Python](../../evidence/hm-architecture/q0102/python1) 18 и 7 подслучаев. [Навигация](../../evidence/hm-architecture/q0102/parity1.json) совпала. Рабочий Hub не отключали.

@@ -138,13 +138,16 @@ impl Ui {
         if show_tooltip {
             card.set_tooltip_text(Some(title));
         }
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         let route = path.to_string();
         let heading = title.to_owned();
-        card.connect_clicked(move |card| u.navigate_from(&route, &heading, card, &picture));
+        card.connect_clicked(move |card| {
+            let Some(u) = weak_u.upgrade() else { return };
+            u.navigate_from(&route, &heading, card, &picture)
+        });
         let gesture = gtk::GestureClick::new();
         gesture.set_button(3);
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         let data = Item::Card {
             title: title.into(),
             sub: subtitle.into(),
@@ -152,6 +155,7 @@ impl Ui {
             cover: cover.into(),
         };
         gesture.connect_pressed(move |g, _, x, y| {
+            let Some(u) = weak_u.upgrade() else { return };
             if let Some(anchor) = g.widget() {
                 u.context_item(data.clone(), 0, &anchor, x, y);
             }
@@ -438,8 +442,11 @@ impl Ui {
     }
 
     fn search_track(self: &Rc<Self>, index: usize, track: &Track) -> gtk::Widget {
-        let u = self.clone();
-        self.track_action_row(index, track, move || u.activate_or_toggle(index))
+        let weak_u = Rc::downgrade(self);
+        self.track_action_row(index, track, move || {
+            let Some(u) = weak_u.upgrade() else { return };
+            u.activate_or_toggle(index)
+        })
     }
 
     pub(super) fn track_row_frame(
@@ -507,9 +514,12 @@ impl Ui {
         row.append(&like);
         let more = icon_button("view-more-symbolic", "Действия с треком", "flat");
         more.add_css_class("row-action");
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         let data = Item::Track(track.clone());
-        more.connect_clicked(move |b| u.context_item(data.clone(), index, b.upcast_ref(), 0., 0.));
+        more.connect_clicked(move |b| {
+            let Some(u) = weak_u.upgrade() else { return };
+            u.context_item(data.clone(), index, b.upcast_ref(), 0., 0.)
+        });
         let duration = label(&track.duration_s.map(time_text).unwrap_or_else(|| "—".into()), "small muted");
         duration.set_xalign(1.);
         duration.set_width_chars(5);
@@ -526,9 +536,10 @@ impl Ui {
         let click = gtk::GestureClick::new();
         click.set_button(3);
         click.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         let data = Item::Track(track.clone());
         click.connect_pressed(move |g, _, x, y| {
+            let Some(u) = weak_u.upgrade() else { return };
             if let Some(anchor) = g.widget() {
                 g.set_state(gtk::EventSequenceState::Claimed);
                 u.context_item(data.clone(), index, &anchor, x, y);

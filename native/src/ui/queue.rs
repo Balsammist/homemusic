@@ -536,8 +536,9 @@ impl Ui {
         self.queue_model.replace(Some(model.clone()));
         let selection = gtk::NoSelection::new(Some(model));
         let factory = gtk::SignalListItemFactory::new();
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         factory.connect_setup(move |_, obj| {
+            let Some(u) = weak_u.upgrade() else { return };
             let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
             let group = vbox(0);
             let heading = hbox(8);
@@ -550,8 +551,11 @@ impl Ui {
             section.set_hexpand(true);
             heading.append(&section);
             let clear = button("Очистить", None, "flat queue-clear");
-            let ui = u.clone();
-            clear.connect_clicked(move |_| ui.clear_manual_queue());
+            let weak_ui = Rc::downgrade(&u);
+            clear.connect_clicked(move |_| {
+                let Some(ui) = weak_ui.upgrade() else { return };
+                ui.clear_manual_queue()
+            });
             heading.append(&clear);
             group.append(&heading);
             let row = hbox(12);
@@ -617,8 +621,9 @@ impl Ui {
             let remove = icon_button("window-close-symbolic", "Убрать из очереди", "flat");
             row.append(&remove);
             let weak = item.downgrade();
-            let ui = u.clone();
+            let weak_ui = Rc::downgrade(&u);
             remove.connect_clicked(move |_| {
+                let Some(ui) = weak_ui.upgrade() else { return };
                 if let Some(item) = weak.upgrade() {
                     if let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() {
                         if let QueueRow::Track(index, _) = *obj.borrow::<QueueRow>() {
@@ -631,8 +636,9 @@ impl Ui {
             context.set_button(3);
             context.set_propagation_phase(gtk::PropagationPhase::Capture);
             let weak = item.downgrade();
-            let ui = u.clone();
+            let weak_ui = Rc::downgrade(&u);
             context.connect_pressed(move |g, _, x, y| {
+                let Some(ui) = weak_ui.upgrade() else { return };
                 if let Some(item) = weak.upgrade() {
                     if let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() {
                         if let QueueRow::Track(index, track) = &*obj.borrow::<QueueRow>()
@@ -647,8 +653,9 @@ impl Ui {
             row.add_controller(context);
             let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
             let weak = item.downgrade();
-            let ui = u.clone();
+            let weak_ui = Rc::downgrade(&u);
             drop.connect_drop(move |target, value, _, y| {
+                let Some(ui) = weak_ui.upgrade() else { return false };
                 let Ok(value) = value.get::<String>() else {
                     return false;
                 };
@@ -689,8 +696,9 @@ impl Ui {
             group.append(&row);
             item.set_child(Some(&group));
         });
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         factory.connect_bind(move |_, obj| {
+            let Some(u) = weak_u.upgrade() else { return };
             let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
             let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
                 return;

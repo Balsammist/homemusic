@@ -57,14 +57,30 @@ const XML: &str = r#"<node>
 
 pub(super) struct Mpris {
     connection: gio::DBusConnection,
-    _owner: gio::OwnerId,
-    _objects: Vec<gio::RegistrationId>,
+    owner: Option<gio::OwnerId>,
+    objects: Vec<gio::RegistrationId>,
     last: RefCell<String>,
 }
+impl Drop for Mpris {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            gio::bus_unown_name(owner);
+        }
+        for id in self.objects.drain(..) {
+            let _ = self.connection.unregister_object(id);
+        }
+    }
+}
+
 pub(super) fn install(ui: &Rc<Ui>) -> Option<Mpris> {
     let connection = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
     let node = gio::DBusNodeInfo::for_xml(XML).ok()?;
-    let mut objects = vec![];
+    let mut mpris = Mpris {
+        connection: connection.clone(),
+        owner: None,
+        objects: Vec::new(),
+        last: RefCell::new(String::new()),
+    };
     for name in [ROOT, PLAYER] {
         let info = node.lookup_interface(name)?;
         let weak = Rc::downgrade(ui);
@@ -207,11 +223,11 @@ pub(super) fn install(ui: &Rc<Ui>) -> Option<Mpris> {
             })
             .build()
             .ok()?;
-        objects.push(id);
+        mpris.objects.push(id);
     }
     let weak = Rc::downgrade(ui);
     let ready = weak.clone();
-    objects.push(
+    mpris.objects.push(
         connection
             .register_object(PATH, &node.lookup_interface(QUEUE)?)
             .method_call(move |_, _, _, _, method, args, invocation| {
@@ -298,12 +314,8 @@ pub(super) fn install(ui: &Rc<Ui>) -> Option<Mpris> {
         |_, _| {},
         |_, _| {},
     );
-    Some(Mpris {
-        connection,
-        _owner: owner,
-        _objects: objects,
-        last: RefCell::new(String::new()),
-    })
+    mpris.owner = Some(owner);
+    Some(mpris)
 }
 
 type QueueRow = (u32, String, String, String, String, bool);

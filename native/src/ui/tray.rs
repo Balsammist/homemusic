@@ -1,7 +1,7 @@
 //! StatusNotifierItem for the desktop tray, using GTK's session bus connection.
 use gtk::{gdk_pixbuf::Pixbuf, gio, glib, prelude::*};
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     rc::Rc,
 };
 
@@ -143,7 +143,7 @@ pub(super) fn install(
     previous: &gtk::Button,
     next: &gtk::Button,
     present: bool,
-) {
+) -> Option<Box<dyn FnOnce()>> {
     let tray = Rc::new(Tray {
         window: ui.window.downgrade(),
         ready: Cell::new(false),
@@ -177,7 +177,7 @@ pub(super) fn install(
     }
     let Some(connection) = app.dbus_connection() else {
         tray.set_ready(false);
-        return;
+        return None;
     };
     let interface = |xml, name| {
         gio::DBusNodeInfo::for_xml(xml)
@@ -225,7 +225,7 @@ pub(super) fn install(
         .build();
     let Ok(menu) = menu else {
         tray.set_ready(false);
-        return;
+        return None;
     };
     let t = tray.clone();
     let play = ui.play_button.downgrade();
@@ -272,7 +272,7 @@ pub(super) fn install(
     let Ok(object) = object else {
         let _ = connection.unregister_object(menu);
         tray.set_ready(false);
-        return;
+        return None;
     };
     let t = tray.clone();
     let signals = connection.subscribe_to_signal(
@@ -298,14 +298,12 @@ pub(super) fn install(
         move |bus, _, owner| t.register(bus, owner.into()),
         move |_, _| tray.invalidate(),
     );
-    let registrations = RefCell::new(Some((watcher, signals, object, menu)));
-    app.connect_shutdown(move |_| {
-        if let Some((watcher, _signals, object, menu)) = registrations.take() {
-            gio::bus_unwatch_name(watcher);
-            let _ = connection.unregister_object(object);
-            let _ = connection.unregister_object(menu);
-        }
-    });
+    Some(Box::new(move || {
+        gio::bus_unwatch_name(watcher);
+        drop(signals);
+        let _ = connection.unregister_object(object);
+        let _ = connection.unregister_object(menu);
+    }))
 }
 
 fn icon_pixmaps() -> Vec<(i32, i32, Vec<u8>)> {

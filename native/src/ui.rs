@@ -1,3 +1,7 @@
+mod lifetime;
+mod player_bar;
+mod navigation_controls;
+mod now_panel;
 mod test_control;
 mod mixes;
 mod artist;
@@ -286,8 +290,7 @@ struct Ui {
     cover_bindings: RefCell<HashMap<usize, (glib::WeakRef<gtk::Picture>, String)>>,
     cover_retries: RefCell<HashMap<String, u8>>,
     mpris: RefCell<Option<mpris::Mpris>>,
-    _theme: gtk::CssProvider,
-    _monitor: Option<gio::FileMonitor>,
+    theme: theme::Theme,
     test: bool,
     pins: RefCell<HashMap<String, pins::Pin>>,
     active_rows: RefCell<Vec<glib::WeakRef<gtk::ListItem>>>,
@@ -366,10 +369,14 @@ pub fn build(app: &gtk::Application, present: bool) {
         }
         return;
     }
+    create_window(app, present);
+}
+
+fn create_window(app: &gtk::Application, present: bool) -> Option<Rc<Ui>> {
     if let Some(settings) = gtk::Settings::default() {
         settings.set_gtk_theme_name(Some("Adwaita"));
     }
-    let (provider, monitor) = theme::install();
+    let theme = theme::install();
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title(if std::env::var_os("HOMEMUSIC_TEST").is_some() {
@@ -797,348 +804,61 @@ pub fn build(app: &gtk::Application, present: bool) {
     status_loader.set_margin_top(16);
     status_loader.set_can_target(false);
     page_surface.add_overlay(&status_loader);
-    let panel = vbox(15);
-    panel.add_css_class("now-panel");
-    let panel_revealer = gtk::Revealer::new();
-    // Horizontal collapse must be configured even when initially hidden. The GTK
-    // default vertical transition retains the child's full width when closed.
-    panel_revealer.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
-    let (right_surface, right_handle, right_drag) = layout::resizable(&panel, false);
-    panel_revealer.set_child(Some(&right_surface));
-    let right_width = read_pref("right_panel_width")
-        .as_i64()
-        .unwrap_or(280)
-        .clamp(240, 480) as i32;
-    panel.set_width_request(right_width);
-    panel.set_hexpand(false);
-    panel_revealer.set_hexpand(false);
-    body.append(&panel_revealer);
-    let panel_head = hbox(8);
-    let panel_stack = gtk::Stack::new();
-    panel_stack.set_vexpand(true);
-    let tabs = hbox(2);
-    tabs.add_css_class("panel-tabs");
-    tabs.set_hexpand(true);
-    let mut panel_tabs = vec![];
-    let mut first_tab: Option<gtk::ToggleButton> = None;
-    for (name, title) in [
-        ("now", "Сейчас играет"),
-        ("queue", "Очередь"),
-        ("history", "История"),
-    ] {
-        let b = gtk::ToggleButton::new();
-        b.set_widget_name(&format!("panel-tab-{name}"));
-        let l = label(title, "small");
-        l.set_wrap(true);
-        l.set_max_width_chars(8);
-        l.set_justify(gtk::Justification::Center);
-        l.set_xalign(0.5);
-        b.set_child(Some(&l));
-        b.set_hexpand(true);
-        if let Some(first) = &first_tab {
-            b.set_group(Some(first));
-        } else {
-            first_tab = Some(b.clone());
-            b.set_active(true);
-        }
-        tabs.append(&b);
-        panel_tabs.push((b, name));
-    }
-    panel_head.set_margin_start(20);
-    panel_head.set_margin_end(20);
-    panel_head.append(&tabs);
-    panel.append(&panel_head);
-    let details_panel = vbox(14);
-    details_panel.set_margin_start(20);
-    details_panel.set_margin_end(20);
-    let now_scroll = gtk::ScrolledWindow::builder()
-        .vexpand(true)
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&details_panel)
-        .build();
-    panel_stack.add_titled(&now_scroll, Some("now"), "Сейчас играет");
-    let queue_panel = vbox(8);
-
-    queue_panel.set_vexpand(true);
-    panel_stack.add_titled(&queue_panel, Some("queue"), "Очередь");
-    let history_panel = vbox(8);
-    panel_stack.add_titled(&history_panel, Some("history"), "История");
-    let panel_stage = motion::Stage::wrap(&panel_stack);
-    panel_stage.add_css_class("panel-motion-stage");
-    panel_stage.set_vexpand(true);
-    panel.append(&panel_stage);
-    let art = gtk::Overlay::new();
-    art.add_css_class("art-panel");
-    art.set_overflow(gtk::Overflow::Hidden);
-    let now_symbol = label("♫", "art-symbol");
-    now_symbol.set_height_request(180);
-    art.set_child(Some(&now_symbol));
-    let now_picture = gtk::Picture::new();
-    now_picture.set_content_fit(gtk::ContentFit::Cover);
-    now_picture.set_can_shrink(true);
-    now_picture.set_size_request(180, 180);
-    now_picture.set_visible(false);
-    now_picture.add_css_class("cover");
-    art.add_overlay(&now_picture);
-    let art_frame = gtk::AspectFrame::new(0.5, 0.5, 1., false);
-    art_frame.set_child(Some(&art));
-    details_panel.append(&art_frame);
-    let now_title = label("Ничего не играет", "now-title");
-    now_title.set_widget_name("now-track-title");
-    now_title.set_wrap(true);
-    now_title.set_lines(2);
-    now_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    let track_identity = hbox(4);
-    let like_button = icon_button("emblem-favorite-symbolic", "В любимое", "flat now-like");
-    like_button.set_sensitive(false);
-    like_button.set_valign(gtk::Align::Center);
-    like_button.set_widget_name("now-like");
-    let track_details = vbox(4);
-    track_details.set_hexpand(true);
-    track_identity.add_css_class("now-track-details");
-    track_details.append(&now_title);
-    track_identity.append(&track_details);
-    track_identity.append(&like_button);
-    details_panel.append(&track_identity);
-    let now_byline = layout::priority_line(6);
-    track_details.append(&now_byline);
-    let now_artist = label("", "now-byline-text");
-    now_artist.set_visible(false);
-    now_artist.set_single_line_mode(true);
-    now_artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    now_artist.set_valign(gtk::Align::Center);
-    now_byline.append(&now_artist);
-    let now_separator = metadata_dot();
-    now_separator.set_visible(false);
-    now_separator.set_valign(gtk::Align::Center);
-    now_byline.append(&now_separator);
-    let now_album = label("", "now-byline-text now-byline-album");
-    now_album.set_widget_name("now-track-album");
-    now_album.set_visible(false);
-    now_album.set_single_line_mode(true);
-    now_album.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    now_album.set_valign(gtk::Align::Center);
-    now_byline.append(&now_album);
-    let now_lyrics = lyric_display::NowLyrics::new();
-    // Keep the top of the lyric preview and the bottom of the artist card
-    // fixed. The expandable card gives up room as the preview wraps.
-    let now_extra = vbox(14);
-    now_extra.set_valign(gtk::Align::Start);
-    now_extra.set_vexpand(false);
-    now_extra.append(now_lyrics.widget());
-    details_panel.append(&now_extra);
-    let source_label = label("", "now-source");
-    source_label.set_widget_name("now-source-caption");
-    source_label.set_single_line_mode(true);
-    source_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    source_label.set_visible(false);
-    let source_button = button("Источник аудио", None, "now-action now-source-action");
-    source_button.set_widget_name("now-source-action");
-    set_action_label(&source_button, "Источник аудио");
-    let source_row = hbox(8);
-    let source_glyph = gtk::Overlay::new();
-    source_glyph.set_size_request(24, 24);
-    source_glyph.set_valign(gtk::Align::Center);
-    let source_icon = symbol("audio-volume-high-symbolic");
-    source_glyph.set_child(Some(&source_icon));
-    source_row.append(&source_glyph);
-    source_row.set_valign(gtk::Align::Center);
-    let source_text = hbox(6);
-    source_text.set_hexpand(true);
-    source_text.set_valign(gtk::Align::Center);
-    let source_title = label("Источник", "");
-    source_title.set_widget_name("now-source-title");
-    source_title.set_valign(gtk::Align::Baseline);
-    source_label.set_valign(gtk::Align::Baseline);
-    source_text.append(&source_title);
-    let source_downloading = material::loading_indicator(14);
-    source_downloading.set_visible(false);
-    source_downloading.set_tooltip_text(Some("Скачивается"));
-    source_downloading.set_valign(gtk::Align::Center);
-    source_downloading.set_halign(gtk::Align::Center);
-    source_glyph.add_overlay(&source_downloading);
-    source_text.append(&source_label);
-    source_row.append(&source_text);
-    source_button.set_child(Some(&source_row));
-    let about_track = button("О треке", Some("text-x-generic-symbolic"), "now-action");
-    let now_artist_card = artist_preview::ArtistCard::new();
-    if let Some(row) = about_track.child() {
-        row.set_halign(gtk::Align::Start);
-    }
-    let now_actions = vbox(2);
-    now_actions.add_css_class("now-actions");
-    now_actions.append(&source_button);
-    now_actions.append(&about_track);
-    now_extra.append(&now_actions);
-    now_extra.append(&now_artist_card.widget);
-    let extra = now_extra.downgrade();
-    now_artist_card.widget.connect_visible_notify(move |card| {
-        if let Some(extra) = extra.upgrade() {
-            extra.set_height_request(if card.is_visible() { 348 } else { -1 });
-        }
-    });
-    let panel_space = vbox(0);
-    panel_space.set_vexpand(false);
-    details_panel.append(&panel_space);
-    let lyrics = icon_button("lyrics-text-symbolic", "Текст песни · Ctrl+L", "flat");
-    lyrics.set_widget_name("player-lyrics");
-    let player_bar = hbox(12);
-    player_bar.add_css_class("player");
-    root.append(&player_bar);
-    let mini = hbox(12);
-    mini.set_hexpand(false);
-    mini.set_valign(gtk::Align::Center);
-    let mini_picture = gtk::Picture::new();
-    mini_picture.set_size_request(46, 46);
-    mini_picture.set_content_fit(gtk::ContentFit::Cover);
-    mini_picture.add_css_class("cover");
-    mini_picture.set_can_shrink(true);
-    let mini_cover = cover_frame(&mini_picture, 64);
-    mini_cover.set_widget_name("player-track-cover");
-    mini.append(&mini_cover);
-    let mini_text = vbox(2);
-    mini_text.set_valign(gtk::Align::Center);
-    mini_text.set_widget_name("player-track-text");
-    let mini_title = label("Ничего не играет", "track-title");
-    mini_title.set_widget_name("player-track-title");
-    mini_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    let mini_like = icon_button("emblem-favorite-symbolic", "Нравится", "flat");
-    mini_like.set_widget_name("player-like");
-    mini_like.set_sensitive(false);
-    mini_like.set_valign(gtk::Align::Center);
-    let mini_artist = label("", "muted small");
-    mini_artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    mini_text.append(&mini_title);
-    let mini_album = label("", "small muted");
-    mini_album.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    let mini_byline = layout::priority_line(6);
-    mini_byline.append(&mini_artist);
-    let mini_separator = metadata_dot();
-    mini_separator.set_visible(false);
-    mini_album.bind_property("visible", &mini_separator, "visible").build();
-    mini_album.set_visible(false);
-    mini_byline.append(&mini_separator);
-    mini_byline.append(&mini_album);
-    mini_text.append(&mini_byline);
-    mini.append(&mini_text);
-    mini.append(&mini_like);
-    // Keep the side allocations stable as the current title and album change.
-    // Inside the slot the heart follows the text, until the text fills the slot.
-    let mini_slot = gtk::Overlay::new();
-    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    spacer.set_size_request(248, 64);
-    mini_slot.set_child(Some(&spacer));
-    mini_slot.add_overlay(&mini);
-    mini_slot.set_clip_overlay(&mini, true);
-    player_bar.append(&mini_slot);
-    let transport = vbox(2);
-    transport.set_hexpand(true);
-    let controls = hbox(6);
-    controls.set_halign(gtk::Align::Center);
-    let material::TrackControls { row: track_controls, previous, play: play_button, next, face: play_face } =
-        material::TrackControls::new("player");
-    let shuffle_player = gtk::ToggleButton::new();
-    material::transport_mode_icon(shuffle_player.upcast_ref(), "media-playlist-shuffle-symbolic");
-    shuffle_player.set_widget_name("player-shuffle");
-    set_action_label(shuffle_player.upcast_ref(), "Перемешивание выключено");
-    let repeat_player = gtk::Button::new();
-    let repeat_icon = material::transport_mode_icon(&repeat_player, "media-playlist-repeat-symbolic");
-    repeat_player.set_widget_name("player-repeat");
-    set_action_label(&repeat_player, "Повтор выключен");
-    controls.append(&shuffle_player);
-    controls.append(&track_controls);
-    controls.append(&repeat_player);
-    transport.append(&controls);
-    let timeline = hbox(10);
-    timeline.set_widget_name("player-progress");
-    let position = label("0:00", "small muted");
-    let duration = label("0:00", "small muted");
-    for clock in [&position, &duration] {
-        clock.add_css_class("player-clock");
-        clock.set_width_chars(7);
-        clock.set_max_width_chars(7);
-        clock.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        clock.set_xalign(0.5);
-    }
-    let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 1.);
-    seek.set_hexpand(true);
-    seek.set_draw_value(false);
-    timeline.append(&position);
-    let playback_timeline = timeline::Timeline::default();
-    timeline.append(&material::slider(&seek, &playback_timeline));
-    timeline.append(&duration);
-    transport.append(&timeline);
-    player_bar.append(&transport);
-    let volume_row = hbox(4);
-    volume_row.set_halign(gtk::Align::End);
-    volume_row.set_valign(gtk::Align::Center);
-    volume_row.append(&lyrics);
-    let volume_button = icon_button("audio-volume-high-symbolic", "Отключить звук", "flat");
-    volume_button.set_widget_name("volume-mute");
-    volume_row.append(&volume_button);
-    let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 100., 1.);
-    volume.set_increments(1., 3.);
-    volume.set_draw_value(false);
-    volume.set_widget_name("volume-control");
-    // Older preferences stored linear gain; preserve their audible level.
-    let initial_volume = read_pref("volume_curve_v2").as_f64().unwrap_or_else(|| {
-        read_pref("volume")
-            .as_f64()
-            .map(|v| (v.clamp(0., 100.) / 100.).sqrt() * 100.)
-            .unwrap_or(20.)
-    });
-    volume.set_value(initial_volume.clamp(0., 100.));
-    volume.set_hexpand(false);
-    volume.set_width_request(100);
-    volume.set_tooltip_text(Some("Громкость"));
-    volume_row.append(&material::volume(&volume));
-    let volume_side = hbox(0);
-    volume_side.set_hexpand(false);
-    volume_side.append(&volume_row);
-    // Reserve the same space on both sides of the transport, even when the
-    // right-side lyrics control is hidden or the track text changes.
-    let sides = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
-    sides.add_widget(&mini_slot);
-    sides.add_widget(&volume_side);
-    volume_row.set_hexpand(true);
-    player_bar.append(&volume_side);
+    let now_panel::NowPanel {
+        panel,
+        panel_revealer,
+        right_width,
+        right_handle,
+        right_drag,
+        panel_stack,
+        panel_stage,
+        panel_tabs,
+        queue_panel,
+        history_panel,
+        now_title,
+        now_artist,
+        now_album,
+        now_separator,
+        now_picture,
+        now_symbol,
+        now_lyrics,
+        now_artist_card,
+        like_button,
+        source_icon,
+        source_label,
+        source_downloading,
+        source_button,
+        about_track,
+    } = now_panel::build(&body);
+    let player_bar::PlayerBar {
+        player_bar,
+        mini_picture,
+        mini_title,
+        mini_artist,
+        mini_album,
+        mini_like,
+        lyrics,
+        previous,
+        next,
+        play_button,
+        play_face,
+        repeat_player,
+        repeat_icon,
+        shuffle_player,
+        volume,
+        seek,
+        playback_timeline,
+        position,
+        duration,
+    } = player_bar::build(&root);
     let player = match Player::new() {
         Ok(p) => p,
         Err(e) => {
             status.set_text(&e);
             window.present();
-            return;
+            return None;
         }
     };
-    let sound_before_mute = Rc::new(Cell::new(volume.value().max(1.)));
-    {
-        let control = volume.clone();
-        let remembered = sound_before_mute.clone();
-        volume_button.connect_clicked(move |_| {
-            if control.value() > 0. {
-                control.set_value(0.);
-            } else {
-                control.set_value(remembered.get().min(control.adjustment().upper()));
-            }
-        });
-    }
-    let update_sound = |button: &gtk::Button, muted| {
-        let (icon, action) = if muted {
-            ("audio-volume-muted-symbolic", "Включить звук")
-        } else {
-            ("audio-volume-high-symbolic", "Отключить звук")
-        };
-        set_md_icon(button, icon);
-        button.set_tooltip_text(Some(action));
-        button.update_property(&[gtk::accessible::Property::Label(action)]);
-    };
-    update_sound(&volume_button, volume.value() == 0.);
-    volume.connect_value_changed(move |control| {
-        if control.value() > 0. {
-            sound_before_mute.set(control.value());
-        }
-        update_sound(&volume_button, control.value() == 0.);
-    });
     player.set("volume", &volume.value().to_string());
     if std::env::var_os("HOMEMUSIC_TEST").is_some() && std::env::var_os("HOMEMUSIC_TEST_AUDIO").is_none() {
         player.set("mute", "yes");
@@ -1177,7 +897,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         list,
         title,
         brand_mark,
-        nav_buttons: navs.clone(),
+        nav_buttons: navs,
         switching_nav: Cell::new(false),
         panel_revealer,
         show_details: Cell::new(settings::right_panel_startup()),
@@ -1193,7 +913,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         right_resize_handle: right_handle.clone(),
         right_drag: right_drag.clone(),
         top_bar: bar.clone(),
-        player_bar: player_bar.clone(),
+        player_bar,
         volume_control: volume.clone(),
         more_button,
         more_offset: Cell::new(None),
@@ -1300,8 +1020,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         cover_bindings: RefCell::new(HashMap::new()),
         cover_retries: RefCell::new(HashMap::new()),
         mpris: RefCell::new(None),
-        _theme: provider,
-        _monitor: monitor,
+        theme,
         test: std::env::var_os("HOMEMUSIC_TEST").is_some(),
         pins: RefCell::new(pins::load()),
         active_rows: RefCell::new(vec![]),
@@ -1381,133 +1100,33 @@ pub fn build(app: &gtk::Application, present: bool) {
         continuation_generation: Cell::new(0),
         continuation_restarted: Cell::new(false),
     });
+    navigation_controls::bind(&ui, back, forward, home, create, downloads_jobs, preferences);
+    now_panel::bind(&ui, source_button, about_track);
+    player_bar::bind(&ui, &previous, &next, repeat_icon);
     cover_viewer::install(&ui);
     layout::install(&ui, &sidebar_handle, &sidebar_drag, true);
     layout::install(&ui, &right_handle, &right_drag, false);
     {
-        let weak = Rc::downgrade(&ui);
-        ui.now_picture.connect_scale_factor_notify(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                ui.refresh_player_cover();
-            }
+        let weak_u = Rc::downgrade(&ui);
+        ui.more_button.connect_clicked(move |_| {
+            let Some(u) = weak_u.upgrade() else { return };
+            u.load_more()
         });
     }
     {
-        let u = ui.clone();
-        ui.more_button.connect_clicked(move |_| u.load_more());
-    }
-    {
-        let u = ui.clone();
-        library_toggle.connect_toggled(move |b| {
-            if u.updating_panels.get() {
-                return;
-            }
-            u.sidebar_requested.set(b.is_active());
-            if b.is_active() && u.compact_layout() {
-                u.show_details.set(Some(false));
-            }
-            u.update_panels();
-        });
-    }
-    {
-        let u = ui.clone();
-        source_button.connect_clicked(move |_| {
-            if let Some(t) = u.current.borrow().clone() {
-                u.source_dialog(&t);
-            }
-        });
-    }
-    {
-        let u = ui.clone();
+        let weak_u = Rc::downgrade(&ui);
         album_article.connect_clicked(move |_| {
+            let Some(u) = weak_u.upgrade() else { return };
             if let Some((title, artist)) = u.album_info.borrow().clone() {
                 details::show_album(&u.window, u.api.clone(), title, artist);
             }
         });
     }
     motion::apply(&ui.window.clone().upcast(), ui.motion_mode.get());
-    if let Some(settings) = gtk::Settings::default() {
-        let weak = Rc::downgrade(&ui);
-        settings.connect_gtk_enable_animations_notify(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                ui.apply_transport_motion(&read_pref("transport_motion"));
-            }
-        });
-    }
     {
-        let u = ui.clone();
-        mini_like.connect_clicked(move |_| {
-            if let Some(t) = u.current.borrow().clone() {
-                u.favorite(&t, !t.liked);
-            }
-        });
-    }
-    {
-        let u = ui.clone();
-        about_track.connect_clicked(move |_| {
-            if let Some(t) = u.current.borrow().clone() {
-                u.open_track_info(t);
-            }
-        });
-    }
-    {
-        let u = ui.clone();
-        let weak = Rc::downgrade(&u);
-        u.now_artist_card.button.connect_clicked(move |_| {
-            let Some(u) = weak.upgrade() else { return };
-            let track = u.current.borrow().clone();
-            if let Some(t) = track {
-                details::show_artist(&u.window, u.api.clone(), t.artist);
-            }
-        });
-        let weak = Rc::downgrade(&u);
-        u.now_artist_card.open.connect_clicked(move |_| {
-            let Some(u) = weak.upgrade() else { return };
-            let track = u.current.borrow().clone();
-            if let Some(track) = track {
-                u.capture_navigation_source(&u.now_artist_card.widget);
-                u.open_artist(&track);
-            }
-        });
-        let weak = Rc::downgrade(&u);
-        u.now_artist_card.widget.connect_map(move |_| {
-            if let Some(u) = weak.upgrade() && let Some(track) = u.current.borrow().as_ref() {
-                u.now_artist_card.populate(&u, track);
-            }
-        });
-    }
-    {
-        let u = ui.clone();
-        panel_button.connect_clicked(move |_| {
-            if u.panel_revealer.reveals_child() {
-                u.show_details.set(Some(false));
-                u.update_panels();
-            } else {
-                let tab = u
-                    .panel_stack
-                    .visible_child_name()
-                    .unwrap_or_else(|| "now".into());
-                u.select_panel(&tab);
-            }
-        });
-    }
-    {
-        let u = ui.clone();
-        ui.panel_stack.connect_visible_child_notify(move |stack| {
-            for (button, name) in &u.panel_tabs {
-                button.set_active(stack.visible_child_name().as_deref() == Some(name.as_str()));
-            }
-            if stack.visible_child_name().as_deref() == Some("history") {
-                u.fill_history_panel();
-            } else if stack.visible_child_name().as_deref() == Some("queue") {
-                u.open_queue_panel();
-            }
-            u.update_panel_button();
-        });
-    }
-    {
-        let u = ui.clone();
+        let weak_u = Rc::downgrade(&ui);
         playlist_manage.connect_clicked(move |b| {
+            let Some(u) = weak_u.upgrade() else { return };
             let path = u.page.route().clone();
             if path.starts_with("/api/playlists/") {
                 u.playlist_menu(path, u.title.text().to_string(), b.upcast_ref());
@@ -1515,18 +1134,13 @@ pub fn build(app: &gtk::Application, present: bool) {
         });
     }
     {
-        let u = ui.clone();
+        let weak_u = Rc::downgrade(&ui);
         ui.artist_view
             .vadjustment()
-            .connect_value_changed(move |_| u.flush_artist_covers());
-    }
-    for (button, name) in panel_tabs {
-        let u = ui.clone();
-        button.connect_toggled(move |b| {
-            if b.is_active() && u.panel_stack.visible_child_name().as_deref() != Some(name) {
-                u.select_panel(name);
-            }
-        });
+            .connect_value_changed(move |_| {
+                let Some(u) = weak_u.upgrade() else { return };
+                u.flush_artist_covers()
+            });
     }
     ui.install_factory();
     ui.install_queue_list();
@@ -1551,8 +1165,9 @@ pub fn build(app: &gtk::Application, present: bool) {
         });
     }
     for filter in [&search_scope, &search_kind] {
-        let u = ui.clone();
+        let weak_u = Rc::downgrade(&ui);
         filter.connect_selected_notify(move |_| {
+            let Some(u) = weak_u.upgrade() else { return };
             u.search_kind.set_visible(u.search_scope.selected() == 0);
             let query = u.search.text().trim().to_string();
             if !query.is_empty() && u.page.route().starts_with("search") {
@@ -1561,8 +1176,9 @@ pub fn build(app: &gtk::Application, present: bool) {
         });
     }
     {
-        let u = ui.clone();
+        let weak_u = Rc::downgrade(&ui);
         sort.connect_selected_notify(move |s| {
+            let Some(u) = weak_u.upgrade() else { return };
             if u.restoring_list.get() {
                 return;
             }
@@ -1609,23 +1225,6 @@ pub fn build(app: &gtk::Application, present: bool) {
     }
 
     {
-        let u = ui.clone();
-        swipe::install(&ui);
-        back.connect_clicked(move |_| u.history_step(-1));
-    }
-    {
-        let u = ui.clone();
-        forward.connect_clicked(move |_| u.history_step(1));
-    }
-    {
-        let u = ui.clone();
-        home.connect_clicked(move |_| u.navigate("home", false));
-    }
-    {
-        let u = ui.clone();
-        create.connect_clicked(move |_| u.create_playlist());
-    }
-    {
         let u = Rc::downgrade(&ui);
         album_download.connect_clicked(move |_| {
             let Some(u) = u.upgrade() else { return };
@@ -1645,92 +1244,9 @@ pub fn build(app: &gtk::Application, present: bool) {
         });
     }
     {
-        let weak = Rc::downgrade(&ui);
-        downloads_jobs.connect_clicked(move |source| {
-            if let Some(u) = weak.upgrade() {
-                let route = if u.page.route().as_str() == "downloads" { "download_jobs" } else { "downloads" };
-                u.navigate_from_widget(route, source);
-            }
-        });
-    }
-    {
-        let u = ui.clone();
-        preferences.connect_clicked(move |source| {
-            if u.page.route().as_str() == "settings" {
-                if u.history_index.get() == 0 {
-                    u.navigate("home", false);
-                } else {
-                    u.history_step(-1);
-                }
-            } else {
-                u.navigate_from_widget("settings", source);
-            }
-        });
-    }
-    {
-        let u = ui.clone();
-        lyrics.connect_clicked(move |_| {
-            if let Some(track) = u.current.borrow().clone() {
-                u.open_details(track);
-            }
-        });
-    }
-    {
-        let weak = Rc::downgrade(&ui);
-        ui.now_lyrics.widget().connect_clicked(move |_| {
-            if let Some(ui) = weak.upgrade()
-                && let Some(track) = ui.current.borrow().clone()
-            {
-                ui.open_details(track);
-            }
-        });
-    }
-    {
-        let u = ui.clone();
-        repeat_player.connect_clicked(move |b| {
-            let mode = (u.repeat.get() + 1) % 3;
-            u.repeat.set(mode);
-            repeat_icon.set_text(glyph(if mode == 2 {
-                "repeat-one"
-            } else {
-                "media-playlist-repeat-symbolic"
-            }));
-            if mode == 0 {
-                b.remove_css_class("selected")
-            } else {
-                b.add_css_class("selected")
-            }
-            set_action_label(b, match mode {
-                1 => "Повтор всей очереди",
-                2 => "Повтор трека",
-                _ => "Повтор выключен",
-            });
-        });
-    }
-    {
-        let u = ui.clone();
-        shuffle_player.connect_toggled(move |b| {
-            set_action_label(b.upcast_ref(), if b.is_active() {
-                "Перемешивание включено"
-            } else {
-                "Перемешивание выключено"
-            });
-            u.set_shuffle(b.is_active());
-        });
-    }
-
-    *ui.mpris.borrow_mut() = mpris::install(&ui);
-    for (b, key) in navs {
-        let u = ui.clone();
-        b.connect_toggled(move |b| {
-            if b.is_active() && !u.switching_nav.get() {
-                u.navigate_from_widget(&key, b);
-            }
-        });
-    }
-    {
-        let u = ui.clone();
+        let weak_u = Rc::downgrade(&ui);
         refresh.connect_clicked(move |_| {
+            let Some(u) = weak_u.upgrade() else { return };
             let key = u.page.route().clone();
             u.navigate(&key, true);
         });
@@ -1745,14 +1261,6 @@ pub fn build(app: &gtk::Application, present: bool) {
     }
     ui.bind_mix_controls();
     {
-        let ui = Rc::downgrade(&ui);
-        glib::timeout_add_seconds_local(6, move || {
-            let Some(ui) = ui.upgrade() else { return glib::ControlFlow::Break };
-            ui.flush_offers();
-            glib::ControlFlow::Continue
-        });
-    }
-    {
         let weak = Rc::downgrade(&ui);
         ui.wave_relax_language.connect_clicked(move |_| {
             if let Some(u) = weak.upgrade() {
@@ -1766,8 +1274,9 @@ pub fn build(app: &gtk::Application, present: bool) {
         });
     }
     {
-        let u = ui.clone();
+        let weak_u = Rc::downgrade(&ui);
         mix_button.connect_clicked(move |_| {
+            let Some(u) = weak_u.upgrade() else { return };
             let route = u.page.route().clone();
             if u.toggle_collection(&route) { return; }
             let first = u.items.borrow().iter().position(|i| matches!(i, Item::Track(_)));
@@ -1779,12 +1288,16 @@ pub fn build(app: &gtk::Application, present: bool) {
         });
     }
     {
-        let u = ui.clone();
-        queue_button.connect_clicked(move |_| u.show_queue());
+        let weak_u = Rc::downgrade(&ui);
+        queue_button.connect_clicked(move |_| {
+            let Some(u) = weak_u.upgrade() else { return };
+            u.show_queue()
+        });
     }
     {
-        let u = ui.clone();
+        let weak_u = Rc::downgrade(&ui);
         shuffle.connect_clicked(move |_| {
+            let Some(u) = weak_u.upgrade() else { return };
             let mut q: Vec<_> = u
                 .items
                 .borrow()
@@ -1816,70 +1329,17 @@ pub fn build(app: &gtk::Application, present: bool) {
         });
     }
     {
-        let u = ui.clone();
-        import_button.connect_clicked(move |_| u.import_dialog());
-    }
-    {
-        let u = ui.clone();
-        ui.play_button.connect_clicked(move |button| {
-            if button.is_sensitive() {
-                u.toggle_play();
-            }
+        let weak_u = Rc::downgrade(&ui);
+        import_button.connect_clicked(move |_| {
+            let Some(u) = weak_u.upgrade() else { return };
+            u.import_dialog()
         });
     }
     {
-        let u = ui.clone();
-        previous.connect_clicked(move |_| {
-            if u.player.number("time-pos") > 3. {
-                u.seek_to(0.);
-            } else if u.index.get() > 0 {
-                u.advance_to(u.index.get() - 1, false);
-            }
-        });
-    }
-    {
-        let u = ui.clone();
-        next.connect_clicked(move |_| u.next(false));
-    }
-    {
-        let u = ui.clone();
-        volume.connect_value_changed(move |s| u.player.set("volume", &s.value().to_string()));
-    }
-    ui.install_seek();
-    ui.apply_seek_step();
-    {
-        let u = ui.clone();
-        ui.like_button.connect_clicked(move |_| {
-            let t = u.current.borrow().clone();
-            if let Some(t) = t {
-                u.favorite(&t, !t.liked);
-            }
-        });
-    }
-    {
-        let u = ui.clone();
-        ui.list.connect_activate(move |_, p| u.activate(p as usize));
-    }
-    {
-        let u = Rc::downgrade(&ui);
-        glib::timeout_add_local(Duration::from_millis(500), move || {
-            if let Some(u) = u.upgrade() {
-                u.tick();
-                glib::ControlFlow::Continue
-            } else {
-                glib::ControlFlow::Break
-            }
-        });
-    }
-    ui.install_shortcuts(&ui.window);
-    if let Some(app) = ui.window.application() {
-        let weak = Rc::downgrade(&ui);
-        app.connect_window_added(move |_, window| {
-            if let Some(ui) = weak.upgrade()
-                && window != ui.window.upcast_ref::<gtk::Window>()
-            {
-                ui.install_shortcuts(window);
-            }
+        let weak_u = Rc::downgrade(&ui);
+        ui.list.connect_activate(move |_, p| {
+            let Some(u) = weak_u.upgrade() else { return };
+            u.activate(p as usize)
         });
     }
     autoscroll::install(&ui.window);
@@ -1896,8 +1356,9 @@ pub fn build(app: &gtk::Application, present: bool) {
     }
 
     {
-        let u = ui.clone();
+        let weak_u = Rc::downgrade(&ui);
         search::bind_link(&ui.title, move || {
+            let Some(u) = weak_u.upgrade() else { return };
             let album = u.album_info.borrow().clone();
             if let Some((title, artist)) = album {
                 details::show_album(&u.window, u.api.clone(), title, artist);
@@ -1907,8 +1368,9 @@ pub fn build(app: &gtk::Application, present: bool) {
         });
     }
     {
-        let u = ui.clone();
+        let weak_u = Rc::downgrade(&ui);
         search::bind_link(&ui.subtitle, move || {
+            let Some(u) = weak_u.upgrade() else { return };
             // Drop the RefCell guard before navigation resets album metadata.
             let artist = u.album_artist.borrow().clone();
             if let Some(track) = artist {
@@ -1918,56 +1380,8 @@ pub fn build(app: &gtk::Application, present: bool) {
         });
     }
 
-    // Reserve only the two navigation buttons; do not compete with primary drags.
-    for (button, direction) in [(8, -1), (9, 1)] {
-        let mouse = gtk::GestureClick::new();
-        mouse.set_button(button);
-        mouse.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = Rc::downgrade(&ui);
-        mouse.connect_pressed(move |_, _, _, _| {
-            if let Some(u) = weak.upgrade() {
-                u.history_step(direction);
-            }
-        });
-        ui.window.add_controller(mouse);
-    }
-    tray::install(app, &ui, &previous, &next, present);
-    {
-        let u = ui.clone();
-        ui.window.connect_close_request(move |_| {
-            u.finish_playback();
-            glib::Propagation::Proceed
-        });
-    }
-    {
-        let u = ui.clone();
-        glib::spawn_future_local(async move {
-            while let Ok(event) = rx.recv().await {
-                u.handle(event);
-            }
-        });
-    }
-    {
-        let weak = Rc::downgrade(&ui);
-        search::bind_link(&ui.status, move || {
-            if let Some(u) = weak.upgrade() {
-                u.navigate("download_jobs", true);
-            }
-        });
-        let weak = Rc::downgrade(&ui);
-        ui.window.connect_map(move |_| {
-            if let Some(u) = weak.upgrade() {
-                u.schedule_notice_expiry();
-            }
-        });
-        let pending = ui.status_timeout.clone();
-        ui.window.connect_unmap(move |_| {
-            if let Some(timeout) = pending.borrow_mut().take() {
-                timeout.remove();
-            }
-        });
-    }
-    if ui.test {
+    lifetime::install(app, &ui, rx, &previous, &next, present);
+    if ui.test && !cfg!(test) {
         test_control::install(&ui);
     }
     ui.apply_appearance();
@@ -1976,6 +1390,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         ui.window.present();
     }
     ui.connect_backend();
+    Some(ui)
 }
 
 impl Ui {
@@ -1995,6 +1410,7 @@ impl Ui {
         // GtkWindow.close() has no effect before the first realization.
         self.finish_playback();
         if let Some(app) = self.window.application() {
+            self.window.destroy();
             app.quit();
         }
     }
@@ -4468,7 +3884,7 @@ impl Ui {
         picture.set_paintable(Some(texture));
         picture.set_visible(true);
         if picture == &self.mini_picture && read_pref("palette_source").as_str() == Some("cover") {
-            theme::update_cover(&self._theme, picture);
+            theme::update_cover(&self.theme.provider, picture);
             self.timeline.canvas.queue_draw();
         }
         if picture == &self.now_picture {
@@ -4614,8 +4030,9 @@ impl Ui {
     }
     fn install_factory(self: &Rc<Self>) {
         let factory = gtk::SignalListItemFactory::new();
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         factory.connect_setup(move |_, obj| {
+            let Some(u) = weak_u.upgrade() else { return };
             let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
             let item_ref = item.downgrade();
             let (row, play, _, _) = u.track_row_frame(move || {
@@ -4635,8 +4052,9 @@ impl Ui {
             gesture.set_button(3);
             gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
             let weak = item.downgrade();
-            let ui = u.clone();
+            let weak_ui = Rc::downgrade(&u);
             gesture.connect_pressed(move |gesture, _, x, y| {
+                let Some(ui) = weak_ui.upgrade() else { return };
                 if let Some(item) = weak.upgrade() {
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     ui.context_menu(&item, gesture.widget().as_ref().unwrap(), x, y);
@@ -4646,8 +4064,9 @@ impl Ui {
             let drag = gtk::DragSource::new();
             drag.set_actions(gdk::DragAction::MOVE);
             let weak = item.downgrade();
-            let source_ui = u.clone();
+            let weak_source_ui = Rc::downgrade(&u);
             drag.connect_prepare(move |source, _, _| {
+                let source_ui = weak_source_ui.upgrade()?;
                 // A pending gesture can outlive a row detached by link navigation.
                 let _surface=source.widget()?.native()?.surface()?;
                 let item = weak.upgrade()?;
@@ -4662,8 +4081,9 @@ impl Ui {
             row.add_controller(drag);
             let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
             let weak = item.downgrade();
-            let ui = u.clone();
+            let weak_ui = Rc::downgrade(&u);
             drop.connect_drop(move |_, v, _, _| {
+                let Some(ui) = weak_ui.upgrade() else { return false };
                 let Ok(s) = v.get::<String>() else {
                     return false;
                 };
@@ -4686,15 +4106,17 @@ impl Ui {
             u.active_rows.borrow_mut().push(item.downgrade());
             item.set_child(Some(&row));
             let weak = item.downgrade();
-            let ui = u.clone();
+            let weak_ui = Rc::downgrade(&u);
             play.connect_clicked(move |_| {
+                let Some(ui) = weak_ui.upgrade() else { return };
                 if let Some(item) = weak.upgrade() {
                     ui.activate_or_toggle(item.position() as usize);
                 }
             });
             let weak = item.downgrade();
-            let ui = u.clone();
+            let weak_ui = Rc::downgrade(&u);
             like.connect_clicked(move |_| {
+                let Some(ui) = weak_ui.upgrade() else { return };
                 if let Some(item) = weak.upgrade() {
                     if let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() {
                         if let Item::Track(t) = &*obj.borrow::<Item>() {
@@ -4704,8 +4126,9 @@ impl Ui {
                 }
             });
         });
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         factory.connect_bind(move |_, obj| {
+            let Some(u) = weak_u.upgrade() else { return };
             let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
             let Some(value) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
                 return;
@@ -4812,8 +4235,9 @@ impl Ui {
                 }
             }
         });
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         factory.connect_unbind(move |_, obj| {
+            let Some(u) = weak_u.upgrade() else { return };
             let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
             if let Some(row) = item.child() {
                 let picture = child(&row, 1)
@@ -4850,8 +4274,9 @@ impl Ui {
         dialog.set_default_filter(Some(&filter));
         let dir = gio::File::for_path(crate::config::root().join("spotify-inbox"));
         dialog.set_initial_folder(Some(&dir));
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         dialog.open(Some(&self.window), gio::Cancellable::NONE, move |result| {
+            let Some(u) = weak_u.upgrade() else { return };
             if let Ok(file) = result {
                 if let Some(path) = file.path() {
                     u.notice("Читаем экспорт Spotify…", false);
@@ -4906,9 +4331,10 @@ impl Ui {
         );
         content.append(&start);
         dialog.panel(&content, Some(start.upcast_ref()));
-        let u = self.clone();
+        let weak_u = Rc::downgrade(self);
         let d = dialog.clone();
-        start.connect_clicked(move|_|{let api=u.api.clone();let tx=u.tx.clone();let id=v["id"].as_u64().unwrap_or(0);let ids:Vec<_>=collections.iter().filter_map(|c|c["id"].as_u64()).collect();u.net.run(move||{let r=api.post(&format!("/api/imports/{id}/start"),json!({"collection_ids":ids,"mode":"economy","download_albums":false,"keep_token":false}));let _=tx.send_blocking(Event::Notice(r,"Перенос запущен. Ваши лайки и плейлисты появятся после сопоставления треков.".into()));});d.close();});
+        start.connect_clicked(move|_| {
+                let Some(u) = weak_u.upgrade() else { return };let api=u.api.clone();let tx=u.tx.clone();let id=v["id"].as_u64().unwrap_or(0);let ids:Vec<_>=collections.iter().filter_map(|c|c["id"].as_u64()).collect();u.net.run(move||{let r=api.post(&format!("/api/imports/{id}/start"),json!({"collection_ids":ids,"mode":"economy","download_albums":false,"keep_token":false}));let _=tx.send_blocking(Event::Notice(r,"Перенос запущен. Ваши лайки и плейлисты появятся после сопоставления треков.".into()));});d.close();});
     }
 }
 

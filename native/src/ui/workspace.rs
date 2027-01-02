@@ -1,85 +1,5 @@
 use super::*;
 impl Ui {
-    pub(super) fn refresh_personal_mixes(self: &Rc<Self>) {
-        let page = self.page.route();
-        let Some(id) = page.strip_prefix("personal:") else { return };
-        let mixes = self.personal_mixes.borrow();
-        let Some(id) = mixes["groups"].as_array().and_then(|groups| groups.iter().find(|group| {
-            group["id"] == id || id == "supermix" && group["kind"] == "supermix"
-        })).and_then(|group| group["id"].as_str()) else { return };
-        self.request_mix_refresh(Some(id));
-    }
-
-    fn request_mix_refresh(&self, series: Option<&str>) {
-        let endpoint = match series {
-            Some(id) => format!("/api/mixes/personal/{id}/refresh"),
-            None => "/api/mixes/personal/refresh".to_owned(),
-        };
-        let all = series.is_none();
-        self.personal_refresh.set_sensitive(false);
-        let api = self.api.clone();
-        let tx = self.tx.clone();
-        if !self.net.run(move || {
-            let result = api.post(&endpoint, json!({}));
-            let message = if result.as_ref().is_ok_and(|value| value["queued"] == true) {
-                if all { "Собираем все миксы" } else { "Собираем выбранный микс" }
-            } else if all {
-                "Миксы уже собираются или обновлялись за последние 15 минут"
-            } else {
-                "Микс уже собирается или недавно обновился"
-            };
-            let _ = tx.send_blocking(Event::Notice(result, message.into()));
-            let _ = tx.send_blocking(Event::PersonalMixes(api.get("/api/mixes/personal")));
-        }) {
-            self.personal_refresh.set_sensitive(true);
-            self.notice("Сеть занята. Попробуйте ещё раз.", false);
-        }
-    }
-
-    pub(super) fn rename_personal_mix(self: &Rc<Self>) {
-        let page = self.page.route().clone();
-        let Some(id) = page.strip_prefix("personal:").filter(|id| *id != "supermix") else { return };
-        let Some(title) = self.personal_mixes.borrow()["groups"].as_array()
-            .and_then(|groups| groups.iter().find(|group| group["id"].as_str() == Some(id)))
-            .and_then(|group| group["title"].as_str()).map(str::to_owned) else { return };
-        let dialog = viewer::Reader::new(&self.window, "Название микса", (400, 180));
-        let content = vbox(12);
-        content.set_margin_top(16);
-        content.set_margin_bottom(16);
-        content.set_margin_start(16);
-        content.set_margin_end(16);
-        let entry = gtk::Entry::builder().text(title).max_length(256).build();
-        entry.set_widget_name("personal-mix-name");
-        content.append(&entry);
-        let actions = hbox(8);
-        for (caption, reset) in [("Сохранить", false), ("Сбросить имя", true)] {
-            let button = button(caption, None, if reset { "tonal" } else { "primary" });
-            let (owner, dialog, entry, path) = (Rc::downgrade(self), dialog.clone(), entry.clone(),
-                                                format!("/api/mixes/personal/{id}"));
-            button.connect_clicked(move |_| {
-                let Some(ui) = owner.upgrade() else { return };
-                let title = entry.text().trim().to_owned();
-                if !reset && title.is_empty() {
-                    return;
-                }
-                let (api, tx, path) = (ui.api.clone(), ui.tx.clone(), path.clone());
-                if ui.net.run(move || {
-                    let result = api.mutate("PATCH", &path, json!({"title":(!reset).then_some(title)}));
-                    let ok = result.is_ok();
-                    let _ = tx.send_blocking(Event::Notice(result, "Название обновлено".into()));
-                    if ok {
-                        let _ = tx.send_blocking(Event::PersonalMixes(api.get("/api/mixes/personal")));
-                    }
-                }) {
-                    dialog.close();
-                }
-            });
-            actions.append(&button);
-        }
-        content.append(&actions);
-        dialog.panel(&content, Some(entry.upcast_ref()));
-    }
-
     pub(super) fn history_step(self: &Rc<Self>, direction: isize) {
         if direction < 0 && viewer::close_inline() {
             return;
@@ -101,8 +21,8 @@ impl Ui {
         let tx = self.tx.clone();
         self.net.run(move || {
             let _ = tx.send_blocking(Event::Sidebar(api.get("/api/playlists")));
-            let _ = tx.send_blocking(Event::PersonalMixes(api.get("/api/mixes/personal")));
         });
+        self.reload_mixes();
     }
     pub(super) fn fill_sidebar(self: &Rc<Self>, value: &Value) {
         while let Some(child) = self.sidebar_items.first_child() {
@@ -182,7 +102,7 @@ impl Ui {
         while let Some(child) = self.personal_sidebar.first_child() {
             self.personal_sidebar.remove(&child);
         }
-        if let Some(groups) = self.personal_mixes.borrow()["groups"].as_array() {
+        if let Some(groups) = self.personal_mixes()["groups"].as_array() {
             for group in groups.iter().filter(|group| group["kind"] != "mood") {
                 let row = hbox(8);
                 let mut pictures = vec![];
@@ -224,8 +144,8 @@ impl Ui {
     pub(super) fn fill_home(self: &Rc<Self>) {
         let shelves = HomeShelves {
             recent: self.home_recent.borrow().clone(),
-            groups: self.personal_mixes.borrow()["groups"].clone(),
-            building: self.personal_mixes.borrow()["building"] == true,
+            groups: self.personal_mixes()["groups"].clone(),
+            building: self.personal_mixes()["building"] == true,
             show_mixes: settings::pref_bool("home_show_mixes", true),
         };
         if self.rendered_shelves.borrow().as_ref() == Some(&shelves) {

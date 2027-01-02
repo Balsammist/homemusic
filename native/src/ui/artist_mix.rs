@@ -44,7 +44,7 @@ pub(super) fn shelf(groups: &Value) -> Vec<ArtistMix> {
 impl Ui {
     pub(super) fn artist_mix_seed(&self, route: &str) -> Option<ArtistMix> {
         let artist_ref = route.strip_prefix(PREFIX)?;
-        artist_mix::shelf(&self.personal_mixes.borrow()["groups"]).into_iter()
+        artist_mix::shelf(&self.personal_mixes()["groups"]).into_iter()
             .find(|mix| mix.reference == artist_ref)
     }
 }

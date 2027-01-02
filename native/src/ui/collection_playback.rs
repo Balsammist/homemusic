@@ -106,7 +106,7 @@ impl Ui {
 
     fn personal_collection(&self, route: &str) -> Option<(Collection, Vec<Track>)> {
         let id = route.strip_prefix("personal:")?;
-        let mixes = self.personal_mixes.borrow();
+        let mixes = self.personal_mixes();
         let group = mixes["groups"]
             .as_array()?
             .iter()

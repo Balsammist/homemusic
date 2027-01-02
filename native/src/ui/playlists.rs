@@ -24,7 +24,7 @@ impl Ui {
                 path: "mix".into(), cover: cover.clone(),
             });
         }
-        let snapshot = self.personal_mixes.borrow();
+        let snapshot = self.personal_mixes();
         let groups = &snapshot["groups"];
         let mut seen = HashSet::new();
         for group in groups.as_array().into_iter().flatten() {

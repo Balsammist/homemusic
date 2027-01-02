@@ -4,6 +4,16 @@
 
 ## 2 января 2027 года
 
+### Выбор записи и ожидание источника
+
+2 января 2027, balsam-laptop. В [playback.rs](../native/src/playback.rs) выбор следующего действия проверяется без запуска сети и GStreamer. Временный снимок курсора не хранит очередь. Одно состояние запроса заменило три поля Ui. Оно отбрасывает устаревший и повторный ответ, учитывает паузу до готовности потока и сохраняет позицию для повтора при ошибке. ui.rs теперь 3455 строк. Позицию звучащей записи по-прежнему сообщает плеер.
+
+[76 тестов Rust](../../evidence/hm-architecture/q0102/unit4), отдельно [ICU](../../evidence/hm-architecture/q0102/icu4) и [окно](../../evidence/hm-architecture/q0102/reopen8). Четыре живых проверки внешних поставщиков требуют сети и прокси. [Clippy](../../evidence/hm-architecture/q0102/clippy4) оставил 70 предупреждений. [Python GTK](../../evidence/hm-architecture/q0102/python4) 18 и 7 подслучаев, [Hub](../../evidence/hm-architecture/q0102/hubtest) 1415 прошли, 9 пропущены. В Xvfb [125 проверок до сбоя анимации](../../evidence/hm-architecture/q0102/desktop4b.json). Прошли [трей](../../evidence/hm-architecture/q0102/tray4), [офлайн](../../evidence/hm-architecture/q0102/offline4), [Stop и повтор](../../evidence/hm-architecture/q0102/stop4), восстановление позиции и потока после обрыва [до](../../evidence/hm-architecture/q0102/restoreold) и [после](../../evidence/hm-architecture/q0102/restore4), предзагрузка [волны](../../evidence/hm-architecture/q0102/fetch4-wave) и [альбома](../../evidence/hm-architecture/q0102/fetch4-album).
+
+[Первый замер](../../evidence/hm-architecture/q0102/bench4.json) превысил p95 запуска и seek. [Холодный запуск](../../evidence/hm-architecture/q0102/bench4b.json) p50 168.7 → 180.6 мс, p95 260.6 → 292.1 мс, пик 122192 КиБ. [Совпадение поведения](../../evidence/hm-architecture/q0102/parity4b.json) и [проверка пакета](../../evidence/hm-architecture/q0102/check4b.json).
+
+[Первый прогон](../../evidence/hm-architecture/q0102/desktop4.json) пропустил промежуточную позицию анимации seek. Повтор на CPU 0–7 прошёл seek, но зафиксировал только 5 интервалов возврата домой при минимуме 8. В отдельном Full HD на списке из 300 записей не прошли 3 из 3 попыток и на [рабочей версии](../../evidence/hm-architecture/q0102/frames-base), и на [кандидате](../../evidence/hm-architecture/q0102/frames-candidate). Диагностический запуск с отложенной проверкой кадров остановился раньше на таймауте первого входа. Последние пять проверок запущены отдельно [до](../../evidence/hm-architecture/q0102/tailbase) и [после](../../evidence/hm-architecture/q0102/tailcandidate). Группировка и очистка ручной очереди, панель, обе раскладки, восстановление кэша и отсутствие записей истории прошли. Полного зелёного прогона нет.
+
 ### Маршрутизация событий GTK
 
 2 января 2027, balsam-laptop. После 13ce233 обработчик Ui::handle сократился с 956 до 68 строк, ui.rs с 4682 до 3460. Ответы разбирают владельцы операций. [Страницы](../native/src/ui/pages.rs) проверяют актуальность ответа до обновления модели и отрисовки. [Обложки](../native/src/ui/covers.rs) завершают загрузку и обновляют подписанные виджеты. Избранное, поиск, плейлисты, миксы и источники обрабатывают свои результаты напрямую.

@@ -144,14 +144,13 @@ fn reopen_window() {
         ui.handle(Event::Page(old_page, "home".into(), Err("stale".into())));
         assert!(ui.status_loader.get_visible());
         assert_eq!(ui.page.route().as_str(), "likes");
-        ui.resolving_pause.set(Some(true));
-        ui.restore_position.set(Some(42.));
+        ui.source_request.begin(Some(42.), true);
         ui.handle(Event::Resolved(
-            ui.resolve.get().wrapping_sub(1),
+            ui.source_request.generation().wrapping_sub(1),
             Err("stale".into()),
         ));
-        assert_eq!(ui.resolving_pause.get(), Some(true));
-        assert_eq!(ui.restore_position.get(), Some(42.));
+        assert_eq!(ui.source_request.paused(), Some(true));
+        assert_eq!(ui.source_request.position(), Some(42.));
         let window = ui.window.downgrade();
         let provider = ui.theme.provider.downgrade();
         ui.window.destroy();

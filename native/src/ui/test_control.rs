@@ -601,7 +601,7 @@ pub(super) fn install(ui: &Rc<Ui>) {
                 b.x(), b.y(), b.width(), b.height()
             )));
             value["list_sort"] = json!(u.sort.selected());
-            value["resolving"] = json!(u.resolving_pause.get().is_some());
+            value["resolving"] = json!(u.source_request.paused().is_some());
             value["collection_view"] = json!(u.collection_view.selected());
             value["mini_title_rect"] = json!(label_text_bounds(&u.mini_title, &u.window));
             value["context_origins"] =

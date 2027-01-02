@@ -24,15 +24,14 @@ def playback(path):
 
 
 def exercise(out):
-    with backend() as (_, base):
-        with session(out, "initial", base) as (app, saved):
-            app.until(lambda s: s["page"] == "home" and not s["status"])
-            app.rpc("navigate", page="likes")
-            app.until(lambda s: s["items"] == 6)
-            app.rpc("play", index=1)
-            app.until(lambda s: s["playing"] and s["position"] > 1)
-            app.rpc("pause")
-            state = app.until(lambda s: s["paused"])
+    with backend() as (_, base), session(out, "initial", base) as (app, saved):
+        app.until(lambda s: s["page"] == "home" and not s["status"])
+        app.rpc("navigate", page="likes")
+        app.until(lambda s: s["items"] == 6)
+        app.rpc("play", index=1)
+        app.until(lambda s: s["playing"] and s["position"] > 1)
+        app.rpc("pause")
+        state = app.until(lambda s: s["paused"])
     expected = playback(saved)
     assert expected["position"] > 0 and len(expected["queue"]) > 1
     with session(out, "offline", base, saved) as (app, offline):

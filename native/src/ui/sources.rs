@@ -385,11 +385,10 @@ impl Ui {
         generation: u64,
         result: Result<Value, String>,
     ) {
-        if generation != self.resolve.get() {
+        let Some(paused) = self.source_request.resolved(generation) else {
             return;
-        }
-        let paused = self.resolving_pause.take().unwrap_or(false);
-        let start_paused = paused || self.restore_position.get().is_some();
+        };
+        let start_paused = paused || self.source_request.position().is_some();
         match result {
             Err(e) => {
                 if self.playback_failed(&e, paused) {

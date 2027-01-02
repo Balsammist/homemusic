@@ -103,7 +103,7 @@ pub(super) fn install(ui: &Rc<Ui>) -> Option<Mpris> {
                     }
                     "PlayPause" => ui.toggle_play(),
                     "Play" => {
-                        if ui.resolving_pause.get().unwrap_or_else(|| {
+                        if ui.source_request.paused().unwrap_or_else(|| {
                             ui.current.borrow().is_none()
                                 || ui.player.flag("pause")
                                 || ui.player.flag("idle-active")
@@ -112,8 +112,8 @@ pub(super) fn install(ui: &Rc<Ui>) -> Option<Mpris> {
                         }
                     }
                     "Pause" => {
-                        if ui.resolving_pause.get().is_some() {
-                            ui.resolving_pause.set(Some(true));
+                        if ui.source_request.paused().is_some() {
+                            ui.source_request.set_paused(true);
                         } else {
                             ui.player.set("pause", "yes");
                         }
@@ -123,9 +123,7 @@ pub(super) fn install(ui: &Rc<Ui>) -> Option<Mpris> {
                         if ui.started.get() {
                             ui.report("interrupted");
                         }
-                        ui.resolve.set(ui.resolve.get() + 1);
-                        ui.resolving_pause.set(None);
-                        ui.restore_position.set(None);
+                        ui.source_request.cancel();
                         ui.player.command(&["stop"]);
                         ui.reset_timeline(ui.timeline_duration(), 0.);
                         ui.started.set(false);

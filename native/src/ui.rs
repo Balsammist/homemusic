@@ -220,7 +220,7 @@ struct Ui {
     wave_deadline: Cell<Instant>,
     wave_hint: RefCell<String>,
     wave_relax_language: gtk::Button,
-    resolve: Cell<u64>,
+    source_request: crate::playback::SourceRequest,
     preview_transport_revision: Cell<u64>,
     source_upgrade: RefCell<Option<(u64, String)>>,
     page: Navigation<Value>,
@@ -237,8 +237,6 @@ struct Ui {
     queue_prefetch: Arc<Mutex<queue::Prefetch>>,
     index: Cell<usize>,
     user_queue_end: Cell<usize>,
-    restore_position: Cell<Option<f64>>,
-    resolving_pause: Cell<Option<bool>>,
     refill_after: Cell<Instant>,
     wave_waiting: Cell<bool>,
     consecutive_wave_failures: Cell<u8>,
@@ -944,7 +942,7 @@ fn create_window(app: &gtk::Application, present: bool) -> Option<Rc<Ui>> {
         wave_deadline: Cell::new(Instant::now()),
         wave_hint: RefCell::new(String::new()),
         wave_relax_language,
-        resolve: Cell::new(0),
+        source_request: Default::default(),
         preview_transport_revision: Cell::new(0),
         source_upgrade: RefCell::new(None),
         page: Navigation::default(),
@@ -961,8 +959,6 @@ fn create_window(app: &gtk::Application, present: bool) -> Option<Rc<Ui>> {
         queue_prefetch: Default::default(),
         index: Cell::new(0),
         user_queue_end: Cell::new(0),
-        restore_position: Cell::new(None),
-        resolving_pause: Cell::new(None),
         refill_after: Cell::new(Instant::now()),
         wave_waiting: Cell::new(false),
         consecutive_wave_failures: Cell::new(0),
@@ -2265,7 +2261,7 @@ impl Ui {
         let paused = !finished
             && settings::pref_bool("keep_paused_on_skip", false)
             && self.current.borrow().is_some()
-            && self.resolving_pause.get().unwrap_or_else(|| self.player.flag("pause"));
+            && self.source_request.paused().unwrap_or_else(|| self.player.flag("pause"));
         self.open_queue_entry(index, None, paused);
     }
     fn open_queue_entry(self: &Rc<Self>, index: usize, position: Option<f64>, paused: bool) {
@@ -2288,8 +2284,7 @@ impl Ui {
             self.report(if self.current.borrow().as_ref() == self.queue.borrow().get(self.index.get()) { "skip" } else { "selected_other" });
         }
         let previous_index = self.index.replace(index);
-        self.restore_position.set(position.filter(|p| p.is_finite() && *p > 0.));
-        self.resolving_pause.set(Some(paused));
+        let generation = self.source_request.begin(position, paused);
         let prepared_source = if let Some((player, resolved)) = prepared {
             self.player.replace_prepared(player, paused);
             Some(resolved)
@@ -2333,8 +2328,6 @@ impl Ui {
         self.source_downloading.set_visible(false);
         self.probe_current_download();
         self.notice("Находим лучший файл…", false);
-        let generation = self.resolve.get() + 1;
-        self.resolve.set(generation);
         if track.album_title.as_deref().is_none_or(|title| title.trim().is_empty()) {
             let api = self.api.clone();
             let tx = self.tx.clone();
@@ -2356,7 +2349,7 @@ impl Ui {
             });
         }
         if let Some(resolved) = prepared_source {
-            self.resolving_pause.set(None);
+            self.source_request.resolved(generation);
             self.receive_audio_source(&resolved);
             self.update_play_control();
             self.show_timeline();
@@ -2392,51 +2385,49 @@ impl Ui {
             }
             let _ = tx.send_blocking(Event::Resolved(generation, r));
         }) {
-            self.resolving_pause.set(None);
+            self.source_request.resolved(generation);
             self.update_play_control();
             self.notice("Не удалось открыть аудиопоток. Нажмите Play, чтобы повторить", true);
         }
     }
     fn next(self: &Rc<Self>, finished: bool) {
-        if self.queue.borrow().is_empty() {
-            return;
+        use crate::playback::{Next, QueueCursor};
+        let wave = self.wave.borrow().clone();
+        let cursor = QueueCursor {
+            index: self.current.borrow().as_ref().map(|_| self.index.get()),
+            len: self.queue.borrow().len(),
+            repeat: self.repeat.get(),
+            wave: wave.is_some(),
+            pending: self.autoplay_pending.get(),
+            autoplay: self.autoplay.get(),
+        };
+        let action = cursor.next(finished);
+        if finished && cursor.index.is_some() && cursor.len != 0 && self.started.replace(false) {
+            self.report("finish");
         }
-        if self.current.borrow().is_none() {
-            self.play_index(0);
-            return;
-        }
-        if finished && self.repeat.get() == 2 {
-            if self.started.replace(false) {
-                self.report("finish");
+        match action {
+            Next::Stay => (),
+            Next::Play(index) => self.play_index(index),
+            Next::Advance(index) => self.advance_to(index, finished),
+            Next::ContinueWave => {
+                self.wave_waiting.set(true);
+                if let Some(sid) = wave {
+                    self.continue_session(&sid);
+                }
             }
-            self.play_index(self.index.get());
-            return;
-        }
-        if finished {
-            if self.started.replace(false) {
-                self.report("finish");
+            Next::Wait => self.wave_waiting.set(true),
+            Next::Autoplay => {
+                self.wave_waiting.set(true);
+                let seed = self.current.borrow().clone();
+                self.wave_from(seed.as_ref(), true);
             }
-        }
-        let next = self.index.get() + 1;
-        if next < self.queue.borrow().len() {
-            self.advance_to(next, finished);
-        } else if let Some(sid) = self.wave.borrow().clone() {
-            self.wave_waiting.set(true);
-            self.continue_session(&sid);
-        } else if self.autoplay_pending.get() {
-            self.wave_waiting.set(true);
-        } else if self.repeat.get() != 0 {
-            self.advance_to(0, finished);
-        } else if self.autoplay.get() {
-            self.wave_waiting.set(true);
-            let seed = self.current.borrow().clone();
-            self.wave_from(seed.as_ref(), true);
-        } else {
-            self.clear_queue_collection();
-            self.player.command(&["stop"]);
-            self.reset_timeline(self.timeline_duration(), 0.);
-            self.playing.set(false);
-            self.update_play_control();
+            Next::Stop => {
+                self.clear_queue_collection();
+                self.player.command(&["stop"]);
+                self.reset_timeline(self.timeline_duration(), 0.);
+                self.playing.set(false);
+                self.update_play_control();
+            }
         }
     }
     fn update_now(self: &Rc<Self>, t: &Track) {
@@ -2520,12 +2511,12 @@ impl Ui {
             } else {
                 self.play_index(0);
             }
-        } else if let Some(paused) = self.resolving_pause.get() {
-            self.resolving_pause.set(Some(!paused));
+        } else if let Some(paused) = self.source_request.paused() {
+            self.source_request.set_paused(!paused);
         } else if self.player.flag("idle-active") {
             let recent_start = self.pending_recent.borrow().as_ref()
                 .is_some_and(|(playback, _)| playback == &*self.playback.borrow());
-            self.open_queue_entry(self.index.get(), self.restore_position.get(), false);
+            self.open_queue_entry(self.index.get(), self.source_request.position(), false);
             if recent_start { self.bind_recent_start(); }
         } else {
             self.player.toggle();
@@ -2539,39 +2530,43 @@ impl Ui {
     fn source_loaded(self: &Rc<Self>, source: &Value, paused: bool) {
         self.receive_audio_source(source);
         self.notice("", false);
-        let Some(position) = self.restore_position.get() else { return };
-        self.resolving_pause.set(Some(paused));
+        use crate::playback::Restore;
+        if !self.source_request.start_restore(paused) {
+            return;
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
-        let generation = self.resolve.get();
+        let generation = self.source_request.generation();
         let weak = Rc::downgrade(self);
         glib::timeout_add_local(Duration::from_millis(40), move || {
             let Some(ui) = weak.upgrade() else { return glib::ControlFlow::Break };
-            if ui.resolve.get() != generation || ui.resolving_pause.get().is_none() {
+            if ui.source_request.generation() != generation {
                 return glib::ControlFlow::Break;
             }
-            if ui.player.flag("idle-active") {
-                ui.resolving_pause.set(None);
-                ui.update_play_control();
-                return glib::ControlFlow::Break;
-            }
-            if !ui.player.prerolled() {
-                if Instant::now() < deadline {
-                    return glib::ControlFlow::Continue;
+            let idle = ui.player.flag("idle-active");
+            let (position, paused) = match ui.source_request.restore(
+                generation, idle, !idle && ui.player.prerolled(), Instant::now() >= deadline,
+            ) {
+                Restore::Ignore => return glib::ControlFlow::Break,
+                Restore::Wait => return glib::ControlFlow::Continue,
+                Restore::Idle => {
+                    ui.update_play_control();
+                    return glib::ControlFlow::Break;
                 }
-                ui.resolving_pause.set(None);
-                ui.player.command(&["stop"]);
-                ui.notice("Источник не ответил вовремя. Нажмите Play, чтобы повторить", true);
-                ui.update_play_control();
-                return glib::ControlFlow::Break;
-            }
-            let paused = ui.resolving_pause.take().unwrap_or(true);
+                Restore::Timeout => {
+                    ui.player.command(&["stop"]);
+                    ui.notice("Источник не ответил вовремя. Нажмите Play, чтобы повторить", true);
+                    ui.update_play_control();
+                    return glib::ControlFlow::Break;
+                }
+                Restore::Seek { position, paused } => (position, paused),
+            };
             ui.update_timeline_duration(ui.player.number("duration"));
             if ui.seek_to(position) {
                 if !paused {
                     ui.player.set("pause", "no");
                 }
             } else {
-                ui.restore_position.set(None);
+                ui.source_request.clear_position();
                 ui.notice("Не удалось восстановить позицию. Нажмите Play, чтобы начать с начала", true);
             }
             ui.update_play_control();
@@ -2598,11 +2593,11 @@ impl Ui {
     fn update_play_control(&self) {
         let wave_pending = self.wave_start_request.get() == Some(self.page.generation())
             || (self.current.borrow().is_none() && self.wave_tuning.pending.get());
-        let requested_play = wave_pending || self.resolving_pause.get().map_or_else(
+        let requested_play = wave_pending || self.source_request.paused().map_or_else(
             || !self.player.flag("idle-active") && !self.player.flag("pause"),
             |paused| !paused,
         );
-        let waiting_for_source = self.resolving_pause.get().is_some() || wave_pending;
+        let waiting_for_source = self.source_request.paused().is_some() || wave_pending;
         let busy = waiting_for_source || self.player.loading();
         if !requested_play || busy {
             self.now_lyrics.set_playing(false);

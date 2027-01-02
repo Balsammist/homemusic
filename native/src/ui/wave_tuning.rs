@@ -316,7 +316,7 @@ impl Ui {
         self.show_wave_progress("Подбираем треки…");
         self.update_play_control();
         let session = self.wave.borrow().clone();
-        let source = self.resolve.get();
+        let source = self.source_request.generation();
         let manual = self.manual_wave_queue();
         let queued: Vec<_> = manual.iter().take(50).map(|track| track.reference.clone()).collect();
         let mut excluded: HashSet<_> = manual.into_iter().map(|track| track.reference).collect();
@@ -428,7 +428,7 @@ impl Ui {
                 let unchanged = || {
                     ui.wave_tuning.generation.load(Ordering::Relaxed) == generation
                         && *ui.wave.borrow() == session
-                        && (replace || ui.resolve.get() == source)
+                        && (replace || ui.source_request.generation() == source)
                 };
                 let (value, tracks) = match result {
                     Ok(Ok((value, tracks))) if unchanged() => (value, tracks),
@@ -465,7 +465,7 @@ impl Ui {
         let mut candidates: VecDeque<_> = candidates.into_iter().collect();
         let latest = move |ui: &Ui| {
             ui.wave_tuning.is_latest(generation) && *ui.wave.borrow() == session
-                && (replace || ui.resolve.get() == source)
+                && (replace || ui.source_request.generation() == source)
         };
         glib::MainContext::default().spawn_local(async move {
             let deadline = Instant::now() + Duration::from_secs(22);

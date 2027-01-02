@@ -381,7 +381,7 @@ pub(super) fn bind(ui: &Rc<Ui>, source_button: gtk::Button, about_track: gtk::Bu
 
 impl Ui {
     pub(super) fn receive_now_metadata(self: &Rc<Self>, generation: u64, metadata: Option<Track>) {
-        if generation == self.resolve.get()
+        if generation == self.source_request.generation()
             && let Some(metadata) = metadata
             && let Some(track) = self.current.borrow_mut().as_mut()
         {

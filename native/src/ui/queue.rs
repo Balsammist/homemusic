@@ -1053,7 +1053,7 @@ impl Ui {
 
     pub(super) fn track_row_playback_for(&self, playing: bool, loading: bool) -> material::RowPlayback {
         use material::RowPlayback;
-        match self.resolving_pause.get() {
+        match self.source_request.paused() {
             Some(false) => RowPlayback::Loading,
             Some(true) => RowPlayback::Idle,
             None if loading => RowPlayback::Loading,

@@ -77,8 +77,8 @@ impl Ui {
         let index = self.index.get();
         let selected = self.current.borrow().as_ref().is_some_and(|t| t.reference == track.reference);
         if selected && index < self.queue.borrow().len() {
-            let position = self.restore_position.get().or_else(|| self.player.position());
-            let paused = self.resolving_pause.get().unwrap_or_else(|| self.player.flag("pause"));
+            let position = self.source_request.position().or_else(|| self.player.position());
+            let paused = self.source_request.paused().unwrap_or_else(|| self.player.flag("pause"));
             self.open_queue_entry(index, position, paused);
         } else {
             self.save_playback();

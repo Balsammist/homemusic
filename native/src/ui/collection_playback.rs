@@ -153,7 +153,7 @@ impl Ui {
         let endpoint = collection.endpoint().to_owned();
         let artist_mix_seed = self.artist_mix_seed(&endpoint);
         let generation = self.wave_tuning.cancel_launch();
-        let source = self.resolve.get();
+        let source = self.source_request.generation();
         if endpoint.starts_with(artist_mix::PREFIX) {
             self.set_notice("Собираем микс…", false, false);
         } else {
@@ -282,7 +282,7 @@ impl Ui {
     }
 
     fn collection_play_requested(&self) -> bool {
-        self.resolving_pause.get().map_or_else(
+        self.source_request.paused().map_or_else(
             || !self.player.flag("idle-active") && !self.player.flag("pause"),
             |paused| !paused,
         )
@@ -373,7 +373,7 @@ impl Ui {
         collection: collection_playback::Collection,
         result: Result<Value, String>,
     ) {
-        if !self.wave_tuning.is_latest(generation) || source != self.resolve.get() {
+        if !self.wave_tuning.is_latest(generation) || source != self.source_request.generation() {
             return;
         }
         match result {

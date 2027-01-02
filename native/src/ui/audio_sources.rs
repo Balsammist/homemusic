@@ -516,12 +516,12 @@ impl Ui {
         let explicit = self.current.borrow().as_ref().is_none_or(|track| {
             track.vocal_language_ref.is_some() || track.reference.starts_with("file:")
         });
-        if explicit || self.pins.borrow().contains_key(reference) || self.resolving_pause.get().is_some()
+        if explicit || self.pins.borrow().contains_key(reference) || self.source_request.paused().is_some()
             || self.player.flag("idle-active") {
             return;
         }
         let target = format!("nd:{song}");
-        let generation = self.resolve.get();
+        let generation = self.source_request.generation();
         let selection = self.source_selection.borrow();
         if selection["source_ref"] == target || (selection["kind"] == "library" && selection["format"] == "flac") {
             return;
@@ -547,7 +547,7 @@ impl Ui {
             let response = receive.recv().await;
             let Some(ui) = weak.upgrade() else { return };
             let still_current = move |ui: &Ui| {
-                ui.resolve.get() == generation && !ui.pins.borrow().contains_key(&reference)
+                ui.source_request.generation() == generation && !ui.pins.borrow().contains_key(&reference)
                     && !ui.player.flag("idle-active")
             };
             let Ok(Ok(value)) = response else { return };

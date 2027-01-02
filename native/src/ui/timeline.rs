@@ -70,7 +70,7 @@ impl Ui {
         drag.connect_drag_begin(move |gesture, x, _| {
             gesture.set_state(gtk::EventSequenceState::Claimed);
             if let Some(ui) = weak.upgrade() {
-                start.set(Some((x, ui.resolve.get())));
+                start.set(Some((x, ui.source_request.generation())));
                 ui.seek.grab_focus();
                 if material::is_wavy(material::Bar::Progress) {
                     ui.timeline.preview.set(Some(ui.seek_coordinate(x)));
@@ -83,7 +83,7 @@ impl Ui {
         let start = origin.clone();
         drag.connect_drag_update(move |_, dx, _| {
             if let (Some(ui), Some((x, generation))) = (weak.upgrade(), start.get())
-                && generation == ui.resolve.get()
+                && generation == ui.source_request.generation()
                 && (dx.abs() >= 3. || ui.timeline.preview.get().is_some())
             {
                 ui.timeline.preview.set(Some(ui.seek_coordinate(x + dx)));
@@ -94,7 +94,7 @@ impl Ui {
         let start = origin.clone();
         drag.connect_drag_end(move |_, dx, _| {
             if let (Some(ui), Some((x, generation))) = (weak.upgrade(), start.take())
-                && generation == ui.resolve.get()
+                && generation == ui.source_request.generation()
             {
                 ui.timeline.preview.set(None);
                 ui.seek_to(ui.seek_coordinate(x + dx));
@@ -123,7 +123,7 @@ impl Ui {
             return false;
         }
         let position = position.clamp(0., duration);
-        if self.resolving_pause.get().is_some()
+        if self.source_request.paused().is_some()
             || duration <= 0.
             || !self
                 .player
@@ -133,7 +133,7 @@ impl Ui {
             return false;
         }
         self.preview_transport_revision.set(self.preview_transport_revision.get().wrapping_add(1));
-        self.restore_position.set(None);
+        self.source_request.clear_position();
         self.timeline
             .pending
             .set(Some((position, Instant::now() + SEEK_TIMEOUT)));
@@ -154,8 +154,7 @@ impl Ui {
     }
 
     pub(super) fn position_to_restore(&self) -> f64 {
-        self.restore_position
-            .get()
+        self.source_request.position()
             .or_else(|| self.timeline.pending.get().map(|(position, _)| position))
             .or_else(|| self.player.position())
             .unwrap_or(self.timeline.sample.get())
@@ -190,7 +189,7 @@ impl Ui {
             dragging,
             glib::monotonic_time(),
         );
-        let confirmed = if idle || self.restore_position.get().is_some() {
+        let confirmed = if idle || self.source_request.position().is_some() {
             None
         } else {
             self.player.position()
@@ -250,7 +249,7 @@ impl Ui {
             self.duration.set_text(&time_text(duration));
         }
         self.seek
-            .set_sensitive(!idle && self.restore_position.get().is_none() && duration > 0.);
+            .set_sensitive(!idle && self.source_request.position().is_none() && duration > 0.);
         timeline.tween.get().is_some() || playing || wave_animating || home_animating
     }
 

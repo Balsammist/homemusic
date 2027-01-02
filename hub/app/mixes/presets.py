@@ -1,9 +1,12 @@
 """Built-in and account-owned wave presets."""
 
+from enum import Enum, auto
+
+import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.schemas import WaveOptions, WavePresetOut, WaveTuning
-from app.mixes.vocal import LanguagePolicy
+from app.mixes.vocal_models import LanguagePolicy
+from app.mixes.wave_inputs import WaveOptions, WavePresetIn, WavePresetOut, WaveTuning
 from app.models import WavePreset
 
 
@@ -50,3 +53,56 @@ async def get(s: AsyncSession, user_id: int, id_: str) -> WavePresetOut | None:
         return preset
     row = await s.get(WavePreset, (user_id, id_))
     return from_row(row) if row is not None else None
+
+
+async def list_for_user(s: AsyncSession, user_id: int) -> list[WavePresetOut]:
+    rows = await s.scalars(sa.select(WavePreset).where(WavePreset.user_id == user_id)
+                           .order_by(WavePreset.name, WavePreset.id))
+    return [*BUILTINS.values(), *(from_row(row) for row in rows)]
+
+
+def create(s: AsyncSession, user_id: int, preset_id: str, body: WavePresetIn) -> WavePresetOut:
+    row = WavePreset(user_id=user_id, id=preset_id, revision=1, name=body.name,
+                     options=body.options.model_dump(mode="json"))
+    s.add(row)
+    return from_row(row)
+
+
+class WriteFailure(Enum):
+    BUILTIN = auto()
+    NOT_FOUND = auto()
+    CHANGED = auto()
+
+
+def _matches(user_id: int, preset_id: str, revision: int):
+    # Compare ownership and revision in the write itself, even for a delete racing with an update.
+    return (WavePreset.user_id == user_id, WavePreset.id == preset_id, WavePreset.revision == revision)
+
+
+async def _write_failure(s: AsyncSession, user_id: int, preset_id: str) -> WriteFailure:
+    if preset_id in BUILTINS:
+        return WriteFailure.BUILTIN
+    if await s.get(WavePreset, (user_id, preset_id)) is None:
+        return WriteFailure.NOT_FOUND
+    return WriteFailure.CHANGED
+
+
+async def update(s: AsyncSession, user_id: int, preset_id: str, revision: int,
+                 body: WavePresetIn) -> WavePresetOut | WriteFailure:
+    stmt = (
+        sa.update(WavePreset)
+        .where(*_matches(user_id, preset_id, revision))
+        .values(revision=WavePreset.revision + 1, name=body.name, options=body.options.model_dump(mode="json"))
+        .returning(WavePreset)
+    )
+    row = (await s.execute(stmt)).scalar_one_or_none()
+    if row is None:
+        return await _write_failure(s, user_id, preset_id)
+    return from_row(row)
+
+
+async def delete(s: AsyncSession, user_id: int, preset_id: str, revision: int) -> WriteFailure | None:
+    result = await s.execute(sa.delete(WavePreset).where(*_matches(user_id, preset_id, revision)))
+    if not result.rowcount:
+        return await _write_failure(s, user_id, preset_id)
+    return None

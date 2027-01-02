@@ -1,4 +1,5 @@
 //! In-process GStreamer audio pipeline. Remote providers are resolved by HomeMusic.
+mod loudness;
 use gstreamer::{self as gst, prelude::*};
 use gtk::gio::prelude::FileExt;
 use std::{
@@ -15,10 +16,16 @@ impl Player {
         Ok(Self { engine: RefCell::new(Pipeline::new()?) })
     }
 
-    pub fn ready(&self) -> bool {
+    // Seeking only requires preroll. Waiting for a full network buffer here
+    // would fetch several more seconds that the seek immediately discards.
+    pub fn prerolled(&self) -> bool {
         let engine = self.engine.borrow();
         engine.poll();
-        !engine.idle.get() && !engine.preroll.get() && !engine.buffering.get()
+        !engine.idle.get() && !engine.preroll.get()
+    }
+
+    pub fn ready(&self) -> bool {
+        self.prerolled() && !self.engine.borrow().buffering.get()
     }
 
     pub fn replace_prepared(&self, prepared: Self, paused: bool) {
@@ -92,7 +99,8 @@ struct Pipeline {
     failed: Cell<bool>,
     preroll: Cell<bool>,
     buffering: Cell<bool>,
-    spectrum: Option<gst::Element>,
+    spectrum: RefCell<Option<gst::Element>>,
+    normalized: Cell<bool>,
     band_levels: Cell<[f64; 7]>,
     analysis_enabled: Cell<bool>,
 }
@@ -146,16 +154,6 @@ impl Pipeline {
             }
             None
         });
-        let spectrum = gst::ElementFactory::make("spectrum")
-            .property("bands", 128u32)
-            .property("interval", 50_000_000u64)
-            .property("threshold", -80i32)
-            .property("post-messages", false)
-            .build()
-            .ok();
-        if let Some(spectrum) = spectrum.as_ref() {
-            pipeline.set_property("audio-filter", spectrum);
-        }
         let bus = pipeline.bus().ok_or("Нет шины GStreamer")?;
         Ok(Self {
             pipeline,
@@ -167,7 +165,8 @@ impl Pipeline {
             failed: Cell::new(false),
             preroll: Cell::new(false),
             buffering: Cell::new(false),
-            spectrum,
+            spectrum: RefCell::new(None),
+            normalized: Cell::new(false),
             band_levels: Cell::new([0.; 7]),
             analysis_enabled: Cell::new(false),
         })
@@ -255,7 +254,7 @@ impl Pipeline {
     fn spectrum(&self, enabled: bool) -> [f64; 7] {
         if self.analysis_enabled.replace(enabled) != enabled {
             self.band_levels.set([0.; 7]);
-            if let Some(spectrum) = self.spectrum.as_ref() {
+            if let Some(spectrum) = self.spectrum.borrow().as_ref() {
                 spectrum.set_property("post-messages", enabled);
             }
         }
@@ -271,6 +270,7 @@ impl Pipeline {
         self.poll();
         match key {
             "pause" => self.paused.get(),
+            "normalized" => self.normalized.get(),
             "mute" => self.pipeline.property::<bool>("mute"),
             "idle-active" => self.idle.get(),
             _ => false,
@@ -303,9 +303,41 @@ impl Pipeline {
         self.load_uri(&uri, "", paused, buffer)
     }
 
+    fn configure_filter(&self) {
+        let enabled = crate::config::preference("normalize_volume") == true;
+        if !enabled && !self.normalized.get() && self.spectrum.borrow().is_some() {
+            return;
+        }
+        // A new meter for every URI, including pre-rolled source replacements.
+        if enabled {
+            match loudness::filter() {
+                Ok((bin, spectrum)) => {
+                    self.pipeline.set_property("audio-filter", bin.upcast::<gst::Element>());
+                    self.spectrum.replace(spectrum);
+                    self.normalized.set(true);
+                    self.analysis_enabled.set(false);
+                    return;
+                }
+                Err(error) => eprintln!("Audio normalization unavailable: {error}"),
+            }
+        }
+        let spectrum = gst::ElementFactory::make("spectrum")
+            .property("bands", 128u32)
+            .property("interval", 50_000_000u64)
+            .property("threshold", -80i32)
+            .property("post-messages", false)
+            .build()
+            .ok();
+        self.pipeline.set_property("audio-filter", spectrum.as_ref());
+        self.spectrum.replace(spectrum);
+        self.normalized.set(false);
+        self.analysis_enabled.set(false);
+    }
+
     fn load_uri(&self, url: &str, cookie: &str, paused: bool, buffer: u64) -> bool {
         let _ = self.pipeline.set_state(gst::State::Null);
         self.poll();
+        self.configure_filter();
         self.band_levels.set([0.; 7]);
         self.buffering.set(false);
         self.preroll.set(true);

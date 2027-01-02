@@ -57,7 +57,7 @@ impl LyricDocument {
 }
 
 enum Event {
-    Lyrics(u64, Result<super::lyric_sources::Match, String>, Vec<String>),
+    Lyrics(u64, Result<super::lyric_sources::Match, String>, Vec<RomanizedLine>),
     Translation(u64, Result<Vec<String>, String>),
     Info(Result<Info, String>),
     CachedInfo(Info),
@@ -169,7 +169,15 @@ pub(super) struct LyricPaint {
     pub(super) count: usize,
     pub(super) step: u8,
     pub(super) style: super::settings::LyricsStyle,
-    pub(super) emphasis: Option<(usize, usize, u8)>,
+    pub(super) emphasis: Option<LyricAccent>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LyricAccent {
+    pub(super) first: usize,
+    pub(super) last: usize,
+    pub(super) phase: u8,
+    pub(super) duration_ms: u32,
 }
 
 impl LyricLine {
@@ -183,6 +191,34 @@ impl LyricLine {
             .char_indices()
             .map(|(i, c)| i + c.len_utf8())
             .collect()
+    }
+
+    fn line_end(&self, next: Option<f64>) -> Option<f64> {
+        let stated_end = self.end.filter(|end| *end > self.seconds);
+        match (stated_end, next.filter(|next| *next > self.seconds)) {
+            (Some(end), Some(next)) => Some(end.min(next)),
+            (end, next) => end.or(next),
+        }
+    }
+
+    fn word_finish(&self, index: usize, line_end: Option<f64>) -> f64 {
+        let current = &self.timing[index];
+        let previous = index.checked_sub(1).map(|i| &self.timing[i]);
+        let following = self.timing.get(index + 1);
+        let inferred_finish = current.begin
+            + previous.map_or(0.7, |word| {
+                (word.end.unwrap_or(current.begin) - word.begin).clamp(0.2, 1.2)
+            });
+        let deadline = following
+            .map_or(f64::INFINITY, |word| word.begin)
+            .min(line_end.unwrap_or(f64::INFINITY));
+        current
+            .end
+            .filter(|end| *end > current.begin)
+            .or_else(|| following.map(|word| word.begin))
+            .or_else(|| self.end.filter(|end| *end > self.seconds))
+            .unwrap_or(inferred_finish)
+            .min(deadline)
     }
 
     pub(super) fn progress(
@@ -205,11 +241,7 @@ impl LyricLine {
             (steps / 16, (steps % 16) as u8)
         };
         let glyphs = glyph_ends.len();
-        let stated_end = self.end.filter(|end| *end > self.seconds);
-        let line_end = match (stated_end, next.filter(|next| *next > self.seconds)) {
-            (Some(end), Some(next)) => Some(end.min(next)),
-            (end, next) => end.or(next),
-        };
+        let line_end = self.line_end(next);
         if self.timing.is_empty() {
             if smooth {
                 return reveal(
@@ -235,21 +267,32 @@ impl LyricLine {
         }
         let previous = index.checked_sub(1).map(|i| &self.timing[i]);
         let start = glyph_ends.partition_point(|end| *end <= previous.map_or(0, |w| w.byte_end));
-        let inferred_finish = current.begin
-            + previous.map_or(0.7, |word| {
-                (word.end.unwrap_or(current.begin) - word.begin).clamp(0.2, 1.2)
-            });
-        let deadline = following
-            .map_or(f64::INFINITY, |word| word.begin)
-            .min(line_end.unwrap_or(f64::INFINITY));
-        let finish = current
-            .end
-            .filter(|end| *end > current.begin)
-            .or_else(|| following.map(|word| word.begin))
-            .or(stated_end)
-            .unwrap_or(inferred_finish)
-            .min(deadline);
+        let finish = self.word_finish(index, line_end);
         reveal(start, end, current.begin, finish)
+    }
+
+    // Only an explicit connecting hyphen joins timed syllables. Unspaced
+    // scripts and adjacent TTML spans must retain independent accents.
+    fn syllable_group(&self, index: usize) -> (usize, usize) {
+        let linked = |i: usize| {
+            let Some(next) = self.timing.get(i + 1) else { return false };
+            let current = &self.timing[i];
+            let start = i.checked_sub(1).map_or(0, |j| self.timing[j].byte_end);
+            let Some(part) = self.words.get(start..current.byte_end) else { return false };
+            let Some(rest) = self.words.get(current.byte_end..next.byte_end) else { return false };
+            part.strip_suffix(['-', '‐', '‑'])
+                .is_some_and(|stem| stem.ends_with(char::is_alphanumeric))
+                && rest.starts_with(char::is_alphanumeric)
+        };
+        let mut first = index;
+        let mut last = index;
+        while first > 0 && linked(first - 1) {
+            first -= 1;
+        }
+        while linked(last) {
+            last += 1;
+        }
+        (first, last)
     }
 
     pub(super) fn paint(
@@ -262,12 +305,27 @@ impl LyricLine {
         let emphasis = if !motion || matches!(style, LyricsStyle::None | LyricsStyle::Simple) {
             None
         } else if let Some(index) = word.checked_sub(1) {
-            let word = &self.timing[index];
-            let previous = index.checked_sub(1).map_or(0, |i| self.timing[i].byte_end);
-            let finish = word.end.or_else(|| self.timing.get(index + 1).map(|word| word.begin))
-                .unwrap_or(word.begin + 0.6);
-            let phase = ((now - word.begin) / (finish - word.begin).max(0.01)).clamp(0., 1.);
-            Some((previous, word.byte_end, (phase * 120.).round() as u8))
+            let (first, last) = if style == LyricsStyle::Expressive {
+                self.syllable_group(index)
+            } else {
+                (index, index)
+            };
+            let begin = self.timing[first].begin;
+            let word = &self.timing[last];
+            let previous = first.checked_sub(1).map_or(0, |i| self.timing[i].byte_end);
+            let finish = if style == LyricsStyle::Apple {
+                word.end.or_else(|| self.timing.get(last + 1).map(|word| word.begin))
+                    .unwrap_or(begin + 0.6)
+            } else {
+                self.word_finish(last, self.line_end(next))
+            };
+            let phase = ((now - begin) / (finish - begin).max(0.01)).clamp(0., 1.);
+            Some(LyricAccent {
+                first: glyphs.partition_point(|&end| end <= previous),
+                last: glyphs.partition_point(|&end| end <= word.byte_end),
+                phase: (phase * 120.).round() as u8,
+                duration_ms: ((finish - begin) * 1000.).round() as u32,
+            })
         } else if self.timing.is_empty() && count < glyphs.len() {
             // Line-timed lyrics use the visible word around the sweep for emphasis.
             let byte = count.checked_sub(1).map_or(0, |i| glyphs[i]);
@@ -279,7 +337,13 @@ impl LyricLine {
             let last = glyphs.partition_point(|&glyph| glyph <= end);
             let phase = (count.saturating_sub(first) as f64 + f64::from(step) / 16.)
                 / last.saturating_sub(first).max(1) as f64;
-            (end > start).then_some((start, end, (phase.min(1.) * 120.).round() as u8))
+            let seconds = self.line_end(next).map_or(4., |end| end - self.seconds);
+            (end > start).then_some(LyricAccent {
+                first,
+                last,
+                phase: (phase.min(1.) * 120.).round() as u8,
+                duration_ms: (seconds * 1000. * (last - first) as f64 / glyphs.len() as f64).round() as u32,
+            })
         } else {
             None
         };
@@ -493,7 +557,7 @@ impl LyricsSurface {
     }
 
     pub(super) fn populate(
-        &self, lines: Vec<LyricLine>, versions: &[String], seek: Rc<dyn Fn(f64)>,
+        &self, lines: Vec<LyricLine>, versions: &[RomanizedLine], seek: Rc<dyn Fn(f64)>,
         offset: Rc<Cell<f64>>, test_generation: u64,
     ) {
         let mut gaps = super::lyric_display::lyric_gaps(&lines).into_iter().peekable();
@@ -510,7 +574,7 @@ impl LyricsSurface {
     fn populate_rows(
         &self, lines: impl Iterator<Item = (usize, LyricLine)>,
         intervals: &mut std::iter::Peekable<impl Iterator<Item = super::lyric_display::LyricGap>>,
-        versions: &[String], seek: &Rc<dyn Fn(f64)>, offset: &Rc<Cell<f64>>, test_generation: u64,
+        versions: &[RomanizedLine], seek: &Rc<dyn Fn(f64)>, offset: &Rc<Cell<f64>>, test_generation: u64,
     ) {
         let appearance = self.appearance.get();
         let lines_box = &self.line_box;
@@ -527,18 +591,8 @@ impl LyricsSurface {
                 lines_box.append(&gap.widget);
                 gap_widgets.push(gap);
             }
-            let version = (if appearance.romanize {
-                line.romanized.take().or_else(|| versions.get(i).cloned())
-            } else {
-                None
-            }).filter(|v| !v.is_empty() && *v != line.words);
-            let secondary = if let Some(romanized) = version {
-                if appearance.romanize_main {
-                    line.timing.clear();
-                    Some(std::mem::replace(&mut line.words, romanized.clone()))
-                } else {
-                    Some(romanized.clone())
-                }
+            let secondary = if appearance.romanize {
+                line.display_romanized(versions.get(i), appearance.romanize_main)
             } else {
                 None
             };
@@ -595,17 +649,32 @@ impl LyricsSurface {
             });
             lines_box.append(&container);
             let glyph_ends = line.glyph_ends();
-            let backing = line.backing.as_ref().map(|voice| {
+            let backing = line.backing.as_mut().map(|voice| {
+                let secondary = if appearance.romanize {
+                    let local = versions.get(i).and_then(|line| line.backing.as_deref());
+                    voice.display_romanized(local, appearance.romanize_main)
+                } else {
+                    None
+                };
                 let label = text(&voice.words);
                 label.add_css_class("lyrics-backing");
                 appearance.format_line(&label, false, voice.alternate);
                 label.set_opacity(0.52);
                 let ink = super::lyric_display::LyricInk::new(&label);
+                let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                content.append(&ink);
+                let translated = voice.translated.as_deref().filter(|_| appearance.source_translation);
+                for words in secondary.as_deref().into_iter().chain(translated) {
+                    let subtitle = text(words);
+                    subtitle.add_css_class("lyrics-subtitle");
+                    appearance.format_line(&subtitle, false, voice.alternate);
+                    content.append(&subtitle);
+                }
                 let reveal = gtk::Revealer::builder()
                     .transition_type(gtk::RevealerTransitionType::SlideDown)
                     .transition_duration(180)
                     .reveal_child(appearance.show_background)
-                    .child(&ink)
+                    .child(&content)
                     .build();
                 container.append(&reveal);
                 BackingVocal { label, ink, reveal, glyph_ends: voice.glyph_ends(), paint: Cell::new(None) }
@@ -1541,7 +1610,7 @@ pub fn show(
                             } else {
                                 words
                                     .lines()
-                                    .zip(versions.iter())
+                                    .zip(versions.iter().map(|line| line.text.as_str()))
                                     .map(|(original, romanized)| {
                                         if original == romanized || romanized.is_empty() {
                                             original.to_string()
@@ -2466,12 +2535,12 @@ fn lyrics_event(
     let versions = if let Ok(found) = &result
         && appearance.romanize
     {
-        let lines: Vec<_> = match &found.lyrics {
-            Lyrics::Synced(lines) => lines.iter().map(|line| line.words.as_str()).collect(),
-            Lyrics::Plain(text) => text.lines().collect(),
+        match &found.lyrics {
+            Lyrics::Synced(lines) => romanize_synced(lines, appearance.romanize_script, appearance.romanize_main),
+            Lyrics::Plain(text) => romanize(&text.lines().collect::<Vec<_>>(), appearance.romanize_script)
+                .into_iter().map(|text| RomanizedLine { text, ends: Vec::new(), backing: None }).collect(),
             Lyrics::Notice(_) => Vec::new(),
-        };
-        romanize(&lines, appearance.romanize_script)
+        }
     } else {
         Vec::new()
     };
@@ -2484,6 +2553,81 @@ pub(super) fn sanitize_lyrics(lyrics: Lyrics, track: &Track) -> Lyrics {
         Lyrics::Plain(words) => Lyrics::Plain(sanitize_plain_metadata(&words, track)),
         notice => notice,
     }
+}
+
+pub(super) struct RomanizedLine {
+    text: String,
+    ends: Vec<usize>,
+    backing: Option<Box<RomanizedLine>>,
+}
+
+impl LyricLine {
+    fn display_romanized(&mut self, local: Option<&RomanizedLine>, main: bool) -> Option<String> {
+        let text = self.romanized.take().filter(|s| !s.trim().is_empty() && *s != self.words)
+            .or_else(|| local.map(|line| line.text.clone()))
+            .filter(|s| !s.trim().is_empty() && *s != self.words)?;
+        if !main {
+            return Some(text);
+        }
+        if let Some(local) = local.filter(|line| line.text == text && line.ends.len() == self.timing.len()) {
+            for (word, &end) in self.timing.iter_mut().zip(&local.ends) {
+                word.byte_end = end;
+            }
+        } else {
+            // A provider can use different spelling or group syllables differently.
+            self.end = self.timed_end();
+            self.timing.clear();
+        }
+        Some(std::mem::replace(&mut self.words, text))
+    }
+
+    fn timed_parts(&self) -> Option<Vec<&str>> {
+        let mut start = 0;
+        let mut parts = Vec::new();
+        for word in &self.timing {
+            let part = self.words.get(start..word.byte_end)?;
+            if part.is_empty() { return None; }
+            parts.push(part);
+            start = word.byte_end;
+        }
+        (start == self.words.len()).then_some(parts)
+    }
+}
+
+// Convert full lines and their timed fragments in a single ICU process. Contextual
+// transliteration can change spelling, so never guess offsets from character counts.
+fn romanize_synced(lines: &[LyricLine], script: usize, main: bool) -> Vec<RomanizedLine> {
+    let mut input = Vec::new();
+    let mut spans = Vec::new();
+    for voice in lines.iter().flat_map(|line| std::iter::once(line).chain(line.backing.as_deref())) {
+        let index = input.len();
+        input.push(voice.words.as_str());
+        if main && let Some(parts) = voice.timed_parts() {
+            input.extend(parts);
+        }
+        spans.push(index..input.len());
+    }
+    let converted = romanize(&input, script);
+    if converted.is_empty() {
+        return Vec::new();
+    }
+    let mut voices = spans.into_iter().map(|span| {
+        let (text, parts) = converted[span].split_first().unwrap();
+        let mut ends = Vec::with_capacity(parts.len());
+        if !parts.is_empty() && parts.iter().all(|part| !part.is_empty()) && parts.concat() == *text {
+            let mut end = 0;
+            for part in parts {
+                end += part.len();
+                ends.push(end);
+            }
+        }
+        RomanizedLine { text: text.clone(), ends, backing: None }
+    });
+    lines.iter().map(|line| {
+        let mut lead = voices.next().unwrap();
+        lead.backing = line.backing.as_ref().map(|_| Box::new(voices.next().unwrap()));
+        lead
+    }).collect()
 }
 
 fn romanize(lines: &[&str], script: usize) -> Vec<String> {
@@ -3382,6 +3526,60 @@ mod tests {
         assert_eq!(line.progress(&ends, 2., Some(4.), true), (3, 0));
         assert_eq!(line.progress(&ends, 2.015, Some(4.), true), (6, 0));
         assert_eq!(line.progress(&ends, 2.02, Some(4.), true), (7, 0));
+    }
+
+    #[test]
+    fn romanized_timing_uses_new_byte_offsets_only_for_matching_text() {
+        let mut line = parse_lrc("[00:00]<00:00.00>Тест <00:00.40>два<00:01.20>").remove(0);
+        let original = line.clone();
+        let local = RomanizedLine { text: "Test dva".into(), ends: vec![5, 8], backing: None };
+        assert_eq!(line.display_romanized(Some(&local), false).as_deref(), Some("Test dva"));
+        assert_eq!(line, original);
+        assert_eq!(line.display_romanized(Some(&local), true).as_deref(), Some("Тест два"));
+        assert_eq!(line.timed_parts().unwrap(), ["Test ", "dva"]);
+        assert_eq!(line.progress(&line.glyph_ends(), 0.4, None, true), (5, 0));
+        assert_eq!(line.timing[1].end, original.timing[1].end);
+        let mut other = original;
+        other.romanized = Some("Different".into());
+        other.display_romanized(Some(&local), true);
+        assert_eq!(other.words, "Different");
+        assert!(other.timing.is_empty());
+        assert_eq!(other.timed_end(), Some(1.2));
+    }
+
+    #[test]
+    #[ignore = "requires ICU uconv with Cyrillic-Latin"]
+    fn icu_batch_maps_syllables_without_changing_the_original() {
+        let mut lines = parse_lrc("[00:00]<00:00.00>Те<00:00.40>ст <00:00.80>два<00:01.20>\n[00:02]Три");
+        let backing = parse_lrc("[00:00.12]<00:00.12>Те<00:00.60>ст<00:01.00>").remove(0);
+        lines[0].backing = Some(Box::new(backing.clone()));
+        let versions = romanize_synced(&lines, 1, true);
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].text, "Test dva");
+        assert_eq!(versions[0].ends, [2, 5, 8]);
+        let echo = versions[0].backing.as_deref().unwrap();
+        assert_eq!(echo.text, "Test");
+        assert_eq!(echo.ends, [2, 4]);
+        let mut display = backing.clone();
+        assert_eq!(display.display_romanized(Some(echo), true).as_deref(), Some("Тест"));
+        assert_eq!(display.timed_parts().unwrap(), ["Te", "st"]);
+        assert_eq!(display.timing[1].begin, 0.6);
+        assert_eq!(lines[0].backing.as_deref(), Some(&backing));
+        assert!(versions[1].backing.is_none());
+        assert_eq!(versions[1].text, "Tri");
+        assert!(versions[1].ends.is_empty());
+        assert_eq!(lines[0].words, "Тест два");
+        let subtitles = romanize_synced(&lines, 1, false);
+        assert!(subtitles[0].ends.is_empty());
+        assert!(subtitles[0].backing.as_deref().unwrap().ends.is_empty());
+        assert_eq!(subtitles[0].text, versions[0].text);
+    }
+
+    #[test]
+    fn romanization_rejects_invalid_utf8_splits() {
+        let mut line = parse_lrc("[00:00]<00:00.00>Тест <00:00.40>два<00:01.20>").remove(0);
+        line.timing[0].byte_end = 1;
+        assert!(line.timed_parts().is_none());
     }
 
     #[test]

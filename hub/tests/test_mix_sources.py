@@ -316,3 +316,59 @@ async def test_embedder_down(db, respx_mock: respx.MockRouter) -> None:
     async with EmbedderClient() as e:
         with pytest.raises(EmbedderDown):
             await e.similarity(["dz:1"], {"nd:x": 1.0})
+
+
+@pytest.mark.parametrize("code", [403, 429, 200])
+async def test_lastfm_refusal_stops_retries_and_survives_restart(db, respx_mock, monkeypatch, code):
+    route = respx_mock.get(LASTFM).respond(status_code=code, json={"error": 29})
+    for _ in range(2):
+        monkeypatch.setattr(sources, "_access", sources.LastFmAccess("api"))
+        with pytest.raises(SourceDown):
+            await sources._lastfm("artist.getInfo", artist="Test")
+    assert route.call_count == 1
+
+
+async def test_parallel_lastfm_cache_misses_share_one_request(db, respx_mock, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(sources, "_access", sources.LastFmAccess("api"))
+
+    async def delayed(request):
+        await asyncio.sleep(0.15)
+        return httpx.Response(200, json={"similarartists": {"artist": [{"name": "Other"}]}})
+
+    route = respx_mock.get(LASTFM).mock(side_effect=delayed)
+    results = await asyncio.gather(*(sources.lastfm_similar_artists("Test") for _ in range(6)))
+    assert results == [["Other"]] * 6
+    assert route.call_count == 1
+
+
+async def test_lastfm_does_not_echo_credentials_in_errors(db, respx_mock, monkeypatch, caplog):
+    monkeypatch.setattr(sources, "_access", sources.LastFmAccess("api"))
+    respx_mock.get(LASTFM).respond(json={"error": 10, "message": "Invalid API key: test-key"})
+    with pytest.raises(SourceDown, match="Invalid API key") as error:
+        await sources.lastfm_artist_tags("Test")
+    assert "test-key" not in str(error.value)
+    assert "test-key" not in caplog.text
+
+
+async def test_lastfm_does_not_follow_redirects(db, respx_mock, monkeypatch):
+    monkeypatch.setattr(sources, "_access", sources.LastFmAccess("api"))
+    route = respx_mock.get(LASTFM).respond(302, headers={"Location": "https://other.test/"})
+    with pytest.raises(SourceDown, match="HTTP 302"):
+        await sources.lastfm_similar_tracks("Test", "Song")
+    assert route.call_count == 1
+
+
+async def test_lastfm_transport_errors_do_not_expose_queries(db, respx_mock, monkeypatch, caplog):
+    import traceback
+    from functools import partial
+
+    monkeypatch.setattr(sources, "_access", sources.LastFmAccess("api"))
+    monkeypatch.setattr(sources, "request_with_backoff", partial(sources.request_with_backoff, base_delay=0))
+    route = respx_mock.get(LASTFM).mock(side_effect=httpx.ReadTimeout("test-key"))
+    with pytest.raises(SourceDown, match="ReadTimeout") as error:
+        await sources.lastfm_recording_tags("test")
+    assert route.call_count == 3
+    assert "test-key" not in "".join(traceback.format_exception(error.value))
+    assert "test-key" not in caplog.text

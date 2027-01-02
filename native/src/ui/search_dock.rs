@@ -103,19 +103,28 @@ impl Dock {
 }
 
 impl Ui {
+    fn leave_search(&self) {
+        if self.search.focus_child().is_some() {
+            // The focus-leave handler also invalidates pending suggestions.
+            gtk::prelude::RootExt::set_focus(&self.window, None::<&gtk::Widget>);
+        } else if self.search_dock.panel.is_visible() {
+            self.search_dock.close();
+        }
+    }
+
     pub(super) fn install_search(self: &Rc<Self>) {
         let outside = gtk::GestureClick::new();
         outside.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
         outside.connect_pressed(move |_, _, x, y| {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.search_dock.panel.is_visible()
-                && let Some(hit) = ui.window.pick(x, y, gtk::PickFlags::DEFAULT)
+            if let Some(hit) = ui.window.pick(x, y, gtk::PickFlags::DEFAULT)
+                && hit != *ui.search_dock.panel.upcast_ref::<gtk::Widget>()
                 && !hit.is_ancestor(&ui.search_dock.panel)
                 && !hit.is_ancestor(&ui.search)
                 && hit != *ui.search.upcast_ref::<gtk::Widget>()
             {
-                ui.search_dock.close();
+                ui.leave_search();
             }
         });
         self.window.add_controller(outside);
@@ -127,13 +136,16 @@ impl Ui {
                 return glib::Propagation::Proceed;
             };
             let dock = &ui.search_dock;
+            if key == gdk::Key::Escape {
+                ui.leave_search();
+                return glib::Propagation::Stop;
+            }
             if !dock.panel.is_visible() {
                 return glib::Propagation::Proceed;
             }
             match key {
                 gdk::Key::Down => dock.step(1),
                 gdk::Key::Up => dock.step(-1),
-                gdk::Key::Escape => dock.close(),
                 gdk::Key::Return | gdk::Key::KP_Enter if dock.selected.get() >= 0 => {
                     let row = dock
                         .rows
@@ -218,7 +230,7 @@ impl Ui {
             if query.is_empty() {
                 return;
             }
-            if !ui.page.borrow().starts_with("search:") {
+            if !ui.page.route().starts_with("search:") {
                 ui.capture_navigation_source(entry);
             }
             ui.navigate(&format!("search:{query}"), false);
@@ -407,7 +419,7 @@ impl Ui {
         let weak = Rc::downgrade(self);
         row.connect_clicked(move |_| {
             if let Some(ui) = weak.upgrade() {
-                ui.search_dock.close();
+                ui.leave_search();
                 action(&ui);
             }
         });
@@ -543,10 +555,8 @@ impl Ui {
 
     pub(super) fn play_search_track(self: &Rc<Self>, track: Track) {
         self.invalidate_continuation();
-        self.wave_tuning.cancel_launch();
-        self.wave.borrow_mut().take();
-        self.set_wave_buffer(&Value::Null);
-        self.set_queue_source(sources::SEARCH_WAVE_SOURCE);
+        self.leave_wave();
+        self.set_queue_source("Волна по треку");
         self.queue_context.set("search");
         self.user_queue_end.set(0);
         self.queue_original.replace(vec![track.clone()]);

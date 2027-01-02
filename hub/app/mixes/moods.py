@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from app.catalog.models import CatalogTrack
 from app.catalog.musicbrainz import normalize_isrc
 from app.db import session_scope
-from app.mixes import genres, mood_audio
+from app.mixes import genres, mood_audio, mood_catalog, mood_themes
 from app.mixes.resolve import library_track
 from app.models import Mix, MixItem, PersonalMixSeries, Track
 
@@ -35,15 +35,16 @@ class Assessment:
     sources: tuple[str, ...]
     confidence: dict[str, float]
     version: str = VERSION
+    themes: tuple[str, ...] = ()
 
     def accepts(self, mood: str) -> bool:
-        return all(part in (self.energy, self.tone) for part in mood.split("_"))
+        return mood in self.themes or all(part in (self.energy, self.tone) for part in mood.split("_"))
 
     def details(self):
         return asdict(self)
 
 
-def assess(ref, tags, *, isrc=None, energy=None, tone=None, mismatch=False, file_tags=None, mbid=None):
+def assess(ref, tags, *, isrc=None, energy=None, tone=None, mismatch=False, file_tags=None, mbid=None, features=None):
     code = normalize_isrc(isrc)
     evidence = genres.expand(tags)
     local = genres.expand(file_tags or set())
@@ -57,6 +58,10 @@ def assess(ref, tags, *, isrc=None, energy=None, tone=None, mismatch=False, file
         if (name in ("calm", "energetic") and name == energy) or (name in ("happy", "sad") and name == tone):
             sources.add(f"{mood_audio.prefix()}{ref}:{name}")
             scores[name] = max(.7, scores.get(name, 0.))
+    if features:
+        for name in filter(None, features.axes()):
+            scores[name] = max(.7, scores.get(name, 0.))
+            sources.add(f"catalog-features-1:{ref}:{name}")
     if "metal" in evidence:
         scores.setdefault("energetic", .4)
         sources.add(f"tag:{ref}:metal")
@@ -69,12 +74,19 @@ def assess(ref, tags, *, isrc=None, energy=None, tone=None, mismatch=False, file
         return next((k for k in (left, right) if scores.get(k, 0.) >= .7), None)
 
     recording = f"mb:{mbid}" if mbid else f"isrc:{code}" if code else ref
+    themes = ()
+    conflict = ("calm" in scores and "energetic" in scores) or ("happy" in scores and "sad" in scores)
+    if features and not mismatch and not conflict:
+        themes = mood_themes.matching(features)
+        if themes:
+            sources.add(f"catalog-features-1:{ref}:themes")
     return Assessment(recording, axis("calm", "energetic"), axis("happy", "sad"),
-                      tuple(sorted(sources)), scores)
+                      tuple(sorted(sources)), scores, themes=themes)
 
 
 async def resolve(candidates, tags, verified):
     """Evaluate the actual playback version. Never union unrelated catalog and file tags."""
+    index = await mood_catalog.descriptors()
     local = {}
     ids = sorted({c.nd_song_id for c in candidates if c.nd_song_id})
     if ids:
@@ -93,6 +105,7 @@ async def resolve(candidates, tags, verified):
                         (ref in verified and c.track.ref in verified and verified[ref] != verified[c.track.ref]))
         result[c.track.ref] = assess(ref, tags.get(ref, set()), isrc=local_code if c.nd_song_id else code,
                                      energy=audio.get("energy"), tone=audio.get("tone"),
+                                     features=mood_catalog.match(index, row or c.track) if index else None,
                                      mismatch=conflict, mbid=verified.get(ref),
                                      file_tags=set(re.split(r"[;,/]", row.genre)) if row and row.genre else None)
     return result
@@ -125,22 +138,25 @@ async def library_candidates(mood=None):
 
 
 async def saved_candidates(user_id: int, mood: str) -> list[CatalogTrack]:
-    """Reuse the account's current mood mix as discovery input. The wave rechecks each recording."""
-    from app.mixes import personal_store
+    """Bounded local candidates from recent editions, rechecked against today's filters."""
+    mood_key = "sad" if mood == "calm_sad" else mood
+    return await recent_candidates(user_id, {mood_key}, 360)
 
+
+async def recent_candidates(user_id: int, moods: set[str], limit: int) -> list[CatalogTrack]:
+    """An account's previous candidates are a source of metadata, never a taste signal."""
     async with session_scope() as s:
-        snapshot = await personal_store.latest(s, user_id)
-        if not snapshot:
-            return []
-        mood_key = "sad" if mood == "calm_sad" else mood
         stmt = select(MixItem.features_json).join(Mix, Mix.id == MixItem.mix_id).join(
             PersonalMixSeries, PersonalMixSeries.id == Mix.personal_series_id,
-        ).where(Mix.personal_snapshot_id == snapshot.id, Mix.user_id == user_id, Mix.status == "active",
-                MixItem.state == "active", func.json_extract(PersonalMixSeries.anchors, "$.mood") == mood_key,
-        ).order_by(MixItem.position).limit(60)
-        return [CatalogTrack.model_validate(row["track"]) for row in await s.scalars(stmt)
-                if row and row.get("track")]
-
+        ).where(Mix.user_id == user_id, PersonalMixSeries.user_id == user_id,
+                MixItem.state == "active", func.json_extract(PersonalMixSeries.anchors, "$.mood").in_(moods),
+        ).order_by(Mix.id.desc(), MixItem.position).limit(limit)
+        unique = {}
+        for row in await s.scalars(stmt):
+            if row and row.get("track"):
+                track = CatalogTrack.model_validate(row["track"])
+                unique.setdefault(track.ref, track)
+        return list(unique.values())
 
 def affinity(candidate, profile, similarity=0.):
     track = profile.find(ref=candidate.track.ref, nd_song_id=candidate.nd_song_id)

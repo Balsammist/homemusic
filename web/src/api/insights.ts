@@ -245,7 +245,7 @@ export interface TasteTrackOut extends Omit<TasteTrackRow, 'artist'> {
     disliked: boolean;
     formula: string;
   } | null;
-  rest: { recent_until: string | null; favorites_after: string | null; stash_after: string | null };
+  rest: { listens_remaining?: number | null; recent_until: string | null; favorites_after: string | null; stash_after: string | null };
   facet_cos: Record<string, number> | null;
   mixes: Array<OutcomeFields & { mix_id: number; created_at: string; state: string; position: number; generator: string | null; generator_title: string | null; score: number | null }>;
   waves: Array<OutcomeFields & { session_id: string; first_handed_at: string; position: number; generator: string | null; score: number | null; value: number | null }>;

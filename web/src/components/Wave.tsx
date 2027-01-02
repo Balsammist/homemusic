@@ -154,7 +154,6 @@ export function WavePresetControls({ language, disabled, exhausted, origin }: {
               ['audio_weight', 'Звуковое сходство', 2, 1, .1],
               ['session_weight', 'Влияние текущей сессии', 2, 1, .1],
               ['artist_gap', 'Интервал между треками артиста', 16, 8, 1],
-              ['repeat_days', 'Дней до повтора', 30, 3, 1],
             ] as const).map(([field, caption, max, fallback, step]) => (
               <label key={field} className="grid gap-1">
                 <span>{caption} · {values[field] == null ? 'По умолчанию'
@@ -163,6 +162,17 @@ export function WavePresetControls({ language, disabled, exhausted, origin }: {
                   onChange={(e) => setValues((old) => ({ ...old, [field]: Number(e.target.value) }))} />
               </label>
             ))}
+            <label className="flex gap-2">
+              <input type="checkbox" checked={values.repeat_days == null}
+                onChange={(e) => setValues({ ...values, repeat_days: e.target.checked ? null : 3 })} />
+              Не повторять последние 30 прослушанных треков
+            </label>
+            {values.repeat_days != null && (
+              <label className="grid gap-1">Дней до повтора · {values.repeat_days}
+                <input type="range" min={0} max={30} value={values.repeat_days}
+                  onChange={(e) => setValues({ ...values, repeat_days: Number(e.target.value) })} />
+              </label>
+            )}
             <label className="grid gap-1">Жанры через запятую
               <input className="input" value={genres} onChange={(e) => setGenres(e.target.value)} />
             </label>

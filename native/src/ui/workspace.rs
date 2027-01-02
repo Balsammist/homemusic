@@ -1,20 +1,30 @@
 use super::*;
 impl Ui {
     pub(super) fn refresh_personal_mixes(self: &Rc<Self>) {
-        let page = self.page.borrow();
+        let page = self.page.route();
         let Some(id) = page.strip_prefix("personal:") else { return };
         let mixes = self.personal_mixes.borrow();
         let Some(id) = mixes["groups"].as_array().and_then(|groups| groups.iter().find(|group| {
             group["id"] == id || id == "supermix" && group["kind"] == "supermix"
         })).and_then(|group| group["id"].as_str()) else { return };
-        let endpoint = format!("/api/mixes/personal/{id}/refresh");
+        self.request_mix_refresh(Some(id));
+    }
+
+    fn request_mix_refresh(&self, series: Option<&str>) {
+        let endpoint = match series {
+            Some(id) => format!("/api/mixes/personal/{id}/refresh"),
+            None => "/api/mixes/personal/refresh".to_owned(),
+        };
+        let all = series.is_none();
         self.personal_refresh.set_sensitive(false);
         let api = self.api.clone();
         let tx = self.tx.clone();
         if !self.net.run(move || {
             let result = api.post(&endpoint, json!({}));
             let message = if result.as_ref().is_ok_and(|value| value["queued"] == true) {
-                "Собираем выбранный микс"
+                if all { "Собираем все миксы" } else { "Собираем выбранный микс" }
+            } else if all {
+                "Миксы уже собираются или обновлялись за последние 15 минут"
             } else {
                 "Микс уже собирается или недавно обновился"
             };
@@ -27,7 +37,7 @@ impl Ui {
     }
 
     pub(super) fn rename_personal_mix(self: &Rc<Self>) {
-        let page = self.page.borrow().clone();
+        let page = self.page.route().clone();
         let Some(id) = page.strip_prefix("personal:").filter(|id| *id != "supermix") else { return };
         let Some(title) = self.personal_mixes.borrow()["groups"].as_array()
             .and_then(|groups| groups.iter().find(|group| group["id"].as_str() == Some(id)))
@@ -99,7 +109,7 @@ impl Ui {
             self.sidebar_items.remove(&child);
         }
         self.sidebar_items
-            .append(&label("Мои миксы дня", "small muted"));
+            .append(&label("Миксы", "small muted"));
         for (title, path) in [("Моя волна", "wave"), ("Микс дня", "mix")] {
             let b = button(
                 title,
@@ -183,7 +193,7 @@ impl Ui {
                     pictures.push(picture);
                 }
                 row.append(&artwork::cover(&pictures, 4, 32));
-                let title = label(group["title"].as_str().unwrap_or("Микс"), "mix-label");
+                let title = label(playlists::mix_title(group), "mix-label");
                 title.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 title.set_max_width_chars(18);
                 row.append(&title);
@@ -292,7 +302,24 @@ impl Ui {
         if shelves.show_mixes {
             let shelf = vbox(12);
             shelf.add_css_class("home-shelf");
-            shelf.append(&label("Мои миксы дня", "home-shelf-title"));
+            let header = hbox(8);
+            let title = label("Мои миксы дня", "home-shelf-title");
+            title.set_hexpand(true);
+            title.set_xalign(0.);
+            header.append(&title);
+            let refresh = button(if shelves.building { "Собираем…" } else { "Обновить все" },
+                                 Some("view-refresh-symbolic"), "tonal");
+            refresh.set_widget_name("home-mixes-refresh");
+            refresh.set_tooltip_text(Some("Пересобрать дневные миксы, супермикс и подборки по настроению"));
+            self.personal_refresh.bind_property("sensitive", &refresh, "sensitive").sync_create().build();
+            let owner = Rc::downgrade(self);
+            refresh.connect_clicked(move |_| {
+                if let Some(ui) = owner.upgrade() {
+                    ui.request_mix_refresh(None);
+                }
+            });
+            header.append(&refresh);
+            shelf.append(&header);
             let row = hbox(12);
             row.set_widget_name("home-mix-grid");
             let mut groups: Vec<_> = shelves.groups.as_array().into_iter().flatten()
@@ -345,11 +372,12 @@ impl Ui {
                 glib::idle_add_local_once(move || {
                     let Some(row) = row.upgrade() else { return };
                     let viewport = adjustment.page_size() as i32;
-                    let width = if viewport >= 4 * 240 + 30 {
-                        (viewport - 30) / 4
-                    } else {
-                        ((viewport + 10) * 5 / 17 - 10).max(192)
-                    };
+                    // Leave half of the next card visible, including on narrow layouts.
+                    let gap = row.spacing();
+                    let minimum = 192;
+                    let preview = minimum * 2 / 5;
+                    let full = ((viewport - preview) / (minimum + gap)).clamp(1, 3);
+                    let width = ((viewport - full * gap) * 2 / (2 * full + 1)).max(minimum);
                     let mut child = row.first_child();
                     while let Some(card) = child {
                         if card.width_request() != width {
@@ -445,14 +473,11 @@ impl Ui {
 
     fn home_mix_card(self: &Rc<Self>, group: &Value, index: usize, mood: bool) -> gtk::Overlay {
         let path = format!("personal:{}", text(group, "id"));
-        let heading = group["custom_title"].as_str().filter(|name| !name.is_empty())
-            .or(group["title"].as_str()).unwrap_or("Микс");
+        let heading = playlists::mix_title(group);
         let caption = group["description"].as_str().unwrap_or("");
         let tracks = api::tracks(&group["tracks"]);
-        let cover = tracks.iter().find_map(|track| {
-            track.cover_small_url.as_deref().filter(|url| !url.is_empty())
-                .or_else(|| track.cover_url.as_deref().filter(|url| !url.is_empty()))
-        }).map(str::to_owned).or_else(|| tracks.first().map(Track::cover)).unwrap_or_default();
+        let urls = home_art::preview_urls(&tracks);
+        let cover = urls.first().cloned().unwrap_or_default();
         let card = gtk::Overlay::new();
         card.add_css_class(if mood { "home-mood-card" } else { "home-square-mix" });
         if mood {
@@ -465,7 +490,7 @@ impl Ui {
         let text = home_card_text(heading, caption);
         if mood {
             let content = gtk::Overlay::new();
-            content.set_child(Some(&home_art::mood(self, index, &cover)));
+            content.set_child(Some(&home_art::mood(self, index, &urls)));
             text.set_valign(gtk::Align::End);
             text.add_css_class("home-mood-copy");
             content.add_overlay(&text);
@@ -473,7 +498,7 @@ impl Ui {
         } else {
             let tile = gtk::Overlay::new();
             let content = vbox(0);
-            let art = home_art::mix(self, index, &cover, 144);
+            let art = home_art::mix(self, index, &urls, 144);
             art.set_halign(gtk::Align::Center);
             content.append(&art);
             let caption_space = vbox(0);
@@ -496,8 +521,9 @@ impl Ui {
         card.set_child(Some(&open));
         let play = home_play(heading, "home-collection-play");
         if mood {
-            play.set_valign(gtk::Align::Start);
-            play.set_margin_top(5);
+            play.set_widget_name("home-mood-play");
+            play.set_valign(gtk::Align::End);
+            play.set_margin_bottom(9);
         } else {
             play.set_valign(gtk::Align::Start);
             play.set_margin_top(92);
@@ -575,7 +601,7 @@ impl Ui {
             queue.swap(i, j);
         }
         drop(queue);
-        if self.page.borrow().as_str() == "queue" {
+        if self.page.route().as_str() == "queue" {
             self.show_queue();
         }
     }
@@ -691,14 +717,14 @@ impl Ui {
                 ("Убрать из плейлиста", 11),
                 ("Переместить в плейлист", 14),
             ] {
-                if (8..=10).contains(&action) && self.page.borrow().as_str() != "queue" {
+                if (8..=10).contains(&action) && self.page.route().as_str() != "queue" {
                     continue;
                 }
                 if (action == 11 || action == 14) && !allow_playlist {
                     continue;
                 }
                 if (action == 11 || action == 14)
-                    && (!self.page.borrow().starts_with("/api/playlists/")
+                    && (!self.page.route().starts_with("/api/playlists/")
                         || self.sort.selected() != 0 || !self.list_filter.text().trim().is_empty())
                 {
                     continue;
@@ -777,7 +803,7 @@ impl Ui {
                             }
                         }
                         11 => {
-                            let path = format!("{}/remove", u.page.borrow());
+                            let path = format!("{}/remove", u.page.route());
                             let api = u.api.clone();
                             let tx = u.tx.clone();
                             u.net.run(move || {

@@ -42,7 +42,7 @@ impl Ui {
         self.artist_album_counts.borrow().get(path).map_or_else(String::new, |&count| album_count_text(count))
     }
 
-    pub(super) fn load_artist_album_counts(&self, generation: u64) {
+    pub(super) fn load_artist_album_counts(&self, generation: Generation) {
         let cached = self.artist_album_counts.borrow();
         let lookups: Vec<_> = self.source_items.borrow().iter().filter_map(|item| {
             let Item::Card { title, path, .. } = item else { return None };
@@ -63,11 +63,11 @@ impl Ui {
             return;
         }
         let api = self.api.clone();
-        let latest = self.navigation_request.clone();
+        let latest = self.page.latest();
         let tx = self.tx.clone();
         self.enrichment.run(move || {
             for batch in lookups.chunks(6) {
-                if latest.load(Ordering::Relaxed) != generation {
+                if !latest.accepts(generation) {
                     break;
                 }
                 let query: Vec<_> = batch.iter().map(|(_, key, value)| (*key, value.as_str())).collect();
@@ -85,9 +85,9 @@ impl Ui {
         });
     }
 
-    pub(super) fn apply_artist_album_counts(&self, generation: u64, counts: HashMap<String, u64>) {
+    pub(super) fn apply_artist_album_counts(&self, generation: Generation, counts: HashMap<String, u64>) {
         self.artist_album_counts.borrow_mut().extend(counts.iter().map(|(path, &count)| (path.clone(), count)));
-        if self.request.get() != generation {
+        if self.page.generation() != generation {
             return;
         }
         let update = |item: &mut Item| {
@@ -227,10 +227,10 @@ impl Ui {
                         return;
                     }
                     u.invalidate_continuation();
+                    u.leave_wave();
                     u.set_queue_source(&u.title.text());
                     u.queue_context.set("artist");
                     u.user_queue_end.set(0);
-                    *u.wave.borrow_mut() = None;
                     *u.queue_original.borrow_mut() = tracks.as_ref().clone();
                     *u.queue.borrow_mut() = tracks.as_ref().clone();
                     u.play_index(index);
@@ -356,7 +356,7 @@ impl Ui {
             });
             self.navigate(&route, false);
             if canonical_art && let Some(paintable) = self.now_picture.paintable() {
-                if self.page_loading.get() {
+                if self.page.loading() {
                     if let Some(title) = track.album_title.as_deref().filter(|title| !title.trim().is_empty()) {
                         self.title.set_text(title);
                     }
@@ -370,8 +370,7 @@ impl Ui {
             let api = self.api.clone();
             let tx = self.tx.clone();
             let reference = track.reference.clone();
-            self.request.set(self.request.get() + 1);
-            let generation = self.request.get();
+            let generation = self.page.resolve_destination();
             self.defer_navigation_source(generation);
             self.net.run(move || {
                 let result = api.get(&format!("/api/catalog/track/{reference}"));
@@ -393,8 +392,7 @@ impl Ui {
         } else if let Some(id) = t.nd_artist_id.as_deref().filter(|s| !s.is_empty()) {
             self.navigate(&format!("/api/nd/artists/{id}"), false);
         } else {
-            self.request.set(self.request.get() + 1);
-            let generation = self.request.get();
+            let generation = self.page.resolve_destination();
             self.defer_navigation_source(generation);
             let api = self.api.clone();
             let tx = self.tx.clone();

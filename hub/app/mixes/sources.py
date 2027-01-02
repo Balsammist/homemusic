@@ -16,8 +16,9 @@ from typing import Any
 import httpx
 
 from app.catalog.cache import cached
+from app.catalog.lastfm_access import LastFmAccess
 from app.config import get_settings
-from app.net import RateLimiter, make_client, request_with_backoff
+from app.net import RETRY_STATUSES, RateLimiter, make_client, request_with_backoff
 from app.providers.ytdlp import (
     YTM_API_URL,
     YTM_SONGS_PARAMS,
@@ -149,6 +150,7 @@ async def ytm_radio(artist: str, title: str) -> list[Hit]:
 
 # --- Last.fm -----------------------------------------------------------------------------------------------------
 
+_access = LastFmAccess("api")
 _lastfm_limiter: RateLimiter | None = None
 
 
@@ -164,15 +166,31 @@ async def _lastfm(method: str, **params: Any) -> dict[str, Any]:
     q = {"method": method, "api_key": get_settings().lastfm_api_key.strip(), "format": "json", "autocorrect": 1,
          **params}
     try:
-        async with make_client(timeout=20) as c:
-            r = await request_with_backoff(c, "GET", LASTFM_URL, limiter=_lastfm_limiter, params=q, retries=2)
-        body = r.json()
+        async with _access.lock:
+            if await _access.paused():
+                raise SourceDown("Last.fm API paused")
+            async with make_client(timeout=20) as c:
+                r = await request_with_backoff(
+                    c, "GET", LASTFM_URL, limiter=_lastfm_limiter, params=q, retries=2, follow_redirects=False,
+                    retry_statuses=RETRY_STATUSES - {403, 429},
+                )
+            if r.status_code in (403, 429):
+                await _access.refuse(r)
+                raise SourceDown(f"Last.fm HTTP {r.status_code}")
+            if r.is_redirect:
+                raise SourceDown(f"Last.fm HTTP {r.status_code}")
+            body = r.json()
+            if isinstance(body, dict) and body.get("error") in (29, "29"):
+                await _access.refuse(r)
     except (httpx.HTTPError, ValueError) as e:
-        raise SourceDown(f"Last.fm: {e!r}") from e
+        raise SourceDown(f"Last.fm: {type(e).__name__}") from None
     if isinstance(body, dict) and body.get("error"):
-        if body["error"] == 6:  # not found
+        # Remote diagnostics may echo the complete query, including the API key.
+        code = body["error"]
+        if code == 6:
             return {}
-        raise SourceDown(f"Last.fm {method}: {body.get('message')} ({body['error']})")
+        reason = "Invalid API key" if code == 10 else "API error"
+        raise SourceDown(f"Last.fm {method}: {reason} ({code if type(code) is int else 'unknown'})")
     return body if isinstance(body, dict) else {}
 
 
@@ -188,7 +206,9 @@ async def lastfm_similar_tracks(artist: str, title: str, limit: int = 50) -> lis
                     else None)
                 for t in _as_list((body.get("similartracks") or {}).get("track")) if t.get("name")]
 
-    return await _cached_hits(f"mix:lfm_track_sim:{_key(artist, title)}", produce)
+    key = f"mix:lfm_track_sim:{_key(artist, title)}"
+    async with _access.request_lock(key):
+        return await _cached_hits(key, produce)
 
 
 async def lastfm_similar_artists(artist: str, limit: int = 20) -> list[str]:
@@ -196,7 +216,9 @@ async def lastfm_similar_artists(artist: str, limit: int = 20) -> list[str]:
         body = await _lastfm("artist.getSimilar", artist=artist, limit=limit)
         return [a["name"] for a in _as_list((body.get("similarartists") or {}).get("artist")) if a.get("name")]
 
-    return await cached(f"mix:lfm_artist_sim:{_key(artist)}", TTL_S, produce) or []
+    key = f"mix:lfm_artist_sim:{_key(artist)}"
+    async with _access.request_lock(key):
+        return await cached(key, TTL_S, produce) or []
 
 
 async def lastfm_artist_tags(artist: str, limit: int = 5) -> list[str]:
@@ -206,7 +228,9 @@ async def lastfm_artist_tags(artist: str, limit: int = 5) -> list[str]:
         body = await _lastfm("artist.getTopTags", artist=artist)
         return [t["name"] for t in _as_list((body.get("toptags") or {}).get("tag"))[:limit] if t.get("name")]
 
-    return await cached(f"mix:lfm_artist_tags:{_key(artist)}", TTL_S, produce) or []
+    key = f"mix:lfm_artist_tags:{_key(artist)}"
+    async with _access.request_lock(key):
+        return await cached(key, TTL_S, produce) or []
 
 
 async def lastfm_recording_tags(mbid: str) -> list[dict[str, Any]]:
@@ -216,7 +240,9 @@ async def lastfm_recording_tags(mbid: str) -> list[dict[str, Any]]:
         return [tag for tag in _as_list((body.get("toptags") or {}).get("tag"))
                 if isinstance(tag, dict) and isinstance(tag.get("name"), str) and tag["name"].strip()][:50]
 
-    return await cached(f"mix:lfm_mbid_tags:{mbid}", TTL_S, produce) or []
+    key = f"mix:lfm_mbid_tags:{mbid}"
+    async with _access.request_lock(key):
+        return await cached(key, TTL_S, produce) or []
 
 
 # --- Yandex Music ------------------------------------------------------------------------------------------------

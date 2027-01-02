@@ -13,7 +13,7 @@ mood of the playlist" put between its own songs — Spotify's Smart Shuffle.
 - Left out: the songs of the context, «Не нравится», what the user hid with «−» in this context (`smart_hidden`),
   what was heard lately (the mix's rule) — and what the previous runs in this context offered lately is worth less,
   so every run brings a fresh set. An artist at most once in 8 recommendations, never next to its own artist's song.
-- The session reuses the wave's pool, filters and learning (`wave.Runtime` with its own row, `smart_sessions`); the
+- The session reuses the wave's pool, filters and learning (`wave_pool.Runtime` with its own row, `smart_sessions`); the
   recommendations handed out go to `smart_items`; the events of a recommendation get the context `smart:<id>`, the
   events of the own songs keep the list they came from (`playlist`, `liked`).
 """
@@ -35,7 +35,18 @@ from app.catalog.models import CatalogTrack, split_ref
 from app.config import get_settings
 from app.db import session_scope
 from app.matching.normalize import fingerprint
-from app.mixes import build, embedder, smart_order, wave
+from app.mixes import (
+    build,
+    embedder,
+    smart_order,
+    wave,
+    wave_pool,
+    wave_rank,
+    wave_signals,
+    wave_state,
+    wave_store,
+    wave_vectors,
+)
 from app.mixes.resolve import library_track
 from app.mixes.taste import TasteTrack, artist_key, build_profile
 from app.mixes.taste_math import V2Profile
@@ -49,8 +60,8 @@ PLAYLIST_SOUND = 3.0  # × closeness by sound to the center of the context's son
 OFFERED_PENALTY = 3.0  # a track a recent run of the same context offered: the others come first (a fresh set)
 OFFERED_DAYS = 3
 HEARD_PLAY_S = 30  # a skip after this counts as a listen for the freshness of an own song
-IDLE = wave.IDLE
-KEEP = wave.KEEP
+IDLE = wave_store.IDLE
+KEEP = wave_store.KEEP
 CENTER_MAX = 200  # songs of the context whose vectors make its center
 SEED_REFILL = 3
 
@@ -87,7 +98,7 @@ class OwnInfo:
 
 
 @dataclass
-class SmartRuntime(wave.Runtime):
+class SmartRuntime(wave_pool.Runtime):
     sid: str = ""
     context: str = ""
     own: list[str] = field(default_factory=list)  # the order of the own songs (ids as the client sent them)
@@ -115,7 +126,7 @@ def dump(rt: SmartRuntime) -> dict[str, Any]:
             "accepted": rt.accepted, "seed_pool": rt.seed_pool, "seed_next": rt.seed_next}
 
 
-async def _save(sid: str, rt: wave.Runtime) -> None:
+async def _save(sid: str, rt: wave_pool.Runtime) -> None:
     assert isinstance(rt, SmartRuntime)
     async with session_scope() as s:
         row = await s.get(SmartSession, sid)
@@ -126,7 +137,7 @@ async def _save(sid: str, rt: wave.Runtime) -> None:
 def _blocked(rt: SmartRuntime):
     def blocked(c: build.Cand) -> bool:
         return (c.track.ref in rt.own_refs or (c.nd_song_id is not None and c.nd_song_id in rt.own_nd)
-                or wave.fp_of(c) in rt.hidden)
+                or wave_state.fp_of(c) in rt.hidden)
 
     return blocked
 
@@ -149,7 +160,7 @@ async def _runtime(sid: str, user: User) -> SmartRuntime:
                 raise SmartError(404, "Умное перемешивание закончилось: запустите его заново")
             d = row.state_json or {}
             rt = _wire(SmartRuntime(
-                user_id=user.id, mode="normal", state=wave.State.load(d.get("wave") or {}), sid=sid,
+                user_id=user.id, mode="normal", state=wave_state.State.load(d.get("wave") or {}), sid=sid,
                 context=row.context, own=list(d.get("own") or []), own_artist=dict(d.get("own_artist") or {}),
                 filled=dict(d.get("filled") or {}), rec_artists=list(d.get("rec_artists") or []),
                 hidden=set(d.get("hidden") or []), offered=set(d.get("offered") or []),
@@ -245,7 +256,7 @@ def generators(p, seeds: list[TasteTrack]) -> dict[str, build.Gen]:
         if svc.deezer is None:
             raise build.Off("Deezer")
         refs = [r for r in [await build.artist_by_name(a) for a in top] if r]
-        lists = await asyncio.gather(*(wave.artist_radio(r) for r in refs))
+        lists = await asyncio.gather(*(wave_pool.artist_radio(r) for r in refs))
         return build._interleave(list(lists))
 
     if top:
@@ -258,7 +269,7 @@ def _seed_tracks(rt: SmartRuntime, ids: list[str], infos: dict[str, OwnInfo]) ->
     for i in ids:
         x = infos[i]
         if x.artist and x.title:
-            out.append(wave.taste_of(x.track or CatalogTrack(
+            out.append(wave_pool.taste_of(x.track or CatalogTrack(
                 ref=x.ref or f"nd:{x.nd_song_id}", source="dz" if (x.ref or "").startswith("dz:") else "nd",
                 id=(x.ref or f"nd:{x.nd_song_id}").split(":", 1)[1], title=x.title, artist=x.artist,
                 artists=[x.artist], duration_s=x.duration_s)))
@@ -276,7 +287,7 @@ async def _sound(rt: SmartRuntime) -> None:
         return
     cands = [*st.out.values(), *st.pool.values()]
     now = asyncio.get_event_loop().time()
-    keys = [c.key for c in cands if c.key not in rt.psim and rt.asked.get(f"p:{c.key}", -1e9) < now - wave.ASK_AGAIN_S]
+    keys = [c.key for c in cands if c.key not in rt.psim and rt.asked.get(f"p:{c.key}", -1e9) < now - wave_vectors.ASK_AGAIN_S]
     if not keys:
         return
     try:
@@ -287,7 +298,7 @@ async def _sound(rt: SmartRuntime) -> None:
                 rt.asked[f"p:{k}"] = now
             by_key = {c.key: c for c in cands}
             todo = sorted((by_key[k] for k in sim.missing if k in by_key and by_key[k].track.source == "dz"
-                           and f"e:{k}" not in rt.asked), key=lambda c: -c.score)[:wave.EMBED_NEW]
+                           and f"e:{k}" not in rt.asked), key=lambda c: -c.score)[:wave_pool.EMBED_NEW]
             urls = await asyncio.gather(*(build._preview(c.track) for c in todo))
             items = [{"key": c.key, "url": u} for c, u in zip(todo, urls, strict=True) if u]
             for c in todo:
@@ -307,9 +318,9 @@ def rec_value(rt: SmartRuntime, c: build.Cand, vectors: dict[str, list[float]], 
     """The wave's value (the mix's score, the session's early skips, closeness to what it liked) plus the
     closeness to the context by sound (a track without a vector counts as the middle one), minus the penalty of a
     track recent runs offered."""
-    v = wave.value(c, rt.state, vectors, pos, neg)
+    v = wave_rank.value(c, rt.state, vectors, pos, neg)
     v += PLAYLIST_SOUND * rt.psim.get(c.key, neutral)
-    if wave.fp_of(c) in rt.offered:
+    if wave_state.fp_of(c) in rt.offered:
         v -= OFFERED_PENALTY
     return v
 
@@ -326,18 +337,17 @@ async def _fill(rt: SmartRuntime, slots: list[int]) -> list[tuple[int, build.Can
             for ref, c in list(pool.items()):
                 if not build.keep(c, p, cfg):
                     del pool[ref]
-        wave._session_weights(st, p)
+        wave_signals._session_weights(st, p)
         for key in rt.accepted:
             st.positive_weights.setdefault(key, 1.0)
     for key in rt.accepted:
         if key not in st.pos:
-            wave._signal(st.pos, key)
-    vectors = await wave._vectors(rt)
+            wave_signals._signal(st.pos, key)
+    vectors = await wave_vectors._vectors(rt)
     await _sound(rt)
-    pos = wave._weighted_center(st.positive_weights, vectors) if st.taste_model == "v2" else wave._center(st.pos, vectors)
-    neg = None if st.taste_model == "v2" else wave._center(st.neg, vectors)
+    pos, neg = wave_rank.session_centers(st, vectors)
     neutral = _neutral(rt)
-    pool = [c for c in st.pool.values() if not wave._disliked(c, p) and not _blocked(rt)(c)]
+    pool = [c for c in st.pool.values() if not wave_rank.disliked(c, p) and not _blocked(rt)(c)]
     vals = {c.track.ref: rec_value(rt, c, vectors, pos, neg, neutral) for c in pool}
     ranked = sorted(pool, key=lambda c: -vals[c.track.ref])
     n = len(rt.own)
@@ -364,7 +374,7 @@ def _refill(rt: SmartRuntime) -> None:
     pool = rt.seed_pool
     chosen = [CatalogTrack.model_validate(pool[(rt.seed_next + i) % len(pool)]) for i in range(min(SEED_REFILL, len(pool)))]
     rt.seed_next = (rt.seed_next + len(chosen)) % len(pool)
-    seeds = [wave.taste_of(t) for t in chosen]
+    seeds = [wave_pool.taste_of(t) for t in chosen]
     profile = rt.profile
     rt.refilling = True
 
@@ -373,7 +383,7 @@ def _refill(rt: SmartRuntime) -> None:
             gens = build.generators(profile, seeds)
             results = await build.run_generators({k: gens[k] for k in ("ytm_radio", "lastfm_similar")})
             async with rt.lock:
-                await wave.absorb(rt, results)
+                await wave_pool.absorb(rt, results)
                 await _save(rt.sid, rt)
         except Exception:
             log.exception("smart %s: refill failed", rt.sid)
@@ -393,9 +403,9 @@ async def _save_items(rt: SmartRuntime, picked: list[tuple[int, build.Cand, floa
             nxt = (await s.execute(select(func.coalesce(func.max(SmartItem.position) + 1, 0)).where(
                 SmartItem.session_id == rt.sid))).scalar_one()
             rows = [dict(session_id=rt.sid, user_id=rt.user_id, handed_at=utcnow(), position=nxt + i, slot=k,
-                         ref=c.track.ref, nd_song_id=c.nd_song_id, fingerprint=wave.fp_of(c)[:1024],
+                         ref=c.track.ref, nd_song_id=c.nd_song_id, fingerprint=wave_state.fp_of(c)[:1024],
                          artist=(c.track.artist or "")[:256], title=(c.track.title or "")[:256],
-                         generator=wave.top_generator(c)[:32], gens=dict(c.gens), familiar=c.familiar, score=c.score,
+                         generator=wave_rank.top_generator(c)[:32], gens=dict(c.gens), familiar=c.familiar, score=c.score,
                          sim=rt.psim.get(c.key), value=v, state="handed")
                     for i, (k, c, v) in enumerate(picked)]
             await s.execute(sqlite_insert(SmartItem).values(rows).on_conflict_do_nothing(
@@ -478,7 +488,7 @@ async def start(user: User, context: str, songs: list[str], current: str | None,
         from app.mixes.taste_select import prepare
         await prepare(profile)
     sid = uuid.uuid4().hex[:16]
-    state = wave.State(taste_model=cfg.taste_model)
+    state = wave_state.State(taste_model=cfg.taste_model)
     rt = _wire(SmartRuntime(user_id=user.id, mode="normal", state=state, profile=profile, sid=sid, context=context,
                             own=own, own_artist={x.id: x.artist for x in songs_o}, hidden=hidden, offered=offered))
     rt.own_refs = {x.ref for x in infos.values() if x.ref}
@@ -495,8 +505,8 @@ async def start(user: User, context: str, songs: list[str], current: str | None,
                            taste_model=cfg.taste_model, origin=origin, client=client, state_json={}))
     _rt[sid] = rt
     async with rt.lock:
-        await wave._gather(sid, rt, list(generators(profile, seeds).items()),
-                           lambda: len(rt.state.pool) >= 4 * wave.BATCH)
+        await wave_pool.gather(sid, rt, list(generators(profile, seeds).items()),
+                           lambda: len(rt.state.pool) >= 4 * wave_rank.BATCH)
         slots = smart_order.slots_ahead(len(own), 0, AHEAD)
         handed = await _hand_out(rt, slots)
         pending = bool(rt.tasks)
@@ -593,8 +603,8 @@ async def hide(user: User, sid: str, ref: str | None, nd_song_id: str | None) ->
         st.skips[akey] = st.skips.get(akey, 0) + 1
         for pool in (st.pool, st.out):
             for r, c in list(pool.items()):
-                if wave.fp_of(c) == item.fingerprint:
-                    wave._signal(st.neg, c.key)
+                if wave_state.fp_of(c) == item.fingerprint:
+                    wave_signals._signal(st.neg, c.key)
                     del pool[r]
         await _save(sid, rt)
 

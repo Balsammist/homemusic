@@ -148,13 +148,37 @@ pub(super) fn lookup(
     }
 }
 
-fn provider_order(prefs: &Value) -> Vec<usize> {
-    let first = prefs["lyrics_provider_first"].as_u64().unwrap_or(0) as usize;
-    let mut order: Vec<_> = (0..PROVIDERS.len())
-        .filter(|i| prefs[PROVIDERS[*i].2].as_bool().unwrap_or(true))
-        .collect();
-    order.sort_by_key(|i| *i != first);
+// Keep disabled providers in the saved order so they regain their position on enable.
+// Store stable settings keys, not the indices used by the legacy first-source option.
+pub(super) fn configured_order(prefs: &Value) -> Vec<usize> {
+    let mut order = Vec::with_capacity(PROVIDERS.len());
+    if let Some(keys) = prefs["lyrics_provider_order"].as_array() {
+        for key in keys.iter().filter_map(Value::as_str) {
+            if let Some(index) = PROVIDERS.iter().position(|provider| provider.2 == key)
+                && !order.contains(&index)
+            {
+                order.push(index);
+            }
+        }
+    }
+    if order.is_empty()
+        && let Some(first) = prefs["lyrics_provider_first"].as_u64()
+        && first < PROVIDERS.len() as u64
+    {
+        order.push(first as usize);
+    }
+    for index in 0..PROVIDERS.len() {
+        if !order.contains(&index) {
+            order.push(index);
+        }
+    }
     order
+}
+
+fn provider_order(prefs: &Value) -> Vec<usize> {
+    configured_order(prefs).into_iter()
+        .filter(|&i| prefs[PROVIDERS[i].2].as_bool().unwrap_or(true))
+        .collect()
 }
 
 pub(super) const PREVIEW_TITLE: &str = "Кино · Хочу перемен";
@@ -604,27 +628,15 @@ pub(super) fn parse_ttml(text: &str) -> Vec<LyricLine> {
         if line.words.trim().is_empty() {
             continue;
         }
-        for span in paragraph.descendants().filter(|node| node.is_element()) {
-            match ttml_role(span) {
-                Some("x-bg") if line.backing.is_none() => {
-                    let start = span.attribute("begin").and_then(timestamp).unwrap_or(seconds);
-                    let end = span.attribute("end").and_then(timestamp).or(end);
-                    let backing = ttml_voice(span, start, end, alternate);
-                    if !backing.words.trim().is_empty() {
-                        line.backing = Some(Box::new(backing));
-                    }
-                }
-                Some("x-translation") | Some("x-roman") => {
-                    let text = span.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).collect::<String>();
-                    if !text.trim().is_empty() {
-                        if ttml_role(span) == Some("x-roman") {
-                            line.romanized.get_or_insert(text);
-                        } else {
-                            line.translated.get_or_insert(text);
-                        }
-                    }
-                }
-                _ => {}
+        for span in paragraph.descendants().filter(|node| ttml_role(*node) == Some("x-bg")) {
+            let start = span.attribute("begin").and_then(timestamp).unwrap_or(seconds);
+            let stop = span.attribute("end").and_then(timestamp)
+                .or_else(|| span.attribute("dur").and_then(timestamp).map(|dur| start + dur))
+                .or(end);
+            let backing = ttml_voice(span, start, stop, alternate);
+            if !backing.words.trim().is_empty() {
+                line.backing = Some(Box::new(backing));
+                break;
             }
         }
         lines.push(line);
@@ -643,9 +655,23 @@ fn ttml_voice(
     let mut line = LyricLine { seconds, alternate, end, ..LyricLine::default() };
     let mut owner = None;
     for node in root.descendants().filter(|node| node.is_text()) {
-        if node.ancestors().take_while(|ancestor| *ancestor != root)
-            .any(|child| matches!(ttml_role(child), Some("x-translation" | "x-roman" | "x-bg")))
-        {
+        // A nested subtitle belongs only to the voice that contains it.
+        let mut role = None;
+        for child in node.ancestors().take_while(|ancestor| *ancestor != root) {
+            if let Some(value @ ("x-translation" | "x-roman" | "x-bg")) = ttml_role(child) {
+                role = Some((child, value));
+            }
+        }
+        if let Some((span, role)) = role {
+            if role != "x-bg" {
+                let target = if role == "x-roman" { &mut line.romanized } else { &mut line.translated };
+                if target.is_none() {
+                    let text = span.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).collect::<String>();
+                    if !text.trim().is_empty() {
+                        *target = Some(text);
+                    }
+                }
+            }
             continue;
         }
         line.words.push_str(node.text().unwrap_or_default());
@@ -688,6 +714,21 @@ fn timestamp(value: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordering_preserves_legacy_priority_and_disabled_positions() {
+        let mut prefs = serde_json::json!({"lyrics_provider_first": 3, "lyrics_lrcred": false});
+        assert_eq!(configured_order(&prefs), [3, 0, 1, 2, 4, 5]);
+        assert_eq!(provider_order(&prefs), [3, 0, 2, 4, 5]);
+        prefs["lyrics_provider_order"] = serde_json::json!([
+            "lyrics_unison", "unknown", "lyrics_lrcred", "lyrics_unison", null, "lyrics_lrclib"
+        ]);
+        assert_eq!(provider_order(&prefs), [5, 0, 2, 3, 4]);
+        prefs["lyrics_lrcred"] = Value::Bool(true);
+        assert_eq!(provider_order(&prefs), [5, 1, 0, 2, 3, 4]);
+        prefs["lyrics_provider_order"] = serde_json::json!([]);
+        assert_eq!(provider_order(&prefs), [3, 0, 1, 2, 4, 5]);
+    }
 
     #[test]
     fn rejects_timestamps_beyond_the_recording() {
@@ -757,7 +798,7 @@ mod tests {
 
     #[test]
     fn ttml_keeps_backing_vocals_and_embedded_subtitles_separate() {
-        let xml = r#"<tt xmlns:ttm="urn:ttm"><body><p begin="1s" dur="3s"><span begin="1s" end="2s">Lead</span><span ttm:role="x-bg" begin="2s" end="4s"><span begin="2s" end="3s">Echo</span></span><span ttm:role="x-translation">Перевод</span><span ttm:role="x-roman">Romanized</span></p></body></tt>"#;
+        let xml = r#"<tt xmlns:ttm="urn:ttm"><body><p begin="1s" dur="3s"><span begin="1s" end="2s">Lead</span><span ttm:role="x-bg" begin="2s" end="4s"><span begin="2s" end="3s">Echo</span><span ttm:role="x-translation">Эхо</span><span ttm:role="x-roman">Eko</span></span><span ttm:role="x-translation">Перевод</span><span ttm:role="x-roman">Romanized</span></p></body></tt>"#;
         let lines = parse_ttml(xml);
         assert_eq!(lines[0].words, "Lead");
         assert_eq!(lines[0].end, Some(4.));
@@ -765,6 +806,8 @@ mod tests {
         assert_eq!(lines[0].romanized.as_deref(), Some("Romanized"));
         let backing = lines[0].backing.as_deref().unwrap();
         assert_eq!(backing.words, "Echo");
+        assert_eq!(backing.translated.as_deref(), Some("Эхо"));
+        assert_eq!(backing.romanized.as_deref(), Some("Eko"));
         assert_eq!(backing.timing[0].begin, 2.);
         assert_eq!(backing.timing[0].end, Some(3.));
     }

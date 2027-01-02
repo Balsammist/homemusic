@@ -160,8 +160,14 @@ function Body({ t, facets }: { t: TasteTrackOut; facets: Array<{ id: string; art
 
       <Block title="Отдых">
         <ul className="divide-y divide-line/50 text-sm">
-          <Line title="Не повторять в миксе до" value={fmtDate(t.rest.recent_until) || '—'} />
-          <Line title="Снова в «Любимом» после" value={fmtDate(t.rest.favorites_after) || '—'} />
+          {t.rest.listens_remaining != null ? (
+            <Line title="Прослушиваний до повтора" value={String(t.rest.listens_remaining)} />
+          ) : (
+            <>
+              <Line title="Не повторять в миксе до" value={fmtDate(t.rest.recent_until) || '—'} />
+              <Line title="Снова в «Любимом» после" value={fmtDate(t.rest.favorites_after) || '—'} />
+            </>
+          )}
           <Line title="Снова в «Тайнике» после" value={fmtDate(t.rest.stash_after) || '—'} />
         </ul>
       </Block>

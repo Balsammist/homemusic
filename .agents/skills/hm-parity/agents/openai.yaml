@@ -1,0 +1,4 @@
+interface:
+  display_name: "Проверка переходов GTK"
+  short_description: "Сравнить навигацию и кэш двух сборок GTK"
+  default_prompt: "Используй $hm-parity для локальной проверки HomeMusic по плану."

@@ -244,3 +244,27 @@ SC_CUTOFF = {"soundcloud": date(2026, 5, 1)}
 )
 def test_uploaded_in_time_drops_files_uploaded_after_the_source_cutoff(c, kept):
     assert uploaded_in_time(c, SC_CUTOFF) is kept
+
+
+@pytest.mark.parametrize("field,value", [
+    ("file_name", "Band - Signal (Live) (hitmos.fm).mp3"),
+    ("original_title", "Signal лайв"),
+    ("full_title", "Band - Signal вживую"),
+    ("file_name", "Band_-_Signal_Live_at_Club.mp3"),
+    ("original_title", "Signal [Концертная версия]"),
+])
+def test_hidden_live_tag_requires_live_query(field, value):
+    q = TrackQuery(artist="Band", title="Signal")
+    live = cand("Band", "Signal", "live", extra={field: value}, bitrate_kbps=320)
+    studio = cand("Band", "Signal", "studio", bitrate_kbps=128)
+    assert ids(rank_candidates(q, [live, studio], CFG, automatic=True)) == ["studio"]
+    q.version = "Live"
+    assert ids(rank_candidates(q, [live, studio], CFG, automatic=True)) == ["live"]
+
+
+def test_live_in_title_and_artist_is_not_a_version():
+    q = TrackQuery(artist="Live", title="Live Forever")
+    c = cand(q.artist, q.title, extra={"file_name": "Live - Live Forever (hitmos.fm).mp3"})
+    assert rank_candidates(q, [c], CFG, automatic=True)
+    c.album = "Live at the Club"
+    assert not rank_candidates(q, [c], CFG, automatic=True)

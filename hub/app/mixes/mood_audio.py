@@ -5,6 +5,7 @@ import math
 import subprocess
 import sys
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from itertools import pairwise
 from pathlib import Path
@@ -90,14 +91,16 @@ def cached_tracks():
             .where(Track.nd_song_id.is_not(None)))
 
 
-async def enrich() -> int:
+async def enrich(worker: ThreadPoolExecutor | None = None) -> int:
     async with session_scope() as s:
         rows = (await s.scalars(cached_tracks().where(CatalogCache.key.is_(None))
                                 .order_by(Track.id.desc()).limit(4))).all()
     namespace = prefix()
     for row in rows:
         try:
-            value = await asyncio.to_thread(measure, get_settings().library_dir, row.path, row.duration_s or 0)
+            value = await asyncio.get_running_loop().run_in_executor(
+                worker, measure, get_settings().library_dir, row.path, row.duration_s or 0,
+            )
         except (OSError, subprocess.SubprocessError, ValueError):
             value = {}
         except Exception as exc:
@@ -110,13 +113,19 @@ async def enrich() -> int:
 
 async def enrichment_loop():
     global _model
-    _model = await asyncio.to_thread(load_model, get_settings().data_dir / "mood-models")
+    # Keep NumPy and ONNX allocations on one thread instead of warming every
+    # thread in the shared API executor as new library files arrive.
+    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mood-audio")
     try:
+        _model = await asyncio.get_running_loop().run_in_executor(
+            worker, load_model, get_settings().data_dir / "mood-models",
+        )
         while True:
             try:
-                await enrich()
+                await enrich(worker)
             except Exception:
                 log.exception("Local mood analysis failed")
             await asyncio.sleep(30)
     finally:
+        worker.shutdown(wait=False, cancel_futures=True)
         _model = None

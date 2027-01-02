@@ -1,0 +1,4 @@
+interface:
+  display_name: "Проверка сборки HomeMusic"
+  short_description: "Проверить локальный пакет и возможность отката"
+  default_prompt: "Используй $hm-release-check для локальной проверки HomeMusic по плану."

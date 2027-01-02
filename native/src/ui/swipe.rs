@@ -1,5 +1,5 @@
-//! Two-finger horizontal scrolling in the main page. A gesture belongs to
-//! one axis and one history entry until the fingers leave the touchpad.
+//! Two-finger horizontal scrolling in the main page and right panel. A gesture belongs to
+//! one axis and one navigation area until the fingers leave the touchpad.
 use super::*;
 
 #[derive(Default, Clone, Copy)]
@@ -16,7 +16,7 @@ enum Gesture {
 }
 
 fn threshold(width: f64) -> f64 {
-    (width * 0.18).clamp(70., 180.)
+    (width * 0.15).clamp(60., 150.)
 }
 
 impl Gesture {
@@ -77,7 +77,7 @@ fn nested_scroll(ui: &Ui, controller: &gtk::EventControllerScroll) -> bool {
     let (offset_x, offset_y) = ui.window.surface_transform();
     let mut target = ui.window.pick(x + offset_x, y + offset_y, gtk::PickFlags::DEFAULT);
     while let Some(widget) = target {
-        if widget == ui.navigation_stage {
+        if widget == ui.navigation_stage || widget == ui.panel_revealer {
             return false;
         }
         if widget.is::<gtk::Range>() || widget.is::<gtk::SpinButton>() || widget.is::<gtk::Text>() {
@@ -97,6 +97,37 @@ fn nested_scroll(ui: &Ui, controller: &gtk::EventControllerScroll) -> bool {
 }
 
 pub(super) fn install(ui: &Rc<Ui>) {
+    install_on(ui, &ui.navigation_stage, Area::Page);
+    install_on(ui, &ui.panel_revealer, Area::Panel);
+}
+
+#[derive(Clone, Copy)]
+enum Area {
+    Page,
+    Panel,
+}
+
+impl Area {
+    fn stage(self, ui: &Ui) -> &motion::Stage {
+        match self {
+            Self::Page => &ui.navigation_stage,
+            Self::Panel => &ui.panel_stage,
+        }
+    }
+
+    fn position(self, ui: &Ui) -> (usize, usize) {
+        match self {
+            Self::Page => (ui.history_index.get(), ui.history.borrow().len()),
+            Self::Panel => {
+                let tab = ui.panel_stack.visible_child_name();
+                let index = queue::PANEL_TABS.iter().position(|&name| Some(name) == tab.as_deref());
+                index.map_or((0, 0), |i| (i, queue::PANEL_TABS.len()))
+            }
+        }
+    }
+}
+
+fn install_on(ui: &Rc<Ui>, area: &impl IsA<gtk::Widget>, target: Area) {
     let controller = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let gesture = Rc::new(Cell::new(Gesture::Idle));
@@ -108,7 +139,7 @@ pub(super) fn install(ui: &Rc<Ui>) {
         let Some(ui) = owner.upgrade() else {
             return glib::Propagation::Proceed;
         };
-        let stage = &ui.navigation_stage;
+        let stage = target.stage(&ui);
         if matches!(state.get(), Gesture::Idle | Gesture::Ignored) {
             return glib::Propagation::Proceed;
         }
@@ -116,7 +147,7 @@ pub(super) fn install(ui: &Rc<Ui>) {
             || controller
                 .current_event_state()
                 .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
-            || viewer::inline_active()
+            || matches!(target, Area::Page) && viewer::inline_active()
             || stage.progress().is_some()
             || matches!(state.get(), Gesture::Pending(..)) && nested_scroll(&ui, controller)
         {
@@ -124,13 +155,8 @@ pub(super) fn install(ui: &Rc<Ui>) {
             stage.cancel_swipe();
             return glib::Propagation::Proceed;
         }
-        let next = state.get().advance(
-            dx,
-            dy,
-            ui.history_index.get(),
-            ui.history.borrow().len(),
-            stage.width() as f64,
-        );
+        let (index, len) = target.position(&ui);
+        let next = state.get().advance(dx, dy, index, len, stage.width() as f64);
         state.set(next);
         if let Gesture::Moving {
             direction, offset, ..
@@ -149,17 +175,20 @@ pub(super) fn install(ui: &Rc<Ui>) {
     let owner = Rc::downgrade(ui);
     controller.connect_scroll_end(move |_| {
         let Some(ui) = owner.upgrade() else { return };
-        let stage = &ui.navigation_stage;
+        let stage = target.stage(&ui);
         if let Gesture::Moving {
             direction,
             offset,
             index,
         } = state.take()
-            && index == ui.history_index.get()
-            && !viewer::inline_active()
+            && index == target.position(&ui).0
+            && (matches!(target, Area::Panel) || !viewer::inline_active())
             && offset >= threshold(stage.width() as f64)
         {
-            ui.history_step(direction);
+            match target {
+                Area::Page => { ui.history_step(direction); }
+                Area::Panel => ui.select_panel(queue::PANEL_TABS[index.checked_add_signed(direction).unwrap()]),
+            }
         } else {
             stage.cancel_swipe();
         }
@@ -170,15 +199,28 @@ pub(super) fn install(ui: &Rc<Ui>) {
             && let Some(ui) = owner.upgrade()
         {
             gesture.set(Gesture::Idle);
-            ui.navigation_stage.cancel_swipe();
+            target.stage(&ui).cancel_swipe();
         }
     });
-    ui.navigation_stage.add_controller(controller);
+    area.add_controller(controller);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_swipe_keeps_axis_lock_and_scales_with_page() {
+        assert_eq!(threshold(320.), 60.);
+        assert_eq!(threshold(1600.), 150.);
+        let start = Gesture::Pending(0., 0.).advance(-3., 1., 1, 3, 800.);
+        assert!(matches!(start, Gesture::Pending(..)));
+        let moved = start.advance(-118., 4., 1, 3, 800.);
+        assert!(matches!(moved, Gesture::Moving { direction: -1, offset, .. }
+            if offset >= threshold(800.)));
+        let diagonal = start.advance(-5., 5., 1, 3, 800.);
+        assert!(matches!(diagonal.advance(-160., 0., 1, 3, 800.), Gesture::Ignored));
+    }
 
     #[test]
     fn horizontal_only_with_history_and_reversible_progress() {

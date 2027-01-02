@@ -1078,7 +1078,7 @@ export interface WaveTuning {
   audio_weight?: number;
   session_weight?: number;
   artist_gap?: number;
-  repeat_days?: number;
+  repeat_days?: number | null;
   genres?: string[];
   strict_genre?: boolean;
 }

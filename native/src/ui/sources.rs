@@ -1,5 +1,4 @@
 use super::*;
-pub(super) const SEARCH_WAVE_SOURCE: &str = "Далее из волны по треку";
 
 impl Ui {
     pub(super) fn accept_wave_session(&self, value: &Value) {
@@ -7,6 +6,7 @@ impl Ui {
         let previous = self.wave.replace(Some(id.into()));
         if previous.as_deref() != Some(id) {
             self.consecutive_wave_failures.set(0);
+            self.continuation_restarted.set(false);
         }
         self.set_wave_buffer(value);
         if self.wave_buffer_revision.get().is_some() && let Some(previous) = previous.filter(|old| old != id) {
@@ -195,7 +195,7 @@ impl Ui {
         self.refill_after.set(Instant::now());
     }
     fn restart_continuation(self: &Rc<Self>, track: Option<&Track>) {
-        if self.queue_source.borrow().as_deref() == Some(SEARCH_WAVE_SOURCE) {
+        if self.queue_context.get() == "search" {
             let first = self.queue.borrow().first().cloned();
             self.continue_from_track(first.as_ref().or(track), "search");
         } else {
@@ -211,6 +211,8 @@ impl Ui {
         let seed = wave_payload(origin, track, 0, 0);
         let body = if origin == "search" {
             seed
+        } else if origin == "home_card" {
+            self.wave_tuning.confirmed().body(origin, false)
         } else {
             let mut body = self.wave_tuning.confirmed().body(origin, false);
             body["seed"] = seed["seed"].clone();
@@ -219,10 +221,14 @@ impl Ui {
         };
         if !self.net.run(move || {
             let policy = body["language_policy"].clone();
+            let mood = body["mood"].clone();
             let _ = tx.send_blocking(Event::Continuation(
                 generation,
                 String::new(),
                 api.post("/api/wave/start", body).and_then(|value| {
+                    if !mood.is_null() && value["mood"] != mood {
+                        return Err("Сервер не подтвердил настроение волны".into());
+                    }
                     if policy["mode"] == "strict" {
                         api::confirm_wave_policy(value, &policy)
                     } else {
@@ -270,10 +276,14 @@ impl Ui {
             let _ = tx.send_blocking(Event::Continuation(
                 generation,
                 session,
-                api.post(
+                api.post_with_status(
                     &path,
                     json!({"played":played,"queued":queued,"append":true,"buffer_revision":revision,"request_id":request_id}),
-                ).and_then(|value| {
+                    Duration::from_secs(100),
+                ).map_err(|(status, detail)| match status {
+                    Some(404) => api::NOT_FOUND.to_owned(),
+                    _ => detail,
+                }).and_then(|value| {
                     if !mood.is_null() && value["mood"] != mood {
                         return Err("Сервер не подтвердил настроение волны".into());
                     }
@@ -299,7 +309,12 @@ impl Ui {
             Err(e) => {
                 self.refill_after
                     .set(Instant::now() + Duration::from_secs(15));
-                if e.contains("404") && !self.continuation_restarted.replace(true) {
+                if e == api::NOT_FOUND && !self.continuation_restarted.replace(true) {
+                    if self.personal_wave_active() {
+                        // Keep the buffered tracks playable while renewing the expired session.
+                        self.continue_from_track(None, "home_card");
+                        return;
+                    }
                     if !self.wave_mood.borrow().is_null() {
                         self.notice("Сессия истекла. Запустите волну с выбранным настроением заново", false);
                         return;

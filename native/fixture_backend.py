@@ -57,9 +57,26 @@ DISCOGRAPHY = [ALBUM] + [
 PLAYLIST = dict(id='fixture-playlist', name='Fixture Playlist', song_count=6)
 
 
+class HeldResponse:
+    """A single HTTP request claims this gate. A later GET can overtake it."""
+
+    def __init__(self, status, payload):
+        self.status = status
+        self.payload = payload
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def respond(self):
+        self.entered.set()
+        if not self.release.wait(15):
+            raise TimeoutError('Test did not release held response')
+        return self.status, self.payload
+
+
 class Fixture:
     def __init__(self):
         self.requests = []
+        self.held = {}
         self.failures = set()
         self.delays = {}
         self.extra_audio = {}
@@ -97,7 +114,19 @@ class Fixture:
             else:
                 self.failures.discard(path)
 
+    def hold_next(self, path, payload, status=200):
+        gate = HeldResponse(status, payload)
+        with self.lock:
+            if path in self.held:
+                raise ValueError(f'Already holding {path}')
+            self.held[path] = gate
+        return gate
+
     def response(self, method, path, body, query):
+        with self.lock:
+            gate = self.held.pop(path, None) if method == 'GET' else None
+        if gate:
+            return gate.respond()
         if method == 'POST' and path == '/api/auth/login':
             return (200, {'ok': True}) if body == {'username': 'fixture', 'password': 'fixture'} else (401, {})
         if method == 'POST' and path == '/api/downloads':
@@ -129,6 +158,8 @@ class Fixture:
                 if (candidate := PICKER_SOURCES.get(ref))
             ]
             return 200, {'candidates': candidates, 'errors': []}
+        if method == 'POST' and path == '/api/mixes/personal/refresh':
+            return 200, {'queued': True}
         if method == 'POST' and path.startswith('/api/mixes/personal/') and path.endswith('/refresh'):
             series = path.split('/')[-2]
             groups = getattr(self, 'personal_groups', PERSONAL_GROUPS)

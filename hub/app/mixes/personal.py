@@ -7,11 +7,32 @@ from dataclasses import dataclass, replace
 from itertools import chain
 
 from app.catalog.models import split_ref
-from app.mixes import build, embedder, genres, moods, personal_select, vocal
+from app.matching.normalize import fingerprint
+from app.mixes import build, embedder, genres, mood_catalog, mood_themes, moods, personal_select, vocal
 from app.mixes.taste import TasteTrack, artist_key
 from app.services import svc
 
 DIRECTION_BUDGET_S = 29
+MOOD_SIZE = 30
+DAILY_ARTIST_BONUS = .15
+
+
+def daily_artists(profile) -> set[str]:
+    """Recognize an artist independently of whether this recording is familiar."""
+    names = {artist_key(t.artist) for t in profile.tracks.values() if t.liked and t.artist}
+    names.update(a for a, count in profile.artist_listens.items() if count >= 2)
+    return {a for a in names if a and profile.artists.get(a, 0) >= 0 and a not in profile.disliked_artists}
+
+
+def listening_neighbors(profile, anchors, known: set[str]) -> set[str]:
+    """Fallback for sparse directions. Normalize for frequent artists."""
+    weights = Counter()
+    for anchor in anchors:
+        for artist, hits in profile.artist_neighbors.get(anchor, {}).items():
+            if hits >= 2 and artist in known and artist not in anchors:
+                support = profile.artist_listens.get(anchor, 0) * profile.artist_listens.get(artist, 0)
+                weights[artist] += hits / max(1, support) ** .5
+    return set(sorted(weights, key=lambda a: (-weights[a], a))[:8])
 
 
 def group_tracks(profile, *, day_key=None, supermix=True):
@@ -65,6 +86,25 @@ class Direction:
     title: str
     anchors: dict
     songs: list[build.Cand]
+    daily_stats: dict[str, int] | None = None
+    daily_stages: dict[str, dict[str, int]] | None = None
+
+
+def daily_stats(songs, profile, known_artists: set[str]) -> dict[str, int]:
+    """Count recordings independently from familiar artists, including older saved lists."""
+    artists = {c.artist for c in songs if c.artist}
+    new = 0
+    new_by_known = 0
+    for candidate in songs:
+        track = candidate.track
+        previous = profile.find(ref=track.ref if track.source == "dz" else None,
+                                nd_song_id=candidate.nd_song_id, fp=fingerprint(track.artist, track.title))
+        if not previous or not (previous.heard30 or previous.liked):
+            new += 1
+            new_by_known += candidate.artist in known_artists
+    return {"tracks": len(songs), "artists": len(artists), "known_artists": len(artists & known_artists),
+            "known_artist_tracks": sum(c.artist in known_artists for c in songs),
+            "new_recordings": new, "new_by_known_artists": new_by_known}
 
 
 def kind(anchors: dict) -> str:
@@ -265,6 +305,14 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
     await build.link_library(candidates)
     anchor_refs = {t.ref for t in hydrated.values()} | prior_refs
     edition_seed = str(refresh.job_id) if refresh else f"{user.id}:{period}"
+    def score_candidate(candidate):
+        track = candidate.track
+        digest = hashlib.sha256(f"{edition_seed}|{track.ref}".encode()).digest()
+        candidate.score = build.score(candidate, cfg.weights, profile)
+        candidate.score += int.from_bytes(digest[:2], "big") / 65535 * .25
+        if track.ref in prior_refs:
+            candidate.score -= .20
+
     kept = []
     for candidate in candidates.values():
         track = candidate.track
@@ -274,13 +322,8 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
                             artist_ref=track.artist_ref):
             continue
         reason = build.keep_reason(candidate, profile, cfg)
-        if reason is None or (reason == "recent" and candidate.track.ref in anchor_refs):
-            candidate.score = build.score(candidate, cfg.weights, profile)
-            # Keep the variation stable within an edition, including when the sources return a cached pool.
-            digest = hashlib.sha256(f"{edition_seed}|{track.ref}".encode()).digest()
-            candidate.score += int.from_bytes(digest[:2], "big") / 65535 * .25
-            if track.ref in prior_refs:
-                candidate.score -= .20
+        if reason is None:
+            score_candidate(candidate)
             kept.append(candidate)
     kept.sort(key=lambda c: (-c.score, c.track.ref))
     supplements = [c for c in kept if c.track.ref not in primary_refs]
@@ -288,7 +331,8 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
     kept = primary[:600]
     # A common score cutoff can starve small directions. Keep their own radio
     # results available without increasing the embedding or supermix budget.
-    reserve = [c for c in primary[600:] if any(g.startswith("direction_") for g in c.gens)]
+    reserve = [c for c in primary[600:] if c.track.ref in anchor_refs or c.familiar
+               or any(g.startswith("direction_") for g in c.gens)]
     # Mood admission must also see rare matches below the general ranking cutoff.
     all_candidates = [*primary, *supplements] if requested in (None, "mood") else [*kept, *reserve]
 
@@ -336,6 +380,7 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
         for c in kept if (vector := vectors.get(c.key))
     }
     drafts = []
+    known_artists = daily_artists(profile)
     size = min(50, max(30, cfg.size))
     for index, group in enumerate(groups if requested in (None, "daily") else []):
         anchors = group["anchors"]
@@ -345,7 +390,13 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
         preferred = langs.most_common(1)[0][0] if langs and max(langs.values()) * 2 > sum(langs.values()) else None
         ranked = []
         direction = f"direction_{index}"
-        for c in chain(kept, (pick for pick in reserve if direction in pick.gens)):
+        # A radio may suggest another song by a familiar artist. Include their
+        # own recordings in this direction without admitting unrelated favourites.
+        related_artists = {c.artist for c in chain(kept, reserve)
+                           if direction in c.gens and c.artist in known_artists}
+        neighbors = listening_neighbors(profile, artists, known_artists)
+        direct_artists = set()
+        for c in chain(kept, reserve):
             if own_direction.get(c.track.ref, index) != index:
                 continue
             measured = similarities.get(c.key, {})
@@ -353,24 +404,40 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
             best_match = sim >= .35 and sim >= max(measured.values(), default=0) - .08
             member = c.track.ref in members
             related = direction in c.gens
-            if not (member or related or c.artist in artists or best_match):
+            # Never override a measured mismatch with listening proximity.
+            nearby = c.artist in neighbors and group["id"] not in measured
+            if not (member or related or c.artist in artists or best_match
+                    or (c.familiar and (c.artist in related_artists or nearby))):
                 continue
             evidence = language(c.track.ref, c.nd_song_id)
             if preferred and evidence and evidence != preferred and not member:
                 continue
-            ranked.append(replace(c, score=c.score + sim + (0.25 if preferred and evidence == preferred else 0)))
-        ranked.sort(key=lambda c: (-c.score, c.track.ref))
+            if member or related or best_match or c.artist in artists:
+                direct_artists.add(c.artist)
+            bonus = DAILY_ARTIST_BONUS if c.artist in known_artists else 0
+            ranked.append(replace(c, score=c.score + sim + bonus + (0.25 if preferred and evidence == preferred else 0)))
+        ranked.sort(key=lambda c: (not c.familiar, -c.score, c.track.ref))
         lead = (refresh.anchors.get("artists") or [None])[0] if refresh else artist_key(
             group["title"].split(" / ", 1)[0])
         eligible_artists = dict.fromkeys(c.artist for c in ranked if c.artist)
         preferred_artists = list(dict.fromkeys([lead, *sorted(artists, key=lambda a: (-artists[a], a)),
+                                               *(a for a in eligible_artists if a in direct_artists and a in known_artists),
                                                *eligible_artists]))
         preferred_artists = [artist for artist in preferred_artists if artist]
+        # A seed can also occur in the radio results. Each stage counts unique refs.
+        seeds = group_refs[index]
+        stages = {
+            "seeds": daily_stats([candidates[r] for r in sorted(seeds) if r in candidates], profile, known_artists),
+            "retrieved": daily_stats([c for ref, c in candidates.items() if ref in members or direction in c.gens],
+                                     profile, known_artists),
+            "ranked": daily_stats(ranked, profile, known_artists),
+        }
         drafts.append(personal_select.Draft(group["title"], {
             "tracks": sorted({verified.get(t.ref) or verified.get(f"nd:{t.nd_song_id}") or t.key for t in anchors}),
             "artists": [],
-        }, ranked, size, mode, preferred_artists, required_lead=refresh is not None))
+        }, ranked, size, mode, preferred_artists, required_lead=refresh is not None, daily_stages=stages))
 
+    themes = []
     if requested in (None, "mood"):
         assessments = await moods.resolve(all_candidates, tagged, verified)
         if facets and embedder.configured():
@@ -385,7 +452,8 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
                     vectors.update(extra)
                 except embedder.EmbedderDown:
                     pass
-        for mood, title in genres.MOOD_TITLES.items():
+        titles = {**genres.MOOD_TITLES, **{k: v[0] for k, v in mood_themes.THEMES.items()}}
+        for mood, title in titles.items():
             if refresh and refresh.anchors["mood"] != mood:
                 continue
             ranked = []
@@ -397,14 +465,10 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
                 reason, bonus = moods.affinity(candidate, profile, similarity)
                 if not reason:
                     continue
-                parts = build.score_parts(candidate, cfg.weights, profile)
-                parts["edition"] = candidate.score - parts["total"]
-                parts["affinity"] = bonus
-                parts["total"] = candidate.score + bonus
-                evidence = dict(result.details(), affinity=reason, bonus=bonus)
-                ranked.append(replace(candidate, score=parts["total"], mood_evidence=evidence, parts=parts))
-            drafts.append(personal_select.Draft(title, {"tracks": [], "artists": [], "mood": mood},
-                                               ranked, min(size, 30), mode))
+                ranked.append(mood_pick(candidate, result, reason, bonus, cfg, profile))
+            target = themes if mood in mood_themes.THEMES else drafts
+            target.append(personal_select.Draft(title, {"tracks": [], "artists": [], "mood": mood},
+                                               ranked, MOOD_SIZE, mode))
     if requested in (None, "supermix"):
         drafts.append(personal_select.Draft("Супермикс", {"tracks": ["series:supermix"], "artists": []},
                                            kept, size, mode))
@@ -412,11 +476,81 @@ async def directions(profile, user, mode, period, cfg, *, refresh: Refresh | Non
         fresh = [c for c in kept if "new_releases" in c.gens]
         drafts.append(personal_select.Draft("Новые релизы", {"tracks": ["series:new_releases"], "artists": []},
                                            fresh, 30, "discover"))
+    for draft in [*drafts, *themes]:
+        draft.known_artists = known_artists
     personal_select.allocate(drafts, occupied, verified, max(1, cfg.max_per_artist), vectors)
-    out = [Direction(draft.title, draft.anchors, draft.songs) for draft in drafts if draft.songs]
+    short = [d for d in drafts if d.anchors.get("mood") and len(d.songs) < d.size]
+    if short or themes:
+        fixed = [*occupied, *(c for d in drafts if d not in short for c in d.songs)]
+        # A generator hit without affinity may still qualify by acoustic proximity.
+        # Only suppress candidates already evaluated into a matching pool.
+        seen = {c.track.ref for d in [*short, *themes] for c in d.pool}
+        await refill_moods(short, fixed, verified, vectors, profile, cfg, seen, score_candidate, themes)
+    if themes:
+        # Only full editions can claim artists. Keep the core mixes intact and
+        # rotate priority deterministically so retries keep the same daily lineup.
+        taken = [*occupied, *(c for d in drafts for c in d.songs)]
+        start = int(hashlib.sha256(f"{user.id}:{period}".encode()).hexdigest(), 16) % len(themes)
+        count = 0
+        for draft in themes[start:] + themes[:start]:
+            personal_select.allocate([draft], taken, verified, max(1, cfg.max_per_artist), vectors)
+            if len(draft.songs) == draft.size:
+                drafts.append(draft)
+                taken.extend(draft.songs)
+                count += 1
+                if count == 5:
+                    break
+    out = [Direction(draft.title, draft.anchors, draft.songs, daily_stages=draft.daily_stages)
+           for draft in drafts if draft.songs]
+    for direction in out:
+        if kind(direction.anchors) == "daily":
+            direction.daily_stats = daily_stats(direction.songs, profile, known_artists)
     if refresh and not out:
         out.append(Direction(refresh.title, refresh.anchors, []))
     return ("taste_facets" if any(g["id"] in facets for g in groups) else "artists"), out
+
+
+def mood_pick(candidate, result, reason, bonus, cfg, profile):
+    parts = build.score_parts(candidate, cfg.weights, profile)
+    parts["edition"] = candidate.score - parts["total"]
+    parts["affinity"] = bonus
+    parts["total"] = candidate.score + bonus
+    evidence = dict(result.details(), affinity=reason, bonus=bonus)
+    return replace(candidate, score=parts["total"], mood_evidence=evidence, parts=parts)
+
+
+async def refill_moods(short, fixed, verified, vectors, profile, cfg, seen, score_candidate, themes=()):
+    from app.catalog.recordings import identities
+    from app.db import session_scope
+
+    index = await mood_catalog.descriptors()
+    if not index:
+        return
+    wanted = {d.anchors["mood"] for d in [*short, *themes]}
+    ranked = await mood_catalog.recommendations(index, profile, wanted, seen)
+    for offset in range(0, len(ranked), 200):
+        batch = {t.ref: build.Cand(t, {"mood_neighbors": pos}, sim=1 - distance)
+                 for pos, (distance, t) in enumerate(ranked[offset:offset + 200], offset)}
+        await build.link_library(batch)
+        kept = [c for c in batch.values() if build.keep_reason(c, profile, cfg) is None]
+        refs = set().union(*(personal_select.refs(c) for c in kept))
+        async with session_scope() as session:
+            verified.update(await identities(session, refs))
+        assessments = await moods.resolve(kept, await genres.evidence(refs), verified)
+        for c in kept:
+            score_candidate(c)
+        for draft in [*short, *themes]:
+            for c in kept:
+                result = assessments[c.track.ref]
+                if result.accepts(draft.anchors["mood"]):
+                    draft.pool.append(mood_pick(c, result, "neighbor", .25 * c.sim, cfg, profile))
+            draft.songs.clear()
+        if short:
+            personal_select.allocate(short, fixed, verified, max(1, cfg.max_per_artist), vectors)
+            if all(len(d.songs) == d.size for d in short):
+                short = []
+        if not short and not themes:
+            break
 
 
 async def hydrate_tracks(groups, nd):

@@ -1,4 +1,6 @@
 //! Read-only Last.fm metadata. The API key stays in outgoing HTTPS requests.
+#[path = "lastfm/access.rs"]
+mod access;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -107,32 +109,43 @@ pub(super) fn lookup_checked(
     artist: &str,
     language: &str,
 ) -> Result<Entry, Failure> {
-    let entity = if kind == "song" { "track" } else { kind };
-    let mut request = agent
-        .get("https://ws.audioscrobbler.com/2.0/")
-        .header("User-Agent", super::CLIENT)
-        .header("Accept-Language", language)
-        .query("lang", language)
-        .query("api_key", key)
-        .query("format", "json")
-        .query("method", format!("{entity}.getInfo"))
-        .query("artist", artist)
-        .query("autocorrect", "0");
-    if entity != "artist" {
-        request = request.query(entity, name);
-    }
-    let response = request
-        .config()
-        .timeout_global(Some(Duration::from_secs(5)))
-        .max_redirects(0)
-        .build()
-        .call()
-        .map_err(|error| match error {
-            ureq::Error::StatusCode(code) if (400..=499).contains(&code) && code != 429 => Failure::Rejected,
-            _ => Failure::Unavailable,
-        })?;
-    let value = response.into_body().read_json::<Value>().map_err(|_| Failure::Unavailable)?;
-    parse_response(&value, entity, name, artist)
+    access::request((key, kind, name, artist, language), |left| {
+        let entity = if kind == "song" { "track" } else { kind };
+        let mut request = agent
+            .get("https://ws.audioscrobbler.com/2.0/")
+            .header("User-Agent", super::CLIENT)
+            .header("Accept-Language", language)
+            .query("lang", language)
+            .query("api_key", key)
+            .query("format", "json")
+            .query("method", format!("{entity}.getInfo"))
+            .query("artist", artist)
+            .query("autocorrect", "0");
+        if entity != "artist" {
+            request = request.query(entity, name);
+        }
+        let response = request
+            .config()
+            .timeout_global(Some(left))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .call()
+            .map_err(|_| Failure::Unavailable)?;
+        let code = response.status().as_u16();
+        if matches!(code, 403 | 429) {
+            let retry = response.headers().get("Retry-After").and_then(|h| h.to_str().ok()).unwrap_or("");
+            return Ok(access::Response::refused(code, retry));
+        }
+        if !response.status().is_success() {
+            return Err(if (400..500).contains(&code) { Failure::Rejected } else { Failure::Unavailable });
+        }
+        let value = response.into_body().read_json::<Value>().map_err(|_| Failure::Unavailable)?;
+        if count(&value["error"]) == Some(29) {
+            return Ok(access::Response::refused(429, ""));
+        }
+        Ok(access::Response { answer: parse_response(&value, entity, name, artist), pause: 0 })
+    })
 }
 
 fn parse_response(value: &Value, entity: &str, name: &str, artist: &str) -> Result<Entry, Failure> {

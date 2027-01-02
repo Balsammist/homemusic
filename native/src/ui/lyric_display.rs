@@ -171,24 +171,39 @@ mod ink {
     impl ObjectImpl for Ink {}
     impl BoxImpl for Ink {}
 
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy, PartialEq, Debug)]
     struct Effect {
         alpha: f32,
         glow: f32,
         lift: f32,
+        sweep: Option<f32>,
     }
 
-    fn effect(paint: details::LyricPaint, glyph: usize, byte: usize, height: f32) -> Effect {
+    fn effect(paint: details::LyricPaint, glyph: usize, height: f32) -> Effect {
         let progress = ((paint.count as f32 + f32::from(paint.step) / 16.) - glyph as f32)
             .clamp(0., 1.);
-        let mut result = Effect { alpha: 0.45 + 0.55 * progress, glow: 0., lift: 0. };
-        let Some((start, end, phase)) = paint.emphasis else { return result };
-        if paint.style == LyricsStyle::Apple && byte < start {
+        let mut result = Effect {
+            alpha: 0.45 + 0.55 * progress,
+            glow: 0.,
+            lift: 0.,
+            sweep: None,
+        };
+        if matches!(paint.style, LyricsStyle::Simple | LyricsStyle::Braccato | LyricsStyle::Expressive)
+            && progress > 0. && progress < 1.
+        {
+            result.sweep = Some(progress);
+            result.alpha = 1.;
+        }
+        let Some(accent) = paint.emphasis else { return result };
+        if paint.style == LyricsStyle::Apple && glyph < accent.first {
             result.lift = height * 0.055;
         }
-        if !(start..end).contains(&byte) { return result; }
-        let phase = f32::from(phase) / 120.;
+        if !(accent.first..accent.last).contains(&glyph) { return result; }
+        let phase = f32::from(accent.phase) / 120.;
         let envelope = (std::f32::consts::PI * phase).sin().powi(2);
+        let duration = accent.duration_ms as f32;
+        let elapsed = duration * phase;
+        let index = (glyph - accent.first) as f32;
         match paint.style {
             LyricsStyle::Apple => {
                 result.glow = 0.30 * envelope * progress;
@@ -196,19 +211,138 @@ mod ink {
                 result.lift = height * 0.055 * rise;
             }
             LyricsStyle::Braccato => {
-                let accent = envelope * (1. - phase) * 1.65;
-                result.alpha += (1. - result.alpha) * 0.36 * accent;
-                result.glow = 0.64 * accent;
-                result.lift = height * 0.036 * accent;
+                // Fit the complete rise and return inside the syllable, even on a seek.
+                let letters = accent.last - accent.first;
+                let pulse = if duration >= 1500. && letters > 1 {
+                    let delay = (duration - 900.) * index / (letters - 1) as f32;
+                    ((elapsed - delay) / 900.).clamp(0., 1.)
+                } else {
+                    (elapsed / 1000.).max(phase).min(1.)
+                };
+                let arc = (std::f32::consts::PI * pulse).sin().powi(2);
+                let strength = arc * (duration / 350.).min(1.);
+                result.lift = height * 0.065 * strength;
+                result.glow = 0.48 * strength;
             }
             LyricsStyle::Expressive => {
-                let wave = 0.5 + 0.5 * (phase * 9. - glyph as f32 * 0.50).sin();
-                result.alpha += (1. - result.alpha) * 0.43 * envelope * wave;
-                result.glow = 0.51 * envelope * wave;
+                let fade = (elapsed.min(duration - elapsed) / 200.).clamp(0., 1.);
+                let sustained = ((duration - 700.) / 500.).clamp(0., 1.);
+                let wave = (elapsed * 0.006 - index * 0.65).sin() * fade * sustained;
+                result.lift = height * (0.026 * envelope * (duration / 400.).min(1.) + 0.068 * wave);
+                result.glow = fade * (0.22 + 0.20 * envelope + 0.10 * wave);
             }
             _ => {}
         }
         result
+    }
+
+    // Mask just the glyph under the playhead. Reverse the gradient for RTL runs.
+    fn sweep_mask(snapshot: &gtk::Snapshot, clip: &graphene::Rect, fraction: f32) {
+        let left = clip.x();
+        let right = left + clip.width();
+        let (start, end) = if fraction < 0. { (right, left) } else { (left, right) };
+        let center = fraction.abs() * 1.5 - 0.25;
+        let stop = |offset: f32| {
+            let lit = ((center - offset) * 2. + 0.5).clamp(0., 1.);
+            gsk::ColorStop::new(offset, gdk::RGBA::new(1., 1., 1., 0.45 + 0.55 * lit))
+        };
+        snapshot.push_mask(gsk::MaskMode::Alpha);
+        snapshot.append_linear_gradient(
+            clip, &graphene::Point::new(start, clip.y()), &graphene::Point::new(end, clip.y()),
+            &[stop(0.), stop((center - 0.25).max(0.)), stop((center + 0.25).min(1.)), stop(1.)],
+        );
+        snapshot.pop();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn simple_sweeps_only_the_partial_glyph_without_motion() {
+            let line = &details::parse_lrc("[00:00]АБВГ")[0];
+            let ends = line.glyph_ends();
+            let paint = line.paint(&ends, 1.5, Some(4.), LyricsStyle::Simple, true);
+            for glyph in 0..4 {
+                let fx = effect(paint, glyph, 40.);
+                assert_eq!(fx.sweep, (glyph == 1).then_some(0.5));
+                assert_eq!((fx.glow, fx.lift), (0., 0.));
+            }
+            assert_eq!(effect(paint, 0, 40.).alpha, 1.);
+            assert_eq!(effect(paint, 2, 40.).alpha, 0.45);
+        }
+
+        #[test]
+        fn sustained_syllable_moves_locally_and_seeking_restores_the_same_frame() {
+            let line = &details::parse_lrc("[00:00]<00:00.00>Да <00:00.40>море<00:02.40>!")[0];
+            let ends = line.glyph_ends();
+            for style in [LyricsStyle::Braccato, LyricsStyle::Expressive] {
+                let frame = |t| line.paint(&ends, t, Some(3.), style, true);
+                let paint = frame(0.85);
+                assert_eq!(paint.emphasis.unwrap().duration_ms, 2000);
+                assert_eq!(effect(paint, 0, 40.).lift, 0.);
+                assert_ne!(effect(paint, 3, 40.).lift, effect(paint, 6, 40.).lift);
+                for ms in 0..3000 {
+                    let paint = frame(f64::from(ms) / 1000.);
+                    for glyph in 0..ends.len() {
+                        let fx = effect(paint, glyph, 40.);
+                        assert!(fx.lift.abs() < 4.);
+                        assert!((0.45..=1.).contains(&fx.alpha));
+                        assert!((0.0..=1.).contains(&fx.glow));
+                    }
+                }
+                assert!(paint == frame(0.85));
+                let stopped = line.paint(&ends, 0.85, Some(3.), style, false);
+                assert!(stopped.emphasis.is_none());
+                assert_eq!(stopped.step, 0);
+            }
+        }
+
+        #[test]
+        fn expressive_groups_hyphenated_syllables_but_keeps_the_timed_sweep() {
+            let line = &details::parse_lrc(
+                "[00:00]<00:00.00>ко-<00:00.30>ле‑<00:00.80>со<00:01.50> рядом<00:02.00>"
+            )[0];
+            let ends = line.glyph_ends();
+            for t in [0.1, 0.299, 0.301, 0.7, 0.85, 1.4] {
+                let frame = line.paint(&ends, t, None, LyricsStyle::Expressive, true);
+                let plain = line.paint(&ends, t, None, LyricsStyle::Simple, true);
+                assert_eq!((frame.count, frame.step), (plain.count, plain.step));
+                let group = frame.emphasis.unwrap();
+                assert_eq!((group.first, group.last, group.duration_ms), (0, 8, 1500));
+                assert_eq!(group.phase, (t * 80.).round() as u8);
+            }
+            let other = line.paint(&ends, 0.4, None, LyricsStyle::Braccato, true);
+            assert_eq!(other.emphasis.unwrap().duration_ms, 500);
+            let clipped = line.paint(&ends, 0.4, Some(0.9), LyricsStyle::Expressive, true);
+            assert_eq!(clipped.emphasis.unwrap().duration_ms, 900);
+            let next = line.paint(&ends, 1.55, None, LyricsStyle::Expressive, true);
+            assert_eq!(next.emphasis.unwrap().first, 8);
+        }
+
+        #[test]
+        fn expressive_does_not_join_unmarked_words_or_dash_separated_phrases() {
+            for (left, right) in [("一", "二"), ("слово-", " новое"), ("да —", "нет"), ("A", "B")] {
+                let line = &details::parse_lrc(&format!(
+                    "[00:00]<00:00.00>{left}<00:00.30>{right}<00:01.00>"
+                ))[0];
+                let frame = line.paint(&line.glyph_ends(), 0.1, None, LyricsStyle::Expressive, true);
+                assert_eq!(frame.emphasis.unwrap().duration_ms, 300);
+            }
+        }
+
+        #[test]
+        fn motion_stops_at_the_same_boundary_as_the_sweep() {
+            let line = &details::parse_lrc("[00:00]<00:00.00>One <00:00.40>two")[0];
+            let ends = line.glyph_ends();
+            for (deadline, duration) in [(10., 400), (0.65, 250)] {
+                let paint = line.paint(&ends, 0.85, Some(deadline), LyricsStyle::Expressive, true);
+                let accent = paint.emphasis.unwrap();
+                assert_eq!((accent.duration_ms, accent.phase), (duration, 120));
+                assert_eq!(paint.count, ends.len());
+                assert!(effect(paint, 5, 40.).lift.abs() < 0.001);
+            }
+        }
     }
 
     impl WidgetImpl for Ink {
@@ -239,7 +373,10 @@ mod ink {
                 let top = y + rect.y() as f32 / unit;
                 let width = rect.width().unsigned_abs() as f32 / unit;
                 let height = rect.height() as f32 / unit;
-                let effect = effect(paint, glyph, byte, height);
+                let mut effect = effect(paint, glyph, height);
+                if rect.width() < 0 {
+                    effect.sweep = effect.sweep.map(|progress| -progress);
+                }
                 let part = graphene::Rect::new(left, top - 2., width, height + 4.);
                 if let Some((previous, previous_effect)) = runs.last_mut()
                     && *previous_effect == effect && (previous.y() - part.y()).abs() < 0.1
@@ -252,7 +389,7 @@ mod ink {
                 }
             }
             for (clip, effect) in runs {
-                if effect.lift > 0. {
+                if effect.lift != 0. {
                     snapshot.save();
                     snapshot.translate(&graphene::Point::new(0., -effect.lift));
                 }
@@ -261,14 +398,18 @@ mod ink {
                     let glow = gdk::RGBA::new(color.red(), color.green(), color.blue(), effect.glow);
                     snapshot.push_shadow(&[gsk::Shadow::new(glow, 0., 0., 5.)]);
                 }
-                snapshot.push_clip(&clip);
+                if let Some(fraction) = effect.sweep {
+                    sweep_mask(snapshot, &clip, fraction);
+                } else {
+                    snapshot.push_clip(&clip);
+                }
                 snapshot.append_node(&node);
                 snapshot.pop();
                 if effect.glow > 0.015 {
                     snapshot.pop();
                 }
                 snapshot.pop();
-                if effect.lift > 0. {
+                if effect.lift != 0. {
                     snapshot.restore();
                 }
             }
@@ -310,7 +451,7 @@ impl LyricInk {
     pub(super) fn paint(&self, paint: Option<details::LyricPaint>, glyphs: &[usize], motion: bool) {
         let Some(label) = self.label() else { return };
         let composite = paint.filter(|paint| {
-            motion && !matches!(paint.style, settings::LyricsStyle::Simple | settings::LyricsStyle::None)
+            motion && paint.style != settings::LyricsStyle::None
         });
         if composite.is_some() {
             if label.attributes().is_some() {
@@ -629,6 +770,7 @@ impl NowLyrics {
             label.set_wrap(true);
             label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
             label.set_lines(3);
+            label.set_valign(gtk::Align::Start);
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label
         });
@@ -972,7 +1114,7 @@ impl NowLyrics {
         self.motion_allowed.set(animated);
         if self.animated_transition.replace(animated) != animated {
             self.stack.set_transition_type(if animated {
-                gtk::StackTransitionType::SlideUp
+                gtk::StackTransitionType::Crossfade
             } else {
                 gtk::StackTransitionType::None
             });

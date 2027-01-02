@@ -14,7 +14,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import listen
 from app.api.library import track_out
-from app.api.mixes import personal_rows, personal_title
 from app.api.playlists import list_playlists
 from app.api.schemas import (
     ProviderSearchOut,
@@ -33,8 +32,8 @@ from app.events import bus
 from app.library.owned import annotate_albums, annotate_tracks
 from app.matching.normalize import has_cyrillic, normalize_title
 from app.matching.select import rank_candidates
-from app.mixes import core, personal_store
-from app.mixes.personal import kind as mix_kind
+from app.mixes import core, personal_read
+from app.mixes.personal_read import personal_title
 from app.models import SearchHistory, Track, User, utcnow
 from app.providers.base import Candidate, TrackQuery, file_ref
 from app.services import svc
@@ -201,10 +200,14 @@ async def search(q: str = Query(min_length=1, max_length=512), user: User = Depe
     intent = Intent(q, await profile(s, user.id, quick=local_only))
     local = await library(s, intent, quick=local_only)
     out = SearchOut(library=[track_out(t) for t in local], suggestions=intent.completions)
+    mixes = await _mix_collections(s, user.id) if intent.query else []
     if local_only:
-        out.collections = await _collections(s, user, intent.query, local_only=True)
+        out.collections = _rank_collections(intent.query, mixes)
         return out
-    res, out.collections = await asyncio.gather(_catalog(intent, out), _collections(s, user, intent.query))
+    # Loaded library tracks remain available for ranking (expire_on_commit=False).
+    await s.commit()
+    res, playlists = await asyncio.gather(_catalog(intent, out), _playlists(user, intent.query))
+    out.collections = _rank_collections(intent.query, mixes + playlists)
     if not (res.artists or res.tracks) and has_cyrillic(q) and svc.hitmoz_catalog is not None:
         try:
             res.artists = await asyncio.wait_for(svc.hitmoz_catalog.search_artists(q), 3)
@@ -225,32 +228,33 @@ async def search(q: str = Query(min_length=1, max_length=512), user: User = Depe
     return out
 
 
-async def _collections(s: AsyncSession, user: User, q: str, *, local_only: bool = False) -> list[SearchCollectionOut]:
-    if not q:
-        return []
+async def _mix_collections(s: AsyncSession, user_id: int) -> list[SearchCollectionOut]:
     results: list[SearchCollectionOut] = []
-    snapshot = await personal_store.latest(s, user.id)
-    if snapshot:
-        daily_number = 0
-        rows = await personal_rows(s, snapshot.id)
-        if all((mix.stats_json or {}).get("personal_edition") == personal_store.EDITION_VERSION for mix, _ in rows):
-            for mix, series in rows:
-                daily_number += mix_kind(series.anchors) == "daily"
-                results.append(SearchCollectionOut(id=str(mix.id), title=personal_title(mix, series, daily_number),
-                                                   kind="mix"))
-    mix = await core.current_mix(s, user.id)
+    edition = await personal_read.current(s, user_id)
+    for mix, series, _, daily_number in edition.numbered():
+        results.append(SearchCollectionOut(id=str(mix.id), title=personal_title(mix, series, daily_number),
+                                           kind="mix"))
+    mix = await core.current_mix(s, user_id)
     if mix and all(result.id != str(mix.id) for result in results):
         results.append(SearchCollectionOut(id=str(mix.id), title=mix.title, kind="mix"))
-    if not local_only:
-        try:
-            playlists = await asyncio.wait_for(list_playlists(user), timeout=0.5)
-        except Exception:
-            log.debug("Local playlist index unavailable", exc_info=True)
-        else:
-            results.extend(SearchCollectionOut(
-                id=p.id, title=p.name, kind="playlist",
-                cover_url=f"/api/nd/cover/{p.cover_art}?size=144" if p.cover_art else None,
-            ) for p in playlists)
+    return results
+
+
+async def _playlists(user: User, q: str) -> list[SearchCollectionOut]:
+    if not q:
+        return []
+    try:
+        playlists = await asyncio.wait_for(list_playlists(user), timeout=0.5)
+    except Exception:
+        log.debug("Local playlist index unavailable", exc_info=True)
+        return []
+    return [SearchCollectionOut(
+        id=p.id, title=p.name, kind="playlist",
+        cover_url=f"/api/nd/cover/{p.cover_art}?size=144" if p.cover_art else None,
+    ) for p in playlists]
+
+
+def _rank_collections(q: str, results: list[SearchCollectionOut]) -> list[SearchCollectionOut]:
     ranked = [(match(q, words(item.title)), item) for item in results]
     return [item for score, item in sorted(ranked, key=lambda pair: -pair[0]) if score][:ROW_LIMIT]
 

@@ -37,6 +37,35 @@ pub(super) fn translate(agent: &ureq::Agent, lines: &[String]) -> Result<Vec<Str
         2 => "prefer_more",
         _ => "default",
     };
+    translate_batches(lines, target, formality, |body| {
+        let mut response = agent
+            .post(url)
+            .header("Authorization", &format!("DeepL-Auth-Key {key}"))
+            .config()
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build()
+            .send_json(body)
+            .map_err(|error| match error {
+                ureq::Error::StatusCode(403) => "DeepL отклонил ключ API.",
+                ureq::Error::StatusCode(429 | 456) => "DeepL ограничил запросы или исчерпал квоту.",
+                _ => "Не удалось получить перевод от DeepL.",
+            })?;
+        response
+            .body_mut()
+            .with_config()
+            .limit(1024 * 1024)
+            .read_json()
+            .map_err(|_| "DeepL вернул некорректный ответ.".into())
+    })
+}
+
+fn translate_batches(
+    lines: &[String],
+    target: &str,
+    formality: &str,
+    mut send: impl FnMut(Value) -> Result<Value, String>,
+) -> Result<Vec<String>, String> {
     let mut translated = vec![String::new(); lines.len()];
     let requested: Vec<_> = lines
         .iter()
@@ -52,25 +81,7 @@ pub(super) fn translate(agent: &ureq::Agent, lines: &[String]) -> Result<Vec<Str
         if size > 120 * 1024 {
             return Err("Слишком большой фрагмент для перевода.".into());
         }
-        let mut response = agent
-            .post(url)
-            .header("Authorization", &format!("DeepL-Auth-Key {key}"))
-            .config()
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(15)))
-            .build()
-            .send_json(body)
-            .map_err(|error| match error {
-                ureq::Error::StatusCode(403) => "DeepL отклонил ключ API.",
-                ureq::Error::StatusCode(429 | 456) => "DeepL ограничил запросы или исчерпал квоту.",
-                _ => "Не удалось получить перевод от DeepL.",
-            })?;
-        let payload: Value = response
-            .body_mut()
-            .with_config()
-            .limit(1024 * 1024)
-            .read_json()
-            .map_err(|_| "DeepL вернул некорректный ответ.")?;
+        let payload = send(body)?;
         let results = payload["translations"]
             .as_array()
             .filter(|items| items.len() == chunk.len())
@@ -83,4 +94,46 @@ pub(super) fn translate(agent: &ureq::Agent, lines: &[String]) -> Result<Vec<Str
         }
     }
     Ok(translated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translations_keep_line_numbers_across_batches_and_skipped_gaps() {
+        let mut lines: Vec<_> = (0..64).map(|n| format!("Проба {n}")).collect();
+        for i in [0, 15, 31, 32, 63] {
+            lines[i] = " ".into();
+        }
+        let mut batches = Vec::new();
+        let result = translate_batches(&lines, "EN-US", "prefer_less", |body| {
+            assert_eq!(body["target_lang"], "EN-US");
+            assert_eq!(body["formality"], "prefer_less");
+            let input = body["text"].as_array().unwrap();
+            batches.push(input.len());
+            let output: Vec<_> = input.iter().map(|v| {
+                json!({"text": v.as_str().unwrap().replace("Проба", "Test")})
+            }).collect();
+            Ok(json!({"translations": output}))
+        }).unwrap();
+        assert_eq!(batches, [30, 29]);
+        assert_eq!(result.len(), lines.len());
+        for (i, text) in result.iter().enumerate() {
+            assert_eq!(text, &lines[i].trim().replace("Проба", "Test"));
+        }
+    }
+
+    #[test]
+    fn incomplete_or_invalid_batches_never_shift_other_lines() {
+        let lines = vec!["Один".into(), "Два".into()];
+        for reply in [
+            json!({"translations": [{"text": "One"}]}),
+            json!({"translations": [{"text": "One"}, {"text": null}]}),
+        ] {
+            assert!(translate_batches(&lines, "EN-US", "default", |_| Ok(reply.clone())).is_err());
+        }
+        let too_long = vec!["а".repeat(62 * 1024)];
+        assert!(translate_batches(&too_long, "RU", "default", |_| panic!("oversized request")).is_err());
+    }
 }

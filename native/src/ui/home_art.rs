@@ -130,6 +130,65 @@ fn picture(size: i32) -> gtk::Picture {
     picture
 }
 
+pub(super) fn preview_urls(tracks: &[Track]) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut metadata = Vec::new();
+    for track in tracks {
+        for url in [&track.cover_small_url, &track.cover_url].into_iter().flatten() {
+            if !url.is_empty() && !urls.contains(url) {
+                urls.push(url.clone());
+            }
+        }
+        if !track.reference.is_empty() && metadata.len() < 2 {
+            metadata.push(format!("metadata:{}", track.reference));
+        }
+        if urls.len() >= 4 { break; }
+    }
+    urls.extend(metadata);
+    urls
+}
+
+// The pictures are texture sources for Art and never map themselves. Load into
+// a staging picture so probing the original never blanks a working fallback.
+fn preview(ui: &Rc<Ui>, owner: &Art, target: &gtk::Picture, urls: &[String]) -> glib::JoinHandle<()> {
+    target.set_paintable(None::<&gdk::Texture>);
+    let stage = picture(target.width_request());
+    let (ui, owner, target) = (Rc::downgrade(ui), owner.downgrade(), target.downgrade());
+    let urls = urls.to_vec();
+    glib::spawn_future_local(async move {
+        let mut delay = 2;
+        let mut best = urls.len();
+        while best > 0 {
+            for (index, url) in urls.iter().take(best).enumerate() {
+                loop {
+                    let Some(mapped) = owner.upgrade().map(|w| w.is_mapped()) else { return };
+                    if mapped { break; }
+                    glib::timeout_future(Duration::from_secs(1)).await;
+                }
+                let Some(app) = ui.upgrade() else { return };
+                app.load_cover(url, &stage);
+                drop(app);
+                let key = format!("{}|{url}", Ui::cover_size(&stage));
+                while stage.paintable().is_none()
+                    && ui.upgrade().is_some_and(|u| u.cover_pending.borrow().contains(&key))
+                {
+                    glib::timeout_future(Duration::from_millis(150)).await;
+                    if owner.upgrade().is_none() { return; }
+                }
+                if let Some(image) = stage.paintable() {
+                    let Some(target) = target.upgrade() else { return };
+                    target.set_paintable(Some(&image));
+                    best = index;
+                    break;
+                }
+            }
+            if best == 0 { return; }
+            glib::timeout_future(Duration::from_secs(delay)).await;
+            delay = (delay * 3).min(300);
+        }
+    })
+}
+
 fn paint(
     snapshot: &gtk::Snapshot, shape: &gsk::Path, bounds: graphene::Rect,
     picture: Option<&gtk::Picture>, color: &gdk::RGBA,
@@ -153,6 +212,15 @@ fn paint(
         snapshot.append_texture(&texture, &graphene::Rect::new(
             (1. - width) / 2., (1. - height) / 2., width, height,
         ));
+    } else if picture.is_some() {
+        // A record remains visible even when the catalog has no artwork.
+        for (radius, alpha) in [(0.46, 0.25), (0.39, 0.16), (0.32, 0.16), (0.16, 0.8), (0.04, 0.95)] {
+            let disc = gsk::PathBuilder::new();
+            disc.add_circle(&graphene::Point::new(0.5, 0.5), radius);
+            let shade = if radius == 0.16 { 1. } else { 0. };
+            snapshot.append_fill(&disc.to_path(), gsk::FillRule::Winding,
+                &gdk::RGBA::new(shade, shade, shade, alpha));
+        }
     }
     snapshot.pop();
     snapshot.restore();
@@ -163,9 +231,8 @@ fn palette(widget: &gtk::Widget, name: &str) -> gdk::RGBA {
     widget.style_context().lookup_color(name).unwrap_or_else(|| widget.color())
 }
 
-pub(super) fn mix(ui: &Rc<Ui>, index: usize, cover: &str, size: i32) -> Art {
+pub(super) fn mix(ui: &Rc<Ui>, index: usize, urls: &[String], size: i32) -> Art {
     let picture = picture(size);
-    ui.load_cover(cover, &picture);
     let source = picture.clone();
     let path = gsk::Path::parse(MIX_SHAPES[index % MIX_SHAPES.len()]).expect("Material mix shape");
     let tile = art(&[&picture], move |widget, snapshot| {
@@ -173,14 +240,14 @@ pub(super) fn mix(ui: &Rc<Ui>, index: usize, cover: &str, size: i32) -> Art {
         let bounds = graphene::Rect::new(0., 0., side, side);
         paint(snapshot, &path, bounds, Some(&source), &palette(widget, "hm_secondary_container"));
     });
+    drop(preview(ui, &tile, &picture, urls));
     tile.set_size_request(size, size);
     tile.set_widget_name("home-mix-art");
     tile
 }
 
-pub(super) fn mood(ui: &Rc<Ui>, index: usize, cover: &str) -> Art {
+pub(super) fn mood(ui: &Rc<Ui>, index: usize, urls: &[String]) -> Art {
     let picture = picture(176);
-    ui.load_cover(cover, &picture);
     let source = picture.clone();
     let path = gsk::Path::parse(MIX_SHAPES[[1, 3, 5][index % 3]]).expect("Material mood shape");
     let tile = art(&[&picture], move |widget, snapshot| {
@@ -201,6 +268,7 @@ pub(super) fn mood(ui: &Rc<Ui>, index: usize, cover: &str) -> Art {
                 gsk::ColorStop::new(0., dark), gsk::ColorStop::new(0.82, clear),
             ]);
     });
+    drop(preview(ui, &tile, &picture, urls));
     tile.set_size_request(192, 98);
     tile
 }
@@ -217,7 +285,8 @@ struct WaveMotion {
 pub(super) struct Wave {
     pub(super) widget: Art,
     covers: [gtk::Picture; 2],
-    urls: RefCell<[String; 2]>,
+    urls: RefCell<[Vec<String>; 2]>,
+    loads: RefCell<[Option<glib::JoinHandle<()>>; 2]>,
     motion: Rc<RefCell<WaveMotion>>,
 }
 
@@ -271,12 +340,13 @@ impl Wave {
             ), Some(&sources[1]), &palette(widget, "hm_secondary_container"));
         });
         widget.set_widget_name("home-wave-art");
-        Self { widget, covers, urls: RefCell::default(), motion }
+        Self { widget, covers, urls: RefCell::default(), loads: RefCell::default(), motion }
     }
 
     pub(super) fn probe(&self) -> Value {
         let motion = self.motion.borrow();
         json!({"progress": motion.progress, "bass": motion.bass,
+            "loaded": self.covers.each_ref().map(|p| p.paintable().is_some()),
             "covers": self.urls.borrow().each_ref().map(|url| !url.is_empty())})
     }
 
@@ -284,16 +354,25 @@ impl Wave {
         if !self.widget.is_mapped() {
             return false;
         }
-        if ui.personal_wave_active() {
+        {
+            let active_session = ui.personal_wave_active();
+            let saved = ui.suspended_wave.borrow();
             let current = ui.current.borrow();
             let queue = ui.queue.borrow();
             let tracks = [current.as_ref(), queue.get(ui.index.get().saturating_add(1))];
             let mut urls = self.urls.borrow_mut();
-            for ((track, picture), previous) in tracks.into_iter().zip(&self.covers).zip(urls.iter_mut()) {
-                let url = track.map(Track::cover).unwrap_or_default();
-                if *previous != url {
-                    ui.load_cover(&url, picture);
-                    *previous = url;
+            for (i, ((track, picture), previous)) in tracks.into_iter().zip(&self.covers).zip(urls.iter_mut()).enumerate() {
+                let next = if active_session {
+                    track.map(|t| preview_urls(std::slice::from_ref(t))).unwrap_or_default()
+                } else {
+                    saved["covers"][i].as_array().into_iter().flatten()
+                        .filter_map(|url| url.as_str().map(str::to_owned)).collect()
+                };
+                if *previous != next {
+                    let mut loads = self.loads.borrow_mut();
+                    if let Some(old) = loads[i].take() { old.abort(); }
+                    loads[i] = Some(preview(ui, &self.widget, picture, &next));
+                    *previous = next;
                 }
             }
         }

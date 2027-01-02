@@ -432,7 +432,8 @@ async def test_taste_endpoints_explain_each_weight(hub):
         {c["kind"] for c in track["contributions"]} >= {"like", "finish", "start"}
     assert [(x["mix_id"], x["state"], x["outcome"]) for x in track["mixes"]] == [(1, "active", "liked")]
     assert track["artist"]["name"] == "Кино" and track["facet_cos"] is None
-    assert track["rest"]["favorites_after"] is not None
+    assert track["rest"]["favorites_after"] is None
+    assert 0 < track["rest"]["listens_remaining"] <= 30
 
 
 async def test_matrix_joins_verified_aliases_only_and_leaves_out_the_qa_user(hub):

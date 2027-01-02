@@ -19,6 +19,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, or_, select
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.catalog.models import CatalogTrack, split_ref
@@ -57,12 +58,15 @@ FAILED = ("failed", "needs_review", "cancelled")
 
 async def settings_of(s: AsyncSession, user_id: int) -> MixSettings:
     row = await s.get(MixSettings, user_id)
-    if row is None:
-        row = MixSettings(user_id=user_id, mode="normal", mix_hour=get_settings().cfg.mixes.default_hour,
-                          artists_json=[])
-        s.add(row)
-        await s.flush()
-    return row
+    if row is not None:
+        return row
+    # Home and the first wave can both see no settings. Keep the other request's edits if it won.
+    await s.execute(
+        insert(MixSettings)
+        .values(user_id=user_id, mix_hour=get_settings().cfg.mixes.default_hour)
+        .on_conflict_do_nothing(index_elements=[MixSettings.user_id])
+    )
+    return await s.get_one(MixSettings, user_id)
 
 
 async def current_mix(s: AsyncSession, user_id: int) -> Mix | None:

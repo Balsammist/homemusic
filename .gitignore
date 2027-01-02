@@ -39,7 +39,18 @@ AGENTS.md
 **/CLAUDE.md
 **/AGENTS.md
 .claude/
-.agents/
+.agents/*
+# Only the three reviewed HomeMusic skill definitions belong in the project.
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/hm-parity/
+!/.agents/skills/hm-bench/
+!/.agents/skills/hm-release-check/
+/.agents/skills/*/*
+!/.agents/skills/*/SKILL.md
+!/.agents/skills/*/agents/
+/.agents/skills/*/agents/*
+!/.agents/skills/*/agents/openai.yaml
 .codex/
 .codex-attachments/
 PROGRESS.md

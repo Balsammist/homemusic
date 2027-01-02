@@ -107,6 +107,7 @@ def parse_search(html: str, base_url: str) -> list[Candidate]:
             download_url=download,
             cover_url=obj.get("image") or None,
             extra={
+                "original_title": obj.get("title"),
                 "play_url": obj.get("play"),
                 "file_id": fm.group(1) if fm else None,
                 "file_name": file_path.rsplit("/", 1)[-1] if file_path else None,
@@ -153,6 +154,7 @@ class HitmosFmProvider:
         self._own_client = client is None
         self.client = client or make_client()
         self.limiter = RateLimiter(cfg.rate_per_sec)
+        self.cdn_metadata = RateLimiter(cfg.rate_per_sec)
         self.download_sem = asyncio.Semaphore(MAX_PARALLEL_DOWNLOADS)
         self.retries = 3
         self.base_delay = 1.5
@@ -248,8 +250,27 @@ class HitmosFmProvider:
         return parse_search(html, base)[:limit]
 
     async def enrich(self, c: Candidate) -> Candidate:
-        """No extra details on hitmos.fm: returns a copy marked enriched."""
-        return c.model_copy(update={"enriched": True})
+        """Estimate average MP3 bitrate from CDN metadata only. HEAD support is optional."""
+        checked = c.model_copy(update={"enriched": True})
+        if c.bitrate_kbps or not c.duration_s or not c.download_url:
+            return checked
+        url = urlsplit(c.download_url)
+        if url.scheme != "https" or not (url.hostname or "").endswith(".hitmos.fm"):
+            return checked
+        try:
+            async with asyncio.timeout(1.2):
+                await self.cdn_metadata.wait()
+                resp = await self.client.head(c.download_url, follow_redirects=False,
+                                              headers={"Accept-Encoding": "identity"})
+            mime = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+            if resp.status_code == 200 and mime in {"audio/mpeg", "audio/mp3", "application/octet-stream"}:
+                kbps = round(int(resp.headers.get("content-length", "0")) * 8 / (1000 * c.duration_s))
+                if 32 <= kbps <= 325:
+                    checked.bitrate_kbps = min(kbps, 320)
+                    checked.extra = {**c.extra, "bitrate_estimated": True}
+        except (httpx.HTTPError, TimeoutError, ValueError, OverflowError):
+            pass
+        return checked
 
     async def fetch(self, c: Candidate, dest_dir: Path, on_progress: ProgressCb | None = None) -> Path:
         """Download the dwc1 MP3 to `dest_dir/hitmos_fm_<id>.mp3`."""

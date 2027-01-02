@@ -46,6 +46,13 @@ impl Timeline {
 
 impl Ui {
     pub(super) fn install_seek(self: &Rc<Self>) {
+        // GtkRange also emits change-value for wheel and smooth scroll events.
+        // Consume those before the default handler while keeping keyboard steps.
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
+        scroll.connect_scroll(|_, _, _| glib::Propagation::Stop);
+        self.seek.add_controller(scroll);
+
         let weak = Rc::downgrade(self);
         self.seek.connect_change_value(move |_, _, position| {
             if let Some(ui) = weak.upgrade() {
@@ -188,6 +195,14 @@ impl Ui {
         } else {
             self.player.position()
         };
+        // The pipeline can start between the slower playback-accounting ticks.
+        // Only a real position can confirm playback, never a drag or seek preview.
+        if playing && !seeking && confirmed.is_some_and(|time| time > 0.)
+            && !self.playing.replace(true)
+        {
+            self.update_play_control();
+            self.now_lyrics.set_playing(!loading);
+        }
         let position = timeline.sample(confirmed);
         let duration = timeline.duration.get();
         if self.now_lyrics.widget().is_visible() {

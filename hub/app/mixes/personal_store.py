@@ -14,7 +14,7 @@ from app.catalog.models import CatalogTrack
 from app.config import get_settings
 from app.db import session_scope
 from app.jobs.queue import handler, notify
-from app.mixes import build, core, personal
+from app.mixes import build, core, genres, personal
 from app.mixes.taste import build_profile
 from app.models import Job, Mix, MixItem, MixSettings, PersonalMixSeries, PersonalMixSnapshot, User, utcnow
 
@@ -40,6 +40,12 @@ async def latest(s: AsyncSession, user_id: int) -> PersonalMixSnapshot | None:
     stmt = select(PersonalMixSnapshot).where(PersonalMixSnapshot.user_id == user_id).order_by(
         PersonalMixSnapshot.period.desc(), PersonalMixSnapshot.id.desc()).limit(1)
     return await s.scalar(stmt)
+
+
+async def personal_rows(s: AsyncSession, snapshot_id: int) -> list[tuple[Mix, PersonalMixSeries]]:
+    return [(mix, series) for mix, series in (await s.execute(select(Mix, PersonalMixSeries).join(
+        PersonalMixSeries, PersonalMixSeries.id == Mix.personal_series_id,
+    ).where(Mix.personal_snapshot_id == snapshot_id, Mix.status == "active").order_by(Mix.id))).all()]
 
 
 async def request(s: AsyncSession, user_id: int, period: date, *, manual=False,
@@ -113,6 +119,10 @@ async def publish(s: AsyncSession, *, user_id: int, period: date, job_id: int,
     if previous:
         previous_mixes = (await s.scalars(select(Mix).where(
             Mix.personal_snapshot_id == previous.id, Mix.status == "active").order_by(Mix.id))).all()
+        previous_moods = {series[m.personal_series_id].anchors.get("mood") for m in previous_mixes
+                          if m.personal_series_id in series}
+        if previous_moods.intersection(genres.MOOD_TITLES) - {d.anchors.get("mood") for d in directions}:
+            return None
         previous_daily = [mix for mix in previous_mixes if mix.personal_series_id in series
                           and personal.kind(series[mix.personal_series_id].anchors) == "daily"]
         previous_numbers = {mix.personal_series_id: index for index, mix in enumerate(previous_daily, 1)}
@@ -150,9 +160,14 @@ async def publish(s: AsyncSession, *, user_id: int, period: date, job_id: int,
 
 async def store_mix(s: AsyncSession, snapshot: PersonalMixSnapshot, row: PersonalMixSeries,
                     direction: personal.Direction) -> None:
+    stats: dict[str, object] = {"personal_edition": EDITION_VERSION}
+    if direction.daily_stats is not None:
+        stats["daily"] = direction.daily_stats
+    if direction.daily_stages is not None:
+        stats["daily_stages"] = direction.daily_stages
     mix = Mix(user_id=snapshot.user_id, title=direction.title or "Микс", mode="normal", status="active",
               personal_snapshot_id=snapshot.id, personal_series_id=row.id,
-              stats_json={"personal_edition": EDITION_VERSION})
+              stats_json=stats)
     s.add(mix)
     await s.flush()
     for position, candidate in enumerate(direction.songs):
@@ -231,6 +246,9 @@ async def handle_build(job: Job) -> None:
         profile = await build_profile(s, user, model="v2")
     cfg = get_settings().cfg.mixes
     basis, groups = await personal.directions(profile, user, mode, period, cfg, refresh=refresh)
+    # Never replace a working edition with a partial mood card. A new listener
+    # can still receive daily mixes before enough recording evidence accumulates.
+    groups = [g for g in groups if not g.anchors.get("mood") or len(g.songs) == personal.MOOD_SIZE]
     async with session_scope() as s:
         if refresh and groups:
             await publish_refresh(s, user_id=user_id, snapshot_id=snapshot_id, series_id=series_id,

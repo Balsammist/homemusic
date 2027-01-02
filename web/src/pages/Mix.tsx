@@ -155,7 +155,7 @@ function PersonalMixShelf({ snapshot, refreshing, onChanged, onRefresh }: {
   return <section className="mx-4 mt-4">
     <div className="mb-2 flex items-center justify-between gap-2">
       <h2 className="text-lg font-bold">Мои миксы дня</h2>
-      <Button icon="refresh" disabled={busy} onClick={() => void refresh()}>Обновить</Button>
+      <Button icon="refresh" disabled={busy} onClick={() => void refresh()}>Обновить все</Button>
     </div>
     {busy && <p role="status" className="mb-2 text-sm text-muted">Собираем новые миксы…</p>}
     <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">

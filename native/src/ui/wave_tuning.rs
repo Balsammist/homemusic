@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) const MOODS: [(&str, &str); 5] = [
-    ("Без фильтра", ""), ("Грустное", "sad"), ("Спокойное", "calm"),
+    ("Любое", ""), ("Грустное", "sad"), ("Спокойное", "calm"),
     ("Весёлое", "happy"), ("Бодрое", "energetic"),
 ];
 pub(super) const CHARACTERS: [(&str, f64, f64); 3] = [
@@ -27,7 +27,7 @@ impl Choice {
         }
         let mut defaults = json!({
             "novelty": 0.5, "new_artists": 0.35, "audio_weight": 1.0, "session_weight": 1.0,
-            "artist_gap": 8, "repeat_days": 3, "genres": [], "strict_genre": false
+            "artist_gap": 8, "repeat_days": null, "genres": [], "strict_genre": false
         });
         if let Some(fields) = options["tuning"].as_object() {
             for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
@@ -122,6 +122,12 @@ impl Choice {
         if stored["options"].is_object() {
             let mut choice = Self::new(stored["options"].clone());
             choice.preset = stored.get("preset").filter(|preset| preset.is_object()).cloned();
+            // Older clients always persisted three days for the standard modes.
+            if choice.preset.is_none() && choice.options["tuning"]["repeat_days"] == 3
+                && stored.get("repeat_policy").is_none()
+            {
+                choice.options["tuning"]["repeat_days"] = Value::Null;
+            }
             return choice.without_seed();
         }
         Self::new(wave_payload("home_card", None, settings::wave_language_index(), settings::wave_mood_index()))
@@ -226,7 +232,7 @@ impl Ui {
 
     pub(super) fn play_personal_wave(self: &Rc<Self>) {
         if self.taste.widget.is_visible() {
-            if self.page.borrow().as_str() != "home" { self.navigate("home", false); }
+            if self.page.route().as_str() != "home" { self.navigate("home", false); }
             return;
         }
         if self.wave_tuning.pending.get() && self.wave_tuning.requested.borrow().is_some() {
@@ -235,8 +241,9 @@ impl Ui {
             return;
         }
         if self.personal_wave_active() {
+            self.wave_tuning.cancel_launch();
             self.toggle_play();
-        } else {
+        } else if !self.resume_wave() {
             self.launch_wave(self.wave_tuning.selected(), false, None, false);
         }
     }
@@ -250,12 +257,17 @@ impl Ui {
         if active || self.wave_tuning.requested.borrow().is_some() {
             self.launch_wave(choice, active, None, true);
         } else {
+            let saved = self.suspended_wave.take();
+            if let Some(id) = saved["wave"].as_str() {
+                self.save_playback();
+                retire_background(self, json!({"session_id":id}));
+            }
             self.confirm_wave_settings(choice, "Настройки сохранены для следующего запуска волны");
         }
     }
 
     fn confirm_wave_settings(&self, choice: Choice, status: &str) {
-        let stored = json!({"options":choice.options, "preset":choice.preset});
+        let stored = json!({"repeat_policy":2, "options":choice.options, "preset":choice.preset});
         self.save_preferences(&[("wave_tuning", stored)], &[]);
         self.wave_tuning.confirmed.replace(choice);
         self.wave_tuning.requested.take();
@@ -274,7 +286,7 @@ impl Ui {
         } else {
             return;
         }
-        let stored = json!({"options":updated.options, "preset":updated.preset});
+        let stored = json!({"repeat_policy":2, "options":updated.options, "preset":updated.preset});
         self.save_preferences(&[("wave_tuning", stored)], &[]);
         self.wave_tuning.confirmed.replace(updated);
         self.wave_tuning.display(&self.wave_tuning.status());
@@ -286,7 +298,7 @@ impl Ui {
             self.wave_tuning.requested.take();
             self.wave_tuning.display(message);
             self.wave_hint.replace(message.into());
-            if self.page.borrow().as_str() == "wave" {
+            if self.page.route().as_str() == "wave" {
                 self.set_page_loading(false);
                 self.render_items();
             }
@@ -351,6 +363,15 @@ impl Ui {
                         return;
                     }
                 };
+                let selection_timeout = || {
+                    if policy["mode"] == "strict" || !request.options["mood"].is_null()
+                        || request.options["tuning"]["strict_genre"] == true
+                    {
+                        "Не удалось подтвердить совпадения за 20 секунд. Измените фильтры или повторите подбор."
+                    } else {
+                        "Подбор занял больше 20 секунд. Повторите запуск волны."
+                    }
+                };
                 let initial = value.clone();
                 let result = (|| {
                     if let Some(preset) = &request.preset
@@ -380,16 +401,19 @@ impl Ui {
                                 return Err("Нет новых треков с подтверждённым языком вокала. Измените фильтр языка.".into());
                             }
                             if value["pending"] == true {
-                                return Err("Подбор занял больше 20 секунд. Повторите запуск волны.".into());
+                                return Err(selection_timeout().into());
                             }
                             return Err("Подходящих новых треков пока нет".into());
                         }
                         let Some(id) = value["session_id"].as_str() else { return Err("Сервер не открыл сессию волны".into()); };
-                        std::thread::sleep(Duration::from_millis(500));
+                        std::thread::sleep(remaining(deadline).min(Duration::from_millis(500)));
+                        if Instant::now() >= deadline { return Err(selection_timeout().into()); }
                         if !current() { return Err(String::new()); }
                         value = api.post_with_status(&format!("/api/wave/{id}/next"), json!({
                             "append":true,"queued":queued,"played":[],"buffer_revision":value["buffer_revision"]
-                        }), remaining(deadline).min(Duration::from_secs(15))).map_err(|(_, message)| message)?;
+                        }), remaining(deadline)).map_err(|(_, message)| {
+                            if Instant::now() >= deadline { selection_timeout().into() } else { message }
+                        })?;
                     }
                 })();
                 if result.is_err() { retire(&api, &initial); }
@@ -416,7 +440,7 @@ impl Ui {
                     Ok(Err(message)) if unchanged() => {
                         if message == "wave_needs_artists" && !replace {
                             ui.finish_wave_request(generation, "", false);
-                            ui.handle(Event::WaveNeedsArtists(ui.request.get()));
+                            ui.handle(Event::WaveNeedsArtists(ui.page.generation()));
                         } else {
                             ui.finish_wave_request(generation, &message, true);
                         }
@@ -552,6 +576,11 @@ impl Ui {
             self.report("selected_other");
         }
         self.invalidate_continuation();
+        if personal {
+            self.suspended_wave.take();
+        } else {
+            self.leave_wave();
+        }
         self.accept_wave_session(&value);
         self.set_queue_source(collection.unwrap_or(if personal { "Моя волна" } else { "Волна по треку" }));
         self.user_queue_end.set(manual.len());
@@ -561,7 +590,7 @@ impl Ui {
         self.queue_original.replace(queue.clone());
         self.queue.replace(queue);
         self.wave_tuning.pending.set(false);
-        if self.page.borrow().as_str() == "wave" {
+        if self.page.route().as_str() == "wave" {
             self.set_page_loading(false);
         }
         if personal {
@@ -573,7 +602,7 @@ impl Ui {
             self.wave_tuning.requested.take();
             self.wave_tuning.display("");
         }
-        if self.page.borrow().as_str() == "wave" || (self.page.borrow().as_str() == "wave_preview" && personal
+        if self.page.route().as_str() == "wave" || (self.page.route().as_str() == "wave_preview" && personal
             && self.title.text() == "Моя волна") {
             self.preview_wave.replace(value);
             self.set_items(items);

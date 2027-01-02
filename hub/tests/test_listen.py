@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date
 
 import httpx
 import pytest
@@ -174,7 +173,7 @@ async def test_hitmoz_enrichment_keeps_completed_match_when_one_page_times_out(e
 
     hm = env["hm"]
     hm.cands = [
-        cand("slow", "https://cdn.test/good.mp3", bitrate=None),
+        cand("slow", "https://cdn.test/good.mp3", bitrate=320),
         cand("fast", "https://cdn.test/good.mp3", bitrate=None),
         cand("different", "https://cdn.test/good.mp3", title="Пачка сигарет"),
     ]
@@ -274,15 +273,16 @@ async def test_file_that_does_not_open_moves_to_the_next(env):
     r = await c.get("/api/listen", params={"ref": "dz:100"})
     assert r.status_code == 200, r.text
     assert r.json()["provider"] == "hitmoz"
-    # none of its files opens: the Hub picks again, opening each file before taking it
+    # The already ranked alternate source opens without a second search.
     r = await c.get(r.json()["stream_url"], headers={"Range": "bytes=0-9"})
     assert r.status_code == 206 and r.content == AUDIO[:10]
     r = await c.get("/api/listen", params={"ref": "dz:100"})
     assert (r.json()["provider"], r.json()["page_url"]) == ("hitmos_fm", "https://hitmos_fm.test/song/7")
-    assert hm.searched == 2 and fm.searched == 2
+    assert hm.searched == 1 and fm.searched == 1
 
 
 async def test_failed_stream_retries_only_full_sources(env):
+    from app.config import get_settings
     from app.services import svc
 
     c = env["client"]
@@ -291,8 +291,9 @@ async def test_failed_stream_retries_only_full_sources(env):
     assert pick.json()["provider"] == "hitmoz"
     response = await c.get(pick.json()["stream_url"])
     assert response.status_code == 503, response.text[:100]
-    svc.providers["soundcloud"] = FakeProvider("soundcloud", [
-        cand("full", "https://cdn.test/good.mp3", provider="soundcloud"),
+    get_settings().cfg.sources.download_fallback = ["yt_reupload"]
+    svc.providers["yt_reupload"] = FakeProvider("yt_reupload", [
+        cand("full", "https://cdn.test/good.mp3", provider="yt_reupload"),
     ], client=env["hm"].client)
     response = await c.get(pick.json()["stream_url"])
     assert response.status_code == 200 and response.content == AUDIO
@@ -327,23 +328,40 @@ async def test_pick_is_remembered_across_restarts(env):
     assert heard is not None and heard.provider_id == "1"
 
 
-async def test_russian_track_takes_soundcloud_uploaded_before_the_cutoff_over_youtube(env):
+async def test_automatic_playback_skips_soundcloud_in_regular_source_order(env):
     from app.config import SourcesCfg, get_settings
     from app.services import svc
 
     get_settings().cfg.sources.ru = SourcesCfg().ru
     up = env["hm"].client
     sc = FakeProvider("soundcloud", [
-        # the better file, but uploaded since May 2026: it may be edited
-        cand("new", "https://cdn.test/good.mp3", provider="soundcloud").model_copy(
-            update={"upload_date": date(2026, 5, 1)}),
-        cand("old", "https://cdn.test/good.mp3", provider="soundcloud", bitrate=160),
+        cand("sc", "https://cdn.test/good.mp3", provider="soundcloud"),
     ], client=up, streams=False)
     yt = FakeProvider("ytdlp", [cand("yt", "https://cdn.test/good.mp3", provider="ytdlp")], client=up)
     svc.providers.update(soundcloud=sc, ytdlp=yt)
     r = await env["client"].get("/api/listen", params={"ref": "dz:100"})
     assert r.status_code == 200, r.text
-    assert r.json()["provider"] == "soundcloud" and r.json()["page_url"] == "https://soundcloud.test/song/old"
+    assert r.json()["provider"] == "ytdlp"
+    assert sc.searched == 0
+
+
+async def test_cached_soundcloud_pick_is_replaced_by_hitmoz(env):
+    from app import listen
+    from app.catalog.cache import cache_set
+
+    ref = "dz:100"
+    old = cand("sc", "https://cdn.test/good.mp3", provider="soundcloud")
+    choice = listen.Choice(ref, "full", old.artist, old.title, old.duration_s, candidate=old,
+                           heard=True, verified=True, pquery={"artist": old.artist, "title": old.title})
+    payload = listen._payload(choice)
+    payload["sources"] = ["hitmoz", "hitmos_fm", "ytdlp", "soundcloud"]
+    await cache_set(listen._key(ref), payload, listen.KEEP_S)
+
+    assert await listen.listened_candidate(ref) is None
+    env["hm"].cands = [cand("1", "https://cdn.test/good.mp3")]
+    response = await env["client"].get("/api/listen", params={"ref": ref})
+    assert response.status_code == 200, response.text
+    assert response.json()["source_ref"] == "file:hitmoz:1"
 
 
 @pytest.mark.parametrize("picked", ["hitmoz", "ytdlp"])
@@ -354,7 +372,7 @@ async def test_pick_outranked_by_a_new_source_order_is_picked_again(env, picked)
 
     c, hm, up = env["client"], env["hm"], env["hm"].client
     sources = get_settings().cfg.sources
-    sources.ru = ["hitmoz", "hitmos_fm", "ytdlp"]  # the order before SoundCloud came ahead of YouTube
+    sources.ru = ["hitmoz", "hitmos_fm", "ytdlp"]
     svc.providers["ytdlp"] = FakeProvider("ytdlp", [cand("yt", "https://cdn.test/good.mp3", provider="ytdlp")],
                                           client=up)
     if picked == "hitmoz":
@@ -363,13 +381,12 @@ async def test_pick_outranked_by_a_new_source_order_is_picked_again(env, picked)
     await listen.reset()
 
     sources.ru = SourcesCfg().ru
-    sc = FakeProvider("soundcloud", [cand("sc", "https://cdn.test/good.mp3", provider="soundcloud")], client=up,
-                      streams=False)
-    svc.providers["soundcloud"] = sc
+    reupload = FakeProvider("yt_reupload", [cand("re", "https://cdn.test/good.mp3", provider="yt_reupload")],
+                            client=up)
+    svc.providers["yt_reupload"] = reupload
     r = await c.get("/api/listen", params={"ref": "dz:100"})
-    # a hitmoz pick still comes first; a YouTube one gives way to SoundCloud, which was not asked then
-    assert r.json()["provider"] == ("hitmoz" if picked == "hitmoz" else "soundcloud")
-    assert sc.searched == (0 if picked == "hitmoz" else 1)
+    assert r.json()["provider"] == ("hitmoz" if picked == "hitmoz" else "yt_reupload")
+    assert reupload.searched == (0 if picked == "hitmoz" else 1)
 
 
 async def test_youtube_pick_gives_way_when_hitmoz_moves_ahead(env):
@@ -531,6 +548,40 @@ async def test_track_loaded_ahead_waits_for_the_played_one(env):
     assert b"".join([chunk async for chunk in ahead.body]) == AUDIO[:10]
 
 
+async def test_playing_prefetched_track_wakes_only_that_copy_during_slow_download(env):
+    from app import listen
+
+    gate = asyncio.Event()
+    mock = env["mock"]
+    mock.route(host="slow.test").mock(side_effect=lambda req: partway(req, 1000, gate=gate))
+    next_file = mock.route(host="next.test").mock(side_effect=ranged)
+    await listen.remember_files([
+        cand("1", "https://slow.test/a.mp3"),
+        cand("2", "https://next.test/b.mp3"),
+        cand("3", "https://cdn.test/good.mp3"),
+    ])
+    playing = await listen.open_media("file:hitmoz:1", None, comparison=True)
+    assert await anext(playing.body) == AUDIO[:1000]
+    try:
+        ahead, later = await asyncio.gather(*(
+            listen.open_media(f"file:hitmoz:{i}", "bytes=0-4095", ahead=True, comparison=True) for i in (2, 3)
+        ))
+        assert all(listen._copies[f"file:hitmoz:{i}"].have == 0 for i in (2, 3))
+        # A tap must release the existing download even while the previous one remains stalled.
+        async with asyncio.timeout(0.5):
+            selected = await listen.open_media("file:hitmoz:2", None, comparison=True)
+            data = selected.path.read_bytes() if selected.path else b"".join([b async for b in selected.body])
+            assert data == AUDIO
+            assert b"".join([b async for b in ahead.body]) == AUDIO[:4096]
+        assert next_file.call_count == 1
+        assert listen._copies["file:hitmoz:3"].have == 0
+    finally:
+        gate.set()
+    async with asyncio.timeout(2):
+        assert b"".join([b async for b in playing.body]) == AUDIO[1000:]
+        assert b"".join([b async for b in later.body]) == AUDIO[:4096]
+
+
 async def test_seek_far_past_the_server_copy_goes_to_the_source(env, monkeypatch):
     from app import listen
 
@@ -616,6 +667,7 @@ async def test_prefetch_never_opens_a_preview_and_does_not_block_retry(env):
 async def test_full_song_replaces_a_cached_preview_with_the_download_fallback(env, in_memory):
     from app import listen
     from app.catalog.cache import cache_set
+    from app.config import get_settings
     from app.services import svc
 
     c = env["client"]
@@ -623,8 +675,9 @@ async def test_full_song_replaces_a_cached_preview_with_the_download_fallback(en
     await cache_set("listen:dz:100", listen._payload(old), 86400)
     if in_memory:
         listen._choices[old.ref] = old
-    svc.providers["soundcloud"] = FakeProvider("soundcloud", [
-        cand("full", "https://cdn.test/good.mp3", provider="soundcloud"),
+    get_settings().cfg.sources.download_fallback = ["yt_reupload"]
+    svc.providers["yt_reupload"] = FakeProvider("yt_reupload", [
+        cand("full", "https://cdn.test/good.mp3", provider="yt_reupload"),
     ], client=env["hm"].client)
     response = await c.get("/api/listen/stream", params={"ref": "dz:100"},
                            headers={"Range": "bytes=0-"})
@@ -634,18 +687,24 @@ async def test_full_song_replaces_a_cached_preview_with_the_download_fallback(en
     assert not any(call.request.url.host == "preview.test" for call in env["mock"].calls)
 
 
-async def test_slow_regular_sources_have_a_deadline_before_full_song_fallback(env, monkeypatch):
+async def test_automatic_playback_skips_soundcloud_fallback_after_timeouts(env, monkeypatch):
     from app import listen
+    from app.config import get_settings
     from app.services import svc
 
     # Expire the regular-source budget immediately; no real timer is waited out.
     monkeypatch.setattr(listen, "SEARCH_TIMEOUT_S", 0)
-    svc.providers["soundcloud"] = FakeProvider("soundcloud", [
+    get_settings().cfg.sources.download_fallback = ["soundcloud"]
+    sc = FakeProvider("soundcloud", [
         cand("full", "https://cdn.test/good.mp3", provider="soundcloud"),
     ], client=env["hm"].client)
-    response = await env["client"].get("/api/listen", params={"ref": "dz:100"})
-    assert response.status_code == 200, response.text
-    assert response.json()["kind"] == "full" and response.json()["provider"] == "soundcloud"
+    svc.providers["soundcloud"] = sc
+    c = env["client"]
+    assert (await c.post("/api/listen/prefetch", json={"refs": ["dz:100"]})).json()["queued"] == 1
+    await settled(lambda: "dz:100" in listen._missed)
+    response = await c.get("/api/listen", params={"ref": "dz:100"})
+    assert response.status_code == 503, response.text
+    assert sc.searched == 0
 
 
 async def test_optional_name_lookup_cannot_delay_playback(env, monkeypatch):
@@ -1006,7 +1065,8 @@ async def test_library_auto_prefers_flac_and_falls_back_to_available_mp3(env):
     assert result.status_code == 200 and result.json()["source_ref"] == "nd:nd-mp3"
 
 
-async def test_hitmoz_open_stream_retries_same_range_on_another_mirror(monkeypatch):
+@pytest.mark.parametrize("failure", ["503", "stall"])
+async def test_hitmoz_open_stream_retries_same_range_on_another_mirror(monkeypatch, failure):
     from app import listen
     from app.config import HitmozCfg
     from app.providers.hitmoz import HitmozProvider
@@ -1019,14 +1079,23 @@ async def test_hitmoz_open_stream_retries_same_range_on_another_mirror(monkeypat
         provider = HitmozProvider(HitmozCfg(domains=["first.test", "second.test"]), client=client)
         monkeypatch.setitem(svc.providers, "hitmoz", provider)
         monkeypatch.setattr(listen, "_media_client", lambda: client)
-        with respx.mock:
-            bad = respx.get("https://first.test" + path).respond(503)
-            good = respx.get("https://second.test" + path).mock(side_effect=ranged)
-            resp, src = await listen.open_stream(choice, "bytes=40-79")
+        with respx.mock(assert_all_called=False) as mock:
+            requests = []
+
+            async def first(request):
+                requests.append(request.headers["range"])
+                if failure == "stall":
+                    await asyncio.Event().wait()
+                return httpx.Response(503)
+
+            monkeypatch.setattr(listen, "HITMOZ_MIRROR_TIMEOUT_S", 0.05)
+            mock.get("https://first.test" + path).mock(side_effect=first)
+            good = mock.get("https://second.test" + path).mock(side_effect=ranged)
+            resp, src = await asyncio.wait_for(listen.open_stream(choice, "bytes=40-79"), 1)
             try:
                 assert src.url == "https://second.test" + path
                 assert await resp.aread() == AUDIO[40:80]
-                assert bad.call_count == good.call_count == 1
+                assert requests == ["bytes=40-79"] and good.call_count == 1
                 assert good.calls.last.request.headers["accept-language"].startswith("ru")
             finally:
                 await resp.aclose()
@@ -1092,3 +1161,19 @@ async def test_failed_body_before_the_first_byte_moves_to_another_candidate(env,
     assert response.status_code == 200 and response.content == AUDIO
     assert broken.call_count == 2
     assert (await listen.choose("dz:100")).candidate.provider_id == "2"
+
+
+@pytest.mark.parametrize("probe", [False, True])
+async def test_direct_sources_compare_quality_only_for_matching_versions(env, probe):
+    from app import listen
+
+    url = "https://cdn.test/good.mp3"
+    env["hm"].cands = [cand("studio", url, bitrate=192)]
+    env["fm"].cands = [
+        cand("live", url, provider="hitmos_fm").model_copy(
+            update={"extra": {"file_name": "Band - Signal (Live) (hitmos.fm).mp3"}}),
+        cand("best", url, provider="hitmos_fm", bitrate=256),
+    ]
+    choice = await listen._resolve_deezer("dz:100", "100", probe)
+    assert choice.candidate.provider_id == "best"
+    assert [a.provider_id for a in choice.alternates] == ["studio"]

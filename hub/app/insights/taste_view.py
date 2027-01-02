@@ -266,10 +266,12 @@ async def track(s: AsyncSession, user: User, *, key: str, model: str | None, now
     from app.insights import maps  # the map needs this module's profile helpers
 
     cos = await maps.track_facet_cos(p, t.key)
+    calendar_rest = t.last_heard if model_of(model) != "v2" else None
     return {**track_row(p, t, trace, name, facet_index(found), seeds), **c, "model": model_of(model), "now": now,
             "contributions": [asdict(x) for x in contribs], "formula": formula(p, t), "artist": artist_block(p, t),
-            "rest": {"recent_until": t.last_heard + timedelta(days=RECENT_DAYS) if t.last_heard else None,
-                     "favorites_after": t.last_heard + timedelta(days=FAVORITE_REST_DAYS) if t.last_heard else None,
+            "rest": {"listens_remaining": p.recent_keys.get(t.key, 0) if model_of(model) == "v2" else None,
+                     "recent_until": calendar_rest + timedelta(days=RECENT_DAYS) if calendar_rest else None,
+                     "favorites_after": calendar_rest + timedelta(days=FAVORITE_REST_DAYS) if calendar_rest else None,
                      "stash_after": t.last_heard + timedelta(days=STASH_REST_DAYS) if t.last_heard else None},
             "facet_cos": cos,
             "mixes": sorted(mixes, key=lambda x: x["created_at"], reverse=True),

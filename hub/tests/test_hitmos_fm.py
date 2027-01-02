@@ -81,8 +81,13 @@ async def test_search_and_fetch(provider, tmp_path):
     respx.get(DL).mock(return_value=httpx.Response(200, content=MP3, headers={"Content-Type": "audio/mpeg"}))
     res = await provider.search(TrackQuery(artist="Кино", title="Группа крови"), limit=3)
     assert len(res) == 3 and search.calls.last.request.url.params["q"] == "Кино Группа крови"
+    assert res[0].extra["original_title"] == res[0].title
+    respx.head(DL).mock(return_value=httpx.Response(200, headers={
+        "Content-Type": "audio/mpeg", "Content-Length": str(287 * 40000),
+    }))
     c = await provider.enrich(res[0])
     assert c.enriched and not res[0].enriched
+    assert c.bitrate_kbps == 320 and c.extra["bitrate_estimated"]
     progress: list[float] = []
     path = await provider.fetch(c, tmp_path, on_progress=progress.append)
     assert path.name == "hitmos_fm_9355210.mp3" and path.read_bytes()[:3] == b"ID3"
@@ -104,3 +109,10 @@ async def test_unavailable(provider):
     with pytest.raises(ProviderUnavailable):
         await provider.search(TrackQuery(artist="a", title="b"))
     assert (await provider.health())["ok"] is False
+
+
+@respx.mock
+async def test_unknown_quality_when_head_unavailable(provider):
+    respx.head(DL).mock(return_value=httpx.Response(405))
+    c = await provider.enrich(parse_search(fx("search_kino.html"), BASE)[0])
+    assert c.enriched and c.bitrate_kbps is None

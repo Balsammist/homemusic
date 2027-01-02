@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import bisect
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal
@@ -16,6 +16,7 @@ from app.mixes.taste import Profile, TasteTrack, artist_key, skip_weight
 from app.mixes.taste_snapshot import Subject, TasteEvent, TasteSnapshot, calendar_cutoff, utc
 
 MIN_WEIGHT = .01
+RECENT_LISTENS = 30
 EXPERIMENTS = ("P1", "P2", "P3", "P4", "P5", "continuous")
 
 
@@ -116,6 +117,8 @@ class V2Profile(Profile):
     clock: ActiveClock | None = None
     evidence: float = 0.0
     maturity: float = 0.0
+    recent_keys: dict[str, int] = field(default_factory=dict)
+    artist_neighbors: dict[str, Counter[str]] = field(default_factory=dict)
     explicit_negative_keys: set[str] = field(default_factory=set)
     favorite_states: dict[tuple[str, str], State] = field(default_factory=dict)
     geometry: GeometryProfile | None = None
@@ -250,12 +253,26 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
             for key, value in subject.data.items():
                 if value is not None:
                     data.setdefault(key, value)
+    credits = defaultdict(dict)
     for e in events:
         if e.target_type == "track":
-            data = metadata.setdefault(index.key(e), {})
+            root = index.key(e)
+            data = metadata.setdefault(root, {})
+            if isinstance(e.track_metadata, dict):
+                for field_name, source in (("artist", "artist_credit"), ("title", "title")):
+                    text = e.track_metadata.get(source)
+                    if isinstance(text, str) and text.strip():
+                        text = text.strip()
+                        token = artist_key(text) if field_name == "artist" else text.casefold()
+                        credits[root, field_name].setdefault(token, text)
             for key, value in (e.target_data or {}).items():
                 if value is not None:
                     data.setdefault(key, value)
+
+    # Only unambiguous, already visible playback metadata can fill a gap.
+    for (root, name), values in credits.items():
+        if not metadata[root].get(name) and len(values) == 1:
+            metadata[root][name] = next(iter(values.values()))
 
     def get_track(ref=None, nd=None):
         aliases = {k for k in (f"ref:{ref}" if ref else None, f"nd:{nd}" if nd else None) if k}
@@ -282,13 +299,28 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
             p.by_id[t.fp] = key
         return t
 
+    listens = deque(maxlen=RECENT_LISTENS)
+    nearby = deque(maxlen=5)
     heard_by_day, actions_by_day = defaultdict(set), defaultdict(set)
     for e in events:
         if e.ts < cutoff or e.target_type != "track":
             continue
         t = get_track(e.ref, e.nd_song_id)
         if t and _heard(e, e.duration_s or t.duration_s):
+            listens.append(t.key)
+            # One vote per nearby artist, even during an album run.
+            artist = artist_key(t.artist)
+            if artist:
+                for other in {a for at, a in nearby if a and a != artist and e.ts - at <= timedelta(minutes=30)}:
+                    p.artist_neighbors.setdefault(artist, Counter())[other] += 1
+                    p.artist_neighbors.setdefault(other, Counter())[artist] += 1
+            nearby.append((e.ts, artist))
             heard_by_day[e.ts.replace(tzinfo=UTC).astimezone(zone).date()].add(t.key)
+    # Oldest to newest, so a second listen resets the distance for that song.
+    for remaining, key in enumerate(listens, RECENT_LISTENS - len(listens) + 1):
+        p.recent_keys[key] = remaining
+        if fp := p.tracks[key].fp:
+            p.recent_keys[fp] = remaining
     for e in _real_actions(events, subjects, index):
         if e.ts >= cutoff:
             actions_by_day[e.ts.replace(tzinfo=UTC).astimezone(zone).date()].add(index.key(e))

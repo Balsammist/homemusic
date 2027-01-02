@@ -8,8 +8,8 @@ search + rank). Picking it is what takes seconds, so it is kept off the tap:
 - the PWA names the tracks on the user's screen (`prefetch`) and the Hub picks them in the background, checking
   that the file opens. Background work yields to taps and downloads (`app.net.Priority`): a hitmoz request or a
   yt-dlp slot goes to a user request first;
-- a tap that finds nothing ready searches all sources at once and takes the first one in source order that has
-  the track. The stream itself opens the file; when it does not open, the next candidate takes over.
+- a tap that finds nothing ready searches all sources at once in configured priority order. Adjacent Hitmoz
+  and Hitmos.fm results compete on recording match and bitrate. A failed stream moves to the next candidate.
 Hitmoz track pages supply version and bitrate for automatic ranking. Once the user has listened, the Hub checks
 any remaining unverified choice in the background; a download of that ref tries the heard file first if it fits.
 Owned tracks play from the library. Deezer clips require an explicit preview request, separate from full picks.
@@ -65,7 +65,7 @@ from app.library.owned import find_existing
 from app.matching.select import rank_candidates
 from app.models import Track
 from app.net import Priority, in_background, make_client, priority_context
-from app.providers.base import FILE_REF, Candidate, StreamSource, TrackQuery, file_ref
+from app.providers.base import FILE_REF, Candidate, Provider, StreamSource, TrackQuery, file_ref
 from app.providers.hitmoz import HitmozProvider
 from app.services import svc
 
@@ -80,7 +80,9 @@ PREVIEW_S = 30
 # YouTube Music can look up each result separately when its API fails.
 SEARCH_LIMIT = 4
 HITMOZ_SEARCH_LIMIT = 15
-SELECTION_VERSION = 2
+SELECTION_VERSION = 3
+# A SoundCloud upload can match the catalog metadata while containing different audio.
+MANUAL_PLAYBACK_SOURCES = {"soundcloud"}
 PROBE_RANGE = "bytes=0-0"
 HEARD_CHECK_WAIT_S = 10  # a download waits this long for the check of the file just heard
 PREFETCH_WORKERS = 3
@@ -96,7 +98,6 @@ COPY_CHUNK = 64 * 1024  # what a stream reads from a server copy at once
 COPY_RESUMES = 4  # a dropped upstream connection is resumed this many times in a row (with no progress between)
 # A request this far past what a server copy has waits for it; a seek farther ahead goes to the upstream itself
 SEEK_WAIT_BYTES = 2 * 2**20
-CALM_RECHECK_S = 1.0  # a copy loaded ahead that waits looks again this often whether it still has to
 
 Kind = Literal["full", "preview", "library"]
 
@@ -198,7 +199,7 @@ _choices: dict[str, Choice] = {}
 _inflight: dict[str, _Job] = {}
 _fetching: dict[str, _Job] = {}  # ref -> download of a local copy (`_predownload`)
 _copies: dict[str, _Copy] = {}  # ref -> server copy of its picked file
-_calm: asyncio.Event | None = None  # set while no copy of a played track downloads (`_stir`)
+_copy_change: asyncio.Event | None = None
 _missed: dict[str, float] = {}  # ref -> monotonic time until which the prefetch skips it
 _wanted: dict[int, list[str]] = {}  # user id -> refs on their screen still to pick, top first
 _wake: asyncio.Event | None = None
@@ -495,9 +496,11 @@ async def open_stream(
                 headers["Range"] = range_header
             media = _media_client()
             try:
-                resp = await media.send(media.build_request("GET", src.url, headers=headers), stream=True,
-                                        follow_redirects=True)
-            except httpx.HTTPError as e:
+                timeout = HITMOZ_MIRROR_TIMEOUT_S if isinstance(provider, HitmozProvider) and attempts > 2 else None
+                async with asyncio.timeout(timeout):
+                    resp = await media.send(media.build_request("GET", src.url, headers=headers), stream=True,
+                                            follow_redirects=True)
+            except (httpx.HTTPError, TimeoutError) as e:
                 last = repr(e)
                 choice.source = None
                 continue
@@ -605,7 +608,7 @@ async def _warm(ref: str) -> None:
 
 async def reset() -> None:
     """Forget picks in memory, stop the prefetch and server copies, close the clients (app shutdown, tests)."""
-    global _http, _media, _wake, _calm
+    global _http, _media, _wake, _copy_change
     tasks = set([*_workers, *_tasks, *(j.task for j in [*_inflight.values(), *_fetching.values()])])
     for t in tasks:
         t.cancel()
@@ -621,7 +624,7 @@ async def reset() -> None:
     _choices.clear()
     _missed.clear()
     _wanted.clear()
-    _wake = _calm = None
+    _wake = _copy_change = None
     light.reset()
     for client in (_http, _media):
         if client is not None:
@@ -756,7 +759,7 @@ async def _resolve_deezer(ref: str, id_: str, probe: bool) -> Choice:
     except TimeoutError:
         from app.catalog.yandex import cis_release
         pq = q.model_copy(update={"lang": "ru"}) if cis_release(meta.get("upc"), q.isrc) else q
-    providers = svc.provider_order(pq)
+    providers = _playback_providers(pq)
 
     def full(cands: list[Candidate]) -> Choice:
         return Choice(ref, "full", q.artist, q.title, q.duration_s or cands[0].duration_s, candidate=cands[0],
@@ -764,18 +767,18 @@ async def _resolve_deezer(ref: str, id_: str, probe: bool) -> Choice:
 
     trouble: list[str] = []  # sources that failed, files that didn't open: "not found" may not be true
     if probe:
-        for p in providers:
-            if cands := await _search(ref, p, pq, trouble):
+        for group in _source_groups(providers):
+            if cands := await _search_all(ref, group, pq, trouble):
                 choice = full(cands)
                 if await _opens_bounded(choice):
                     return choice
-                trouble.append(f"{p.name}: файлы не открываются")
+                trouble.append(f"{cands[0].provider}: файлы не открываются")
     elif cands := await _search_all(ref, providers, pq, trouble):
         return full(cands)
 
     # A failed regular source must not silently turn a full-song request into a short preview.
     regular = {p.name for p in providers}
-    for p in svc.provider_order(pq, for_download=True):
+    for p in _playback_providers(pq, with_fallback=True):
         if p.name in regular:
             continue
         if cands := await _search(ref, p, pq, trouble, timeout_s=FALLBACK_TIMEOUT_S):
@@ -801,6 +804,8 @@ SEARCH_TIMEOUT_S = 6.0
 FALLBACK_TIMEOUT_S = 8.0
 # A YouTube file takes ~8 s to extract, then its URL may wait for an ad before the video (`ytdlp.MAX_AD_WAIT_S`)
 OPEN_TIMEOUT_S = 25.0
+# Leave time for the next mirror within the probe deadline, including a stale CDN redirect.
+HITMOZ_MIRROR_TIMEOUT_S = 5.0
 
 
 async def _opens_bounded(choice: Choice) -> bool:
@@ -812,7 +817,7 @@ async def _opens_bounded(choice: Choice) -> bool:
 
 async def _search(ref: str, p, pq: TrackQuery, trouble: list[str], *, timeout_s: float | None = None) -> list[Candidate]:
     limit = HITMOZ_SEARCH_LIMIT if p.name == "hitmoz" else SEARCH_LIMIT
-    cands, err = await search_provider(p, pq, 0, limit=limit, enrich_top_n=0,
+    cands, err = await search_provider(p, pq, 0, limit=limit, enrich_top_n=None if p.name == "hitmos_fm" else 0,
                                       timeout_s=SEARCH_TIMEOUT_S if timeout_s is None else timeout_s)
     if err:
         log.info("listen %s: %s", ref, err)
@@ -820,18 +825,40 @@ async def _search(ref: str, p, pq: TrackQuery, trouble: list[str], *, timeout_s:
     return cands[:MAX_TRIES_PER_PROVIDER]
 
 
+def _source_groups(providers: list) -> list[list]:
+    """Only adjacent direct MP3 sources compete on bitrate. Keep other source priorities."""
+    groups: list[list] = []
+    direct = {"hitmoz", "hitmos_fm"}
+    for p in providers:
+        if groups and p.name in direct and groups[-1][0].name in direct:
+            groups[-1].append(p)
+        else:
+            groups.append([p])
+    return groups
+
+
 async def _search_all(ref: str, providers: list, pq: TrackQuery, trouble: list[str]) -> list[Candidate]:
-    """All sources at once; the first in source order that has the track wins (the rest are cancelled)."""
-    tasks = [asyncio.create_task(_search(ref, p, pq, trouble)) for p in providers]
+    """Start searches together. Give the second MP3 source a bounded chance to improve the pick."""
+    tasks = {p.name: asyncio.create_task(_search(ref, p, pq, trouble)) for p in providers}
     try:
-        for t in tasks:
-            if cands := await t:
+        for group in _source_groups(providers):
+            cands = await tasks[group[0].name]
+            if len(group) == 2:
+                other = tasks[group[1].name]
+                if not cands:
+                    cands = await other
+                else:
+                    done, _ = await asyncio.wait([other], timeout=0.35)
+                    if done and (more := await other):
+                        cands = rank_candidates(pq, cands + more, get_settings().cfg.matching, automatic=True)
+                        cands.sort(key=lambda c: c.provider == "hitmoz" and not c.enriched)
+            if cands:
                 return cands
         return []
     finally:
-        for t in tasks:
+        for t in tasks.values():
             t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
 
 
 async def _resolve_hitmoz(ref: str, id_: str, probe: bool) -> Choice:
@@ -1018,25 +1045,20 @@ def _urgent() -> bool:
 
 
 def _stir() -> None:
-    """Copies changed: wake those loaded ahead once no copy of a played track downloads."""
-    global _calm
-    if _calm is None:
-        _calm = asyncio.Event()
-    if _urgent():
-        _calm.clear()
-    else:
-        _calm.set()
+    """Wake waiters on each priority change, even if another played track is still loading."""
+    global _copy_change
+    if _copy_change is not None:
+        _copy_change.set()
+        _copy_change = None
 
 
 async def _yield_to_played(cp: _Copy) -> None:
-    """A copy loaded ahead waits while a copy of a played track downloads."""
+    """A copy loaded ahead waits until promoted or all foreground downloads finish."""
+    global _copy_change
     while cp.prio.background and _urgent():
-        _stir()
-        assert _calm is not None
-        try:  # re-checked now and then: the copy may have been lifted meanwhile
-            await asyncio.wait_for(_calm.wait(), CALM_RECHECK_S)
-        except TimeoutError:
-            pass
+        if _copy_change is None:
+            _copy_change = asyncio.Event()
+        await _copy_change.wait()
 
 
 def _busy_dirs() -> set[str]:
@@ -1363,8 +1385,12 @@ def _payload(c: Choice) -> dict:
 
 
 def _source_names(pquery: dict | None) -> list[str]:
-    """The sources a pick of this query is searched in, in order (with the download fallback)."""
-    return [p.name for p in svc.provider_order(TrackQuery(**pquery), for_download=True)] if pquery else []
+    """The automatic playback sources for this query, including fallback."""
+    return [p.name for p in _playback_providers(TrackQuery(**pquery), with_fallback=True)] if pquery else []
+
+
+def _playback_providers(q: TrackQuery, *, with_fallback: bool = False) -> list[Provider]:
+    return [p for p in svc.provider_order(q, for_download=with_fallback) if p.name not in MANUAL_PLAYBACK_SOURCES]
 
 
 def _outranked(provider: str, pquery: dict, sources: list[str]) -> bool:
@@ -1391,11 +1417,10 @@ async def _remembered(ref: str, *, library: bool = True) -> Choice | None:
     except Exception as e:
         log.warning("listen %s: remembered pick unreadable: %r", ref, e)
         return None
-    if c.kind == "full" and c.candidate is None:
+    if cand is None or (cand.provider in MANUAL_PLAYBACK_SOURCES and not is_file_ref(ref)):
         return None
-    if (c.kind == "full" and c.candidate is not None and c.pquery
-            and _outranked(c.candidate.provider, c.pquery, d.get("sources") or [])):
-        return None  # picked before a preferred source was added (YouTube after SoundCloud for Russian tracks)
+    if c.pquery and _outranked(cand.provider, c.pquery, d.get("sources") or []):
+        return None  # picked before a preferred source was added
     if library and c.query:
         path, nd_song_id = await _library_file(c.query)
         if path:

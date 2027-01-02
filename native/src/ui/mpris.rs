@@ -79,10 +79,10 @@ pub(super) fn install(ui: &Rc<Ui>) -> Option<Mpris> {
                     return;
                 };
                 match method {
-                    "Raise" => ui.window.present(),
+                    "Raise" => { ui.window.unminimize(); ui.window.present(); },
                     "Quit" => {
                         invocation.return_value(Some(&().to_variant()));
-                        ui.window.close();
+                        ui.quit();
                         return;
                     }
                     "PlayPause" => ui.toggle_play(),

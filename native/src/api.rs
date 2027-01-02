@@ -50,20 +50,44 @@ pub struct Track {
     pub liked: bool,
 }
 impl Track {
+    pub fn player_cover(&self) -> String {
+        self.cover_for(&self.cover_url, &self.cover_small_url, "metadata-large")
+    }
+
     pub fn cover(&self) -> String {
-        self.cover_small_url
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or(self.cover_url.clone().filter(|s| !s.is_empty()))
+        self.cover_for(&self.cover_small_url, &self.cover_url, "metadata")
+    }
+
+    fn cover_for(&self, first: &Option<String>, second: &Option<String>, prefix: &str) -> String {
+        [first, second].into_iter().flatten()
+            .find(|s| !s.is_empty())
+            .cloned()
             .unwrap_or_else(|| {
                 if self.reference.is_empty() {
                     String::new()
                 } else {
-                    format!("metadata:{}", self.reference)
+                    format!("{prefix}:{}", self.reference)
                 }
             })
     }
 }
+
+pub fn metadata_art(url: &str) -> Option<(&str, bool)> {
+    url.strip_prefix("metadata:").map(|r| (r, false))
+        .or_else(|| url.strip_prefix("metadata-large:").map(|r| (r, true)))
+}
+
+pub fn catalog_cover(value: &Value, large: bool) -> Option<&str> {
+    let keys = if large {
+        ["cover_url", "cover_small_url"]
+    } else {
+        ["cover_small_url", "cover_url"]
+    };
+    keys.into_iter()
+        .filter_map(|field| value[field].as_str())
+        .find(|url| !url.is_empty())
+}
+
 #[derive(Clone)]
 pub struct Api {
     pub agent: ureq::Agent,
@@ -265,18 +289,22 @@ impl Api {
         r.body_mut().read_json().map_err(error)
     }
     pub fn image(&self, url: &str) -> Result<Vec<u8>, String> {
-        self.image_impl(url, true)
+        self.image_impl(url, true, false)
     }
 
     pub fn image_for_metadata(&self, url: &str) -> Result<Vec<u8>, String> {
-        self.image_impl(url, false)
+        self.image_impl(url, false, false)
     }
 
-    fn image_impl(&self, url: &str, cache_response: bool) -> Result<Vec<u8>, String> {
+    pub fn refresh_image(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.image_impl(url, true, true)
+    }
+
+    fn image_impl(&self, url: &str, cache_response: bool, refresh: bool) -> Result<Vec<u8>, String> {
         if url.is_empty() {
             return Err("empty".into());
         }
-        if let Some(reference) = url.strip_prefix("metadata:") {
+        if let Some((reference, large)) = metadata_art(url) {
             let mut response = self
                 .agent
                 .get(format!("{}/api/catalog/track/{reference}", self.base))
@@ -287,12 +315,9 @@ impl Api {
                 .call()
                 .map_err(error)?;
             let value: Value = response.body_mut().read_json().map_err(error)?;
-            let cover = value["cover_small_url"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| value["cover_url"].as_str().filter(|s| !s.is_empty()))
+            let cover = catalog_cover(&value, large)
                 .ok_or_else(|| "Обложка пока отсутствует в каталоге".to_string())?;
-            return self.image_impl(cover, cache_response);
+            return self.image_impl(cover, cache_response, refresh);
         }
         let url = if url.starts_with('/') {
             format!("{}{url}", self.base)
@@ -313,7 +338,7 @@ impl Api {
             crate::config::root().join("cache/artwork")
         };
         let cached = directory.join(format!("{:016x}.img", hash.finish()));
-        if let Ok(meta) = fs::metadata(&cached) {
+        if !refresh && let Ok(meta) = fs::metadata(&cached) {
             if meta
                 .modified()
                 .ok()
@@ -492,5 +517,30 @@ mod track_shape_tests {
         assert_eq!(rows.len(), 2);
         assert!(rows[0].reference.is_empty());
         assert_eq!(rows[1].reference, "dz:1");
+    }
+}
+
+#[cfg(test)]
+mod artwork_tests {
+    use super::Track;
+    #[test]
+    fn player_prefers_large_art_without_affecting_rows() {
+        let mut t = Track { reference: "nd:fixture".into(), ..Default::default() };
+        assert_eq!(t.player_cover(), "metadata-large:nd:fixture");
+        assert_eq!(t.cover(), "metadata:nd:fixture");
+        t.cover_url = Some(String::new());
+        t.cover_small_url = Some("small".into());
+        assert_eq!(t.player_cover(), "small");
+        t.cover_url = Some("large".into());
+        assert_eq!(t.player_cover(), "large");
+        assert_eq!(t.cover(), "small");
+        t.cover_small_url = None;
+        assert_eq!(t.cover(), "large");
+        assert_eq!(Track::default().player_cover(), "");
+        let catalog = serde_json::json!({"cover_small_url": "small", "cover_url": "large"});
+        assert_eq!(super::catalog_cover(&catalog, true), Some("large"));
+        assert_eq!(super::catalog_cover(&catalog, false), Some("small"));
+        assert_eq!(super::metadata_art("metadata-large:nd:fixture"), Some(("nd:fixture", true)));
+        assert_eq!(super::metadata_art("https://example.invalid/"), None);
     }
 }

@@ -688,3 +688,78 @@ async def test_v2_shadow_does_not_repeat_build_services(env, monkeypatch, shadow
         jobs = list((await s.execute(select(Job).where(Job.kind == "download_item"))).scalars())
     active_downloads = [row for row in rows if row.state == "active" and row.download_item_id]
     assert len(jobs) == len(downloads) == len(active_downloads)
+
+
+async def test_onboarding_waits_without_holding_database(env, monkeypatch):
+    import asyncio
+
+    from app.api import mixes
+    from app.db import session_scope
+    from app.models import MixSettings
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_chart(limit):
+        entered.set()
+        await release.wait()
+        raise TimeoutError("catalog timeout")
+
+    monkeypatch.setattr(mixes.svc.deezer, "chart_artists", slow_chart)
+    request = asyncio.create_task(env["client"].get("/api/taste/onboarding"))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        async with session_scope() as s:
+            assert await s.get(MixSettings, env["admin"]) is None
+            settings = await asyncio.wait_for(mixes.core.settings_of(s, env["admin"]), 2)
+            settings.mix_hour = 11
+    finally:
+        release.set()
+        response = await request
+    assert response.status_code == 502
+    async with session_scope() as s:
+        assert (await s.get_one(MixSettings, env["admin"])).mix_hour == 11
+
+
+async def test_search_releases_connection_before_provider_calls(env, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.api import search
+    from app.catalog.models import SearchResults
+
+    sessions = []
+    original = search.personal_read.current
+
+    async def track_session(s: AsyncSession, user_id):
+        sessions.append(s)
+        return await original(s, user_id)
+
+    calls = []
+
+    async def catalog(intent, out):
+        calls.append(("catalog", sessions[0].in_transaction() if sessions else None))
+        return SearchResults()
+
+    async def playlists(user):
+        calls.append(("playlists", sessions[0].in_transaction()))
+        return []
+
+    monkeypatch.setattr(search.personal_read, "current", track_session)
+    monkeypatch.setattr(search, "_catalog", catalog)
+    monkeypatch.setattr(search, "list_playlists", playlists)
+    response = await env["client"].get("/api/search", params={"q": "test"})
+    assert response.status_code == 200
+    assert sorted(calls) == [("catalog", False), ("playlists", False)]
+
+
+async def test_library_artists_keeps_caller_transaction(env):
+    from app.api.mixes import library_artists
+    from app.db import session_scope
+    from app.models import MixSettings
+
+    async with session_scope() as s:
+        s.add(MixSettings(user_id=env["admin"], mix_hour=9))
+        await s.flush()
+        await library_artists(s)
+        await s.rollback()
+    async with session_scope() as s:
+        assert await s.get(MixSettings, env["admin"]) is None

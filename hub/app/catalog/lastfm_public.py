@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
-import time
 import unicodedata
 from urllib.parse import quote_plus, unquote_plus, urlsplit
 
@@ -15,6 +14,7 @@ from sqlalchemy import select
 
 from app.catalog.cache import cache_get, cache_set
 from app.catalog.deezer import CatalogNotFound, DeezerError
+from app.catalog.lastfm_access import LastFmAccess
 from app.db import session_scope
 from app.models import Track
 from app.net import RateLimiter, make_client
@@ -25,7 +25,7 @@ UA = "HomeMusic-Hub/0.1 (https://github.com/justman-1/HomeMusic-public)"
 MAX_BYTES = 2 * 1024 * 1024
 TIMEOUT_S = 5
 _LIMIT = RateLimiter(1)
-_PAUSE_UNTIL = 0.0
+_ACCESS = LastFmAccess("pages")
 
 
 def _norm(text: str) -> str:
@@ -120,16 +120,14 @@ async def _titles(artist: str, artist_ref: str | None) -> set[str]:
 
 
 async def _page(artist: str) -> bytes | None:
-    global _PAUSE_UNTIL
     await _LIMIT.wait()
-    if time.monotonic() < _PAUSE_UNTIL:
+    if await _ACCESS.paused():
         return None
     headers = {"User-Agent": UA, "Accept": "text/html", "Accept-Language": "ru"}
     async with make_client(headers=headers, timeout=4) as client:
         async with client.stream("GET", f"{BASE}/ru/music/{quote_plus(artist)}", follow_redirects=False) as response:
             if response.status_code in (403, 429):
-                delay = response.headers.get("Retry-After", "")
-                _PAUSE_UNTIL = time.monotonic() + (max(60, int(delay)) if re.fullmatch(r"[0-9]{1,5}", delay) else 60)
+                await _ACCESS.refuse(response)
                 return None
             if response.status_code != 200 or response.headers.get("content-type", "").split(";")[0] != "text/html":
                 return None
@@ -148,20 +146,28 @@ async def lookup(artist: str, artist_ref: str | None) -> dict:
         return {"status": "mismatch"}
     identity = f"{artist_ref or ''}\0{_norm(artist)}".encode()
     key = "metadata:lastfm-public:ru:v1:" + hashlib.sha256(identity).hexdigest()
+    try:
+        async with asyncio.timeout(TIMEOUT_S), _ACCESS.request_lock(key):
+            return await _lookup(key, artist, artist_ref)
+    except TimeoutError:
+        return {"status": "unavailable"}
+
+
+async def _lookup(key: str, artist: str, artist_ref: str | None) -> dict:
     hit = await cache_get(key)
     if hit:
         return hit
-    if time.monotonic() < _PAUSE_UNTIL:
+    if await _ACCESS.paused():
         return {"status": "unavailable"}
     try:
-        async with asyncio.timeout(TIMEOUT_S):
-            titles = await _titles(artist, artist_ref)
-            if len(titles) < 2:
-                return {"status": "mismatch"}
+        titles = await _titles(artist, artist_ref)
+        if len(titles) < 2:
+            return {"status": "mismatch"}
+        async with _ACCESS.lock:
             page = await _page(artist)
-            if not page:
-                return {"status": "unavailable"}
-            data = parse_artist(page, artist, titles)
+        if not page:
+            return {"status": "unavailable"}
+        data = parse_artist(page, artist, titles)
     except (TimeoutError, httpx.HTTPError, DeezerError, CatalogNotFound, ValueError):
         return {"status": "unavailable"}
     result = {"status": "ok", "artist": data} if data else {"status": "mismatch"}

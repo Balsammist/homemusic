@@ -73,7 +73,7 @@ async def env(hub_env, monkeypatch):
             for title in TITLES
         ])
         svc.deezer = fake
-        monkeypatch.setattr(public, "_PAUSE_UNTIL", 0.0)
+        monkeypatch.setattr(public, "_ACCESS", public.LastFmAccess("pages"))
         monkeypatch.setattr(public, "_LIMIT", RateLimiter(0))
         with respx.mock(assert_all_called=False) as mock:
             mock.route(host="navidrome.test").respond(json={"subsonic-response": {
@@ -127,7 +127,8 @@ async def test_refusal_and_request_limits_pause_additional_fetches(env, code):
     _, page, _ = env
     page.respond(status_code=code, headers={"Retry-After": "90"})
     assert (await public.lookup(ARTIST, REF))["status"] == "unavailable"
-    assert public._PAUSE_UNTIL > time.monotonic() + 85
+    assert public._ACCESS.until > time.monotonic() + (86395 if code == 403 else 895)
+    public._ACCESS = public.LastFmAccess("pages")
     assert (await public.lookup(ARTIST, None))["status"] == "unavailable"
     assert page.call_count == 1
 
@@ -155,3 +156,27 @@ async def test_deadline_includes_catalog_lookup(env, monkeypatch):
     monkeypatch.setattr(public, "TIMEOUT_S", 0.05)
     assert await asyncio.wait_for(public.lookup(ARTIST, REF), 1) == {"status": "unavailable"}
     assert not page.called
+
+
+async def test_cached_artist_still_available_during_extended_pause(env):
+    _, page, _ = env
+    page.respond(html=PAGE)
+    result = await public.lookup(ARTIST, REF)
+    assert result["status"] == "ok"
+    await public._ACCESS.refuse(httpx.Response(403, headers={"Retry-After": "172800"}))
+    assert public._ACCESS.until > time.monotonic() + 172790
+    assert await public.lookup(ARTIST, REF) == result
+    assert page.call_count == 1
+
+
+async def test_concurrent_public_requests_share_catalog_and_page(env):
+    _, page, fake = env
+
+    async def delayed(request):
+        await asyncio.sleep(0.15)
+        return httpx.Response(200, html=PAGE)
+
+    page.mock(side_effect=delayed)
+    results = await asyncio.gather(*(public.lookup(ARTIST, REF) for _ in range(6)))
+    assert all(item == results[0] and item["status"] == "ok" for item in results)
+    assert page.call_count == fake.get_artist_top.await_count == 1

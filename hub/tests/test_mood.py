@@ -304,3 +304,96 @@ async def test_mood_wave_rotates_confirmed_tracks_only_after_exhausting_fresh_po
     await wave.reset()
     state = wave.State(mood=mood, tuning=wave.WaveTuning(repeat_days=10))
     assert not wave._mood_rotation(wave.Runtime(env["admin"], "normal", state), set())
+
+
+def test_numeric_features_require_unambiguous_version_and_respect_conflicts():
+    from dataclasses import replace
+
+    from app.mixes import mood_catalog, moods
+
+    track = tr(9000)
+    f = mood_catalog.Features(201, .22, .12, .4, .4, .4, .1)
+    key = mood_catalog.key(track.artist, track.title)
+    index = {key: {f}}
+    assert mood_catalog.match(index, track) == f
+    assert not mood_catalog.match(index, track.model_copy(update={"title": track.title + " (live)"}))
+    assert not mood_catalog.match(index, track.model_copy(update={"duration_s": 210}))
+    assert not mood_catalog.match({key: {f, replace(f, energy=.9)}}, track)
+    assert moods.assess(track.ref, set(), features=f).accepts("calm_sad")
+    assert not moods.assess(track.ref, {"happy"}, features=f).accepts("sad")
+    assert not moods.assess(track.ref, set(), mismatch=True, features=f).accepts("calm")
+
+
+@pytest.mark.parametrize("mood", ["sad", "rain"])
+async def test_mood_refill_from_one_match_rechecks_neighbors_and_reserved_tracks(env, monkeypatch, mood):
+    from app.catalog.cache import cache_set
+    from app.mixes import mood_catalog
+    from app.mixes.taste import TasteTrack
+
+    tracks = [tr(i) for i in range(9000, 9040)]
+    seed = tracks[0]
+    p = V2Profile(user_id=env["admin"], now=NOW, disliked_ids={tracks[1].ref})
+    p.tracks[seed.ref] = TasteTrack(key=seed.ref, ref=seed.ref, artist=seed.artist,
+                                   title=seed.title, duration_s=200, score=1)
+    p.artists[build.artist_key(seed.artist)] = 1
+    features = mood_catalog.Features(200, .5, .12, .4, .4, .4, .1)
+
+    async def descriptors():
+        return {mood_catalog.key(t.artist, t.title): {features} for t in tracks}
+
+    async def results(_):
+        return [build.GenResult("favorites", [seed])]
+
+    async def evidence(refs):
+        return {tracks[2].ref: {"happy"}}
+
+    monkeypatch.setattr(mood_catalog, "descriptors", descriptors)
+    monkeypatch.setattr(build, "run_generators", results)
+    monkeypatch.setattr(genres, "evidence", evidence)
+    await cache_set("dz:artist_top:test", [t.model_dump(mode="json") for t in tracks], 3600)
+    refresh = personal.Refresh("Test", {"mood": mood}, [], [build.Cand(tracks[3])], 2)
+    async with session_scope() as s:
+        user = await s.get(User, p.user_id)
+    _, groups = await personal.directions(p, user, "normal", NOW.date(), get_settings().cfg.mixes, refresh=refresh)
+    songs = groups[0].songs
+    assert len(songs) == len({c.track.ref for c in songs}) == 30
+    assert not {c.track.ref for c in songs}.intersection(t.ref for t in tracks[1:4])
+    assert all(c.mood_evidence["tone"] == "sad" for c in songs)
+    assert sum(c.generator == "mood_neighbors" for c in songs) >= 29
+    assert groups[0].anchors["mood"] == mood
+    assert all("rain" in c.mood_evidence["themes"] for c in songs)
+
+
+def test_daily_themes_require_unambiguous_recording_features():
+    from app.mixes import mood_catalog, moods
+
+    f = mood_catalog.Features(200, .62, .52, .77, .2, .1, .06)
+    assert not any(f.axes())
+    assert moods.assess("test", set(), features=f).accepts("dancefloor")
+    assert not moods.assess("test", {"dance"}, features=None).accepts("dancefloor")
+    assert not moods.assess("test", set(), features=f, mismatch=True).accepts("dancefloor")
+    assert not moods.assess("test", {"sad", "happy"}, features=f).accepts("dancefloor")
+
+
+async def test_older_theme_survives_cache_eviction_but_is_rechecked(env):
+    from app.mixes import mood_catalog, moods
+    from app.mixes.taste import TasteTrack
+
+    uid = env["admin"]
+    old, wrong, new = tr(9200), tr(9201), tr(9202)
+    for job, tracks in enumerate(([old, wrong], [new, old]), 1):
+        songs = [build.Cand(track, {"mood_neighbors": 0}) for track in tracks]
+        group = personal.Direction("Rain", {"mood": "rain", "artists": [], "tracks": []}, songs)
+        async with session_scope() as s:
+            await personal_store.publish(s, user_id=uid, period=NOW.date(), job_id=job, basis="artists",
+                                         directions=[group])
+    assert [t.ref for t in await moods.saved_candidates(uid, "rain")] == [new.ref, old.ref, wrong.ref]
+    assert not await moods.saved_candidates(uid + 10000, "rain")
+    assert not await moods.saved_candidates(uid, "calm")
+    p = V2Profile(user_id=uid, now=NOW)
+    p.tracks[new.ref] = TasteTrack(key=new.ref, ref=new.ref, artist=new.artist,
+                                  title=new.title, duration_s=200, score=1)
+    features = mood_catalog.Features(200, .5, .12, .4, .4, .4, .1)
+    index = {mood_catalog.key(t.artist, t.title): {features} for t in [new, old]}
+    ranked = await mood_catalog.recommendations(index, p, {"rain"}, {new.ref})
+    assert [track.ref for _, track in ranked] == [old.ref]

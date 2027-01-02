@@ -150,7 +150,7 @@ impl Ui {
             }
         }
     }
-    pub(super) fn resize_side(&self, left: bool, width: i32, persist: bool) {
+    pub(super) fn resize_side(self: &Rc<Self>, left: bool, width: i32, persist: bool) {
         let other = if left && self.panel_revealer.reveals_child() {
             self.right_widget
                 .measure(gtk::Orientation::Horizontal, -1)
@@ -175,7 +175,10 @@ impl Ui {
             self.save_side_width(left);
         }
     }
-    fn save_side_width(&self, left: bool) {
+    fn save_side_width(self: &Rc<Self>, left: bool) {
+        if !left {
+            self.refresh_player_cover();
+        }
         self.save_preferences(&[(
             if left {
                 "sidebar_width"

@@ -418,6 +418,7 @@ dropdown > button { color: @hm_on_surface; }
 .karaoke-line, .plain-lyrics { font-size: 22px; }
 .plain-lyrics { padding: 6px 4px; }
 .lyrics-line-row { padding: 12px; }
+.karaoke-line, .lyrics-backing, .lyrics-subtitle, .now-lyric-preview label { font-feature-settings: "liga" 0; }
 .karaoke-line { font-weight: 700; transition: color 140ms ease-out, opacity 140ms ease-out; }
 .lyrics-braccato .karaoke-line { transition: color 300ms ease-out, opacity 380ms ease-out; }
 .karaoke-future { opacity: 0.58; }
@@ -529,22 +530,32 @@ scrollbar.horizontal .dragging slider, scrollbar.horizontal slider:active { min-
 .source-choice:hover { background: @hm_surface_container_high; }
 .source-choice.source-selected { background: @hm_secondary_container; color: @hm_on_secondary_container; }
 .audio-source-state { color: @hm_primary; font-weight: 600; }
-.now-artist-card { border-radius: 16px; background: @hm_surface_container; }
-button.now-artist-about { padding: 0; color: white; border-radius: 8px; }
-button.now-artist-about:hover .now-artist-about-title { text-decoration-line: underline; }
-button.now-artist-open, button.now-artist-open:hover, button.now-artist-open:active {
+.now-artist-card {
+    border-radius: 16px;
+    background: linear-gradient(115deg, @hm_primary, @hm_secondary_container);
+}
+button.now-artist-about, button.now-artist-about:hover, button.now-artist-about:active {
     padding: 0;
     background: transparent;
     border-radius: 16px;
 }
-.keyboard-navigation button.now-artist-open:focus { outline-offset: -3px; }
-.now-artist-name { font-size: 19px; font-weight: 700; }
+button.now-artist-open {
+    padding: 2px 6px;
+    min-height: 30px;
+    border-radius: 8px;
+    color: white;
+    background: transparent;
+}
+button.now-artist-open:hover, button.now-artist-open:focus-visible { background: alpha(white, .16); }
+.keyboard-navigation button.now-artist-about:focus { outline-offset: -3px; }
+.now-artist-name { font-size: 19px; font-weight: 700; color: white; }
 .now-artist-card-text {
     border-radius: 16px;
     padding: 12px 16px;
-    background: linear-gradient(to bottom, alpha(black, .6), alpha(black, .17) 32%, alpha(black, .86));
+    background: linear-gradient(to bottom, alpha(black, .76), alpha(black, .12) 40%, alpha(black, .88));
     color: white;
 }
+button.now-artist-about:hover .now-artist-card-text { background-color: alpha(white, .08); }
 .now-artist-card-text label { color: inherit; }
 
 /* The queue list item itself stays inert. Its inset track row owns the hit area. */
@@ -623,7 +634,8 @@ button.wave-settings-trigger:hover { background: mix(@hm_secondary_container, @h
 .home-square-copy { margin: 0 3px 4px; }
 .home-square-mix:hover .home-item-title { color: @hm_primary; }
 .home-mood-card { border-radius: 25px; }
-.home-mood-copy { margin: 0 12px 12px 13px; }
+.home-mood-card .home-card-play { min-height: 40px; min-width: 40px; }
+.home-mood-copy { margin: 0 55px 12px 13px; }
 .home-mood-copy .home-item-title { color: white; }
 .home-mood-copy .home-item-caption { color: #f2f1e9; }
 .home-mood-card:hover .home-mood-copy .home-item-title { color: @hm_primary; }

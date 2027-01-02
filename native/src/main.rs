@@ -1,6 +1,7 @@
 mod api;
 mod audio;
 mod config;
+mod navigation;
 mod theme;
 mod ui;
 use gtk::{gio, glib, prelude::*};

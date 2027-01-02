@@ -1,5 +1,56 @@
 use super::*;
+
+pub(super) fn mix_title(group: &Value) -> &str {
+    group["custom_title"].as_str().filter(|title| !title.trim().is_empty())
+        .or(group["title"].as_str()).unwrap_or("Микс")
+}
+
 impl Ui {
+    pub(super) fn refresh_playlist_index(self: &Rc<Self>) {
+        if self.page.route().as_str() != "playlists" || self.page.loading() {
+            return;
+        }
+        let cached = self.page.cached("playlists");
+        if let Some(value) = cached {
+            self.remember_list_anchor();
+            self.handle(Event::Page(self.page.generation(), "playlists".into(), Ok((*value).clone())));
+        }
+    }
+
+    pub(super) fn append_mix_items(&self, items: &mut Vec<Item>) {
+        if let Some((_, cover)) = self.daily_playlist.borrow().as_ref() {
+            items.push(Item::Card {
+                title: "Микс дня".into(), sub: "Ежедневная подборка".into(),
+                path: "mix".into(), cover: cover.clone(),
+            });
+        }
+        let snapshot = self.personal_mixes.borrow();
+        let groups = &snapshot["groups"];
+        let mut seen = HashSet::new();
+        for group in groups.as_array().into_iter().flatten() {
+            let Some(id) = group["id"].as_str().filter(|id| !id.is_empty()) else { continue };
+            let Some(track) = group["tracks"].as_array().and_then(|tracks| tracks.first()) else { continue };
+            if !seen.insert(id) { continue; }
+            let sub = match group["kind"].as_str() {
+                Some("mood") => "Микс по настроению",
+                Some("daily") => "Микс дня",
+                Some("new_releases") => "Микс новинок",
+                _ => "Персональный микс",
+            };
+            items.push(Item::Card {
+                title: mix_title(group).into(), sub: sub.into(), path: format!("personal:{id}"),
+                cover: api::tracks(&json!([track])).first().map(Track::cover).unwrap_or_default(),
+            });
+        }
+        for mix in artist_mix::shelf(groups) {
+            items.push(Item::Card {
+                title: format!("Микс · {}", mix.name), sub: "Микс по исполнителю".into(),
+                path: format!("{}{}", artist_mix::PREFIX, mix.reference), cover: mix.cover,
+            });
+        }
+    }
+
+
     pub(super) fn playlist_menu(self: &Rc<Self>, path: String, name: String, anchor: &gtk::Widget) {
         let pop = gtk::Popover::new();
         pop.set_parent(anchor);
@@ -76,7 +127,7 @@ impl Ui {
         });
     }
     pub(super) fn reorder_playlist(self: &Rc<Self>, from: usize, to: usize) -> bool {
-        let path = self.page.borrow().clone();
+        let path = self.page.route().clone();
         let count = self.items.borrow().len();
         if !path.starts_with("/api/playlists/")
             || self.sort.selected() != 0 || !self.list_filter.text().trim().is_empty()
@@ -97,7 +148,7 @@ impl Ui {
         true
     }
     pub(super) fn move_to_playlist(self: &Rc<Self>, track: &Track, index: usize) {
-        let source = self.page.borrow().clone();
+        let source = self.page.route().clone();
         if !source.starts_with("/api/playlists/") || self.sort.selected() != 0 || !self.list_filter.text().trim().is_empty() {
             return;
         }

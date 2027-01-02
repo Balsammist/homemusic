@@ -318,7 +318,7 @@ impl Ui {
                 picker.wave_needs_artists.set(false);
                 self.show_taste(false);
                 picker.picked.borrow_mut().clear();
-                if self.page.borrow().as_str() == "home" {
+                if self.page.route().as_str() == "home" {
                     self.notice("Исполнители сохранены. Собираем ваш «Микс дня»", false);
                 }
             }

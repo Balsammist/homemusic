@@ -69,8 +69,9 @@ def read_snapshot(connection, *, user_id: int, until: datetime,
             # Unknown availability cannot honestly be substituted by occurred-at time.
             missing_received = True
             data["received_at"] = datetime.max
-        if isinstance(data.get("target_data"), str):
-            data["target_data"] = json.loads(data["target_data"])
+        for field in ("target_data", "track_metadata"):
+            if isinstance(data.get(field), str):
+                data[field] = json.loads(data[field])
         events.append(TasteEvent(**data))
     limitations = ["Historical state before journal coverage is incomplete; unjournalled removals are unknown.",
         "Current likes/dislikes, onboarding, downloads, aliases and metadata were not imported into the past.",

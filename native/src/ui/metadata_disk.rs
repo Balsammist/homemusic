@@ -217,18 +217,11 @@ pub(super) fn art_key(api: &Api, url: &str) -> String {
     format!("art:{url}")
 }
 
-fn catalog_cover(value: &Value) -> Option<&str> {
-    ["cover_small_url", "cover_url"]
-        .into_iter()
-        .filter_map(|field| value[field].as_str())
-        .find(|url| !url.is_empty())
-}
-
 pub(super) fn cached_art(api: &Api, url: &str) -> Option<Vec<u8>> {
     let store = Store::new(api)?;
-    if let Some(reference) = url.strip_prefix("metadata:") {
+    if let Some((reference, large)) = crate::api::metadata_art(url) {
         let catalog: Value = store.read(&format!("catalog:{reference}"))?;
-        store.bytes(&art_key(api, catalog_cover(&catalog)?))
+        store.bytes(&art_key(api, crate::api::catalog_cover(&catalog, large)?))
     } else {
         store.bytes(&art_key(api, url))
     }
@@ -450,7 +443,7 @@ fn warm_track(
         }
     }
     let cover = if original_cover.starts_with("metadata:") {
-        catalog.and_then(catalog_cover).unwrap_or_default()
+        catalog.and_then(|v| crate::api::catalog_cover(v, false)).unwrap_or_default()
     } else {
         &original_cover
     };

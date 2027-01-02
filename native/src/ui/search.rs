@@ -78,6 +78,10 @@ impl Ui {
     ) -> gtk::Widget {
         let artist = path.contains("/artist/") || path.contains("/artists/");
         let card = button("", None, "album-tile");
+        let mix = path == "mix" || path.starts_with("personal:") || path.starts_with(artist_mix::PREFIX);
+        if mix {
+            card.set_widget_name(&format!("playlist-open-{path}"));
+        }
         card.set_width_request(160);
         let column = vbox(8);
         let picture = gtk::Picture::new();
@@ -164,7 +168,11 @@ impl Ui {
                 "Слушать подборку",
                 "primary card-play",
             );
-            play.set_widget_name("media-card-play");
+            if mix {
+                play.set_widget_name(&format!("playlist-play-{path}"));
+            } else {
+                play.set_widget_name("media-card-play");
+            }
             play.set_halign(gtk::Align::Start);
             play.set_width_request(44);
             play.set_height_request(44);
@@ -241,30 +249,48 @@ impl Ui {
         if self.items.borrow().is_empty() {
             self.artist_body.append(&label("Ничего не найдено", "empty-title"));
         } else {
-            const PAGE: usize = 32;
             let entries = self.items.borrow();
-            let head = entries.len().min(PAGE);
-            let flow = self.card_flow(&entries[..head]);
-            self.artist_body.append(&flow);
-            if entries.len() > head {
-                let more = button("Показать ещё", None, "tonal");
-                let u = Rc::downgrade(self);
-                let offset = Cell::new(head);
-                more.connect_clicked(move |button| {
-                    let Some(u) = u.upgrade() else { return };
-                    let entries = u.items.borrow();
-                    let start = offset.get().min(entries.len());
-                    let end = (start + PAGE).min(entries.len());
-                    u.append_card_batch(&flow, &entries[start..end]);
-                    offset.set(end);
-                    button.set_visible(end < entries.len());
+            if self.page.route().as_str() == "playlists" {
+                let (mixes, playlists): (Vec<_>, Vec<_>) = entries.iter().cloned().partition(|item| {
+                    matches!(item, Item::Card { path, .. } if path == "mix"
+                        || path.starts_with("personal:") || path.starts_with(artist_mix::PREFIX))
                 });
-                self.artist_body.append(&more);
+                if !playlists.is_empty() {
+                    self.append_card_section(&playlists);
+                }
+                if !mixes.is_empty() {
+                    self.artist_body.append(&label("Миксы", "section-title"));
+                    self.append_card_section(&mixes);
+                }
+            } else {
+                self.append_card_section(&entries);
             }
         }
         self.artist_view.set_visible(true);
         self.content_list.set_visible(false);
     }
+    fn append_card_section(self: &Rc<Self>, entries: &[Item]) {
+        const PAGE: usize = 32;
+        let head = entries.len().min(PAGE);
+        let flow = self.card_flow(&entries[..head]);
+        self.artist_body.append(&flow);
+        if entries.len() > head {
+            let more = button("Показать ещё", None, "tonal");
+            let ui = Rc::downgrade(self);
+            let tail = entries[head..].to_vec();
+            let offset = Cell::new(0);
+            more.connect_clicked(move |button| {
+                let Some(ui) = ui.upgrade() else { return };
+                let start = offset.get();
+                let end = (start + PAGE).min(tail.len());
+                ui.append_card_batch(&flow, &tail[start..end]);
+                offset.set(end);
+                button.set_visible(end < tail.len());
+            });
+            self.artist_body.append(&more);
+        }
+    }
+
     pub(super) fn fill_search(self: &Rc<Self>) {
         while let Some(child) = self.artist_body.first_child() {
             self.artist_body.remove(&child);
@@ -553,6 +579,14 @@ pub(super) fn bind_link(label: &gtk::Label, action: impl Fn() + 'static) {
     hover.connect_motion(update);
     hover.connect_leave(|event| {
         if let Some(widget) = event.widget() { widget.remove_css_class("link-hover"); }
+    });
+    // Selectable GtkLabels restore the I-beam on press and focus changes.
+    // Only these link labels use selection to participate in Tab traversal.
+    label.connect_cursor_notify(|label| {
+        if label.cursor().and_then(|c| c.name()).as_deref() == Some("text") {
+            let pointer = label.has_css_class("link-hover");
+            label.set_cursor_from_name(Some(if pointer { "pointer" } else { "default" }));
+        }
     });
     label.add_css_class("bounded-link");
     label.add_controller(hover);

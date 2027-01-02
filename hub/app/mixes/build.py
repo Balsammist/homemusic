@@ -31,8 +31,9 @@ from sqlalchemy import select
 from app.catalog.models import CatalogTrack, split_ref
 from app.config import get_settings
 from app.db import session_scope
-from app.matching.normalize import fingerprint, normalize_artist, split_version, version_kind
-from app.mixes import embedder, sources
+from app.matching.normalize import fingerprint, normalize_artist
+from app.mixes import admission, embedder, sources
+from app.mixes.admission import RECENT_DAYS as RECENT_DAYS
 from app.mixes.resolve import resolve_hits
 from app.mixes.taste import Profile, TasteTrack, artist_key
 from app.mixes.taste_math import V2Profile
@@ -44,6 +45,7 @@ log = logging.getLogger(__name__)
 MODES = {"normal": 0.4, "favorites": 0.8, "discover": 0.1}  # share of familiar songs
 MODE_TITLES = {"normal": "Обычный", "favorites": "Любимое", "discover": "Незнакомое"}
 GENERATOR_TITLES = {
+    "mood_neighbors": "Похожие по звучанию",
     "favorites": "Любимое", "stash": "Тайник", "ytm_radio": "Похожее: радио YouTube Music",
     "lastfm_similar": "Похожее: Last.fm", "deezer_radio": "Похожее: радио Deezer",
     "yandex_similar": "Незнакомое: похожие Яндекса", "similar_artists": "Незнакомое: похожие исполнители",
@@ -52,10 +54,7 @@ GENERATOR_TITLES = {
     "mood_library": "Настроение в библиотеке",
     "mood_playlist": "Плейлисты по настроению",
 }
-BANNED_VERSIONS = {"karaoke", "instrumental", "cover", "slowed", "sped up", "8d", "bass boosted", "remix", "live"}
 REJECT_REASONS = ("disliked", "version", "duration", "recent", "negative_score")  # `keep_reason`
-UNFAMILIAR_MAX_LISTENS = 5
-RECENT_DAYS = 3
 FAVORITE_REST_DAYS = 7
 STASH_REST_DAYS = 60
 SIM_WEIGHT, POP_WEIGHT, ARTIST_PENALTY = 1.5, 0.2, 0.3
@@ -143,12 +142,14 @@ def _stable(key: str, salt: str) -> str:
 
 
 def favorites(p: Profile) -> list[CatalogTrack]:
-    """The best of the profile, not heard for a week."""
+    """V2 applies the session's repeat policy once, at admission."""
+    if isinstance(p, V2Profile):
+        positive = sorted((t for t in p.tracks.values() if t.score > 0 and (t.liked or t.heard30)),
+                          key=lambda t: -t.score)
+        return [track for t in positive if (track := taste_track(t)) is not None and track.title]
     rest = p.now - timedelta(days=FAVORITE_REST_DAYS)
     best = sorted((t for t in p.tracks.values() if t.score > 0 and
-                   (not isinstance(p, V2Profile) or t.familiar) and
-                   ((t.last_heard if isinstance(p, V2Profile) else t.last_played) is None or
-                    (t.last_heard if isinstance(p, V2Profile) else t.last_played) < rest)),
+                   (t.last_played is None or t.last_played < rest)),
                   key=lambda t: -t.score)
     return [x for t in best if (x := taste_track(t)) is not None]
 
@@ -393,34 +394,16 @@ async def link_library(cands: dict[str, Cand]) -> None:
                 nd[song].nd_song_id, nd[song].library_track_id = song, tid
 
 
-def keep_reason(c: Cand, p: Profile, cfg, *, repeat_days: int = RECENT_DAYS) -> str | None:
-    """Return the first rejection reason, or None when kept; sets `familiar`."""
-    t = c.track
-    ref = t.ref if t.source == "dz" else None
-    if p.disliked(ref=ref, nd_song_id=c.nd_song_id, artist=t.artist, artist_ref=t.artist_ref):
-        return "disliked"
-    if version_kind(split_version(t.title)[1]) in BANNED_VERSIONS:
-        return "version"
-    if t.duration_s and not cfg.min_duration_s <= t.duration_s <= cfg.max_duration_s:
-        return "duration"
-    known = p.find(ref=ref, nd_song_id=c.nd_song_id, fp=fingerprint(t.artist, t.title))
-    if isinstance(p, V2Profile):
-        c.familiar = bool(known and known.familiar) or p.artist_listens.get(c.artist, 0) > UNFAMILIAR_MAX_LISTENS
-        if repeat_days and known and known.familiar and known.last_heard and known.last_heard >= p.now - timedelta(days=repeat_days):
-            return "recent"
-        return None
-    if known is not None:
-        if known.score < 0:
-            return "negative_score"
-        if repeat_days and known.last_played and known.last_played >= p.now - timedelta(days=repeat_days):
-            return "recent"
-        c.familiar = True
-        return None
-    c.familiar = p.artist_listens.get(c.artist, 0) > UNFAMILIAR_MAX_LISTENS
-    return None
+def keep_reason(c: Cand, p: Profile, cfg, *, repeat_days: int | None = None) -> str | None:
+    """Apply the admission decision to the candidate shared by the ranking stages."""
+    decision = admission.decide(
+        c.track, p, cfg, nd_song_id=c.nd_song_id, familiar=c.familiar, repeat_days=repeat_days
+    )
+    c.familiar = decision.familiar
+    return decision.reason
 
 
-def keep(c: Cand, p: Profile, cfg, *, repeat_days: int = RECENT_DAYS) -> bool:
+def keep(c: Cand, p: Profile, cfg, *, repeat_days: int | None = None) -> bool:
     """Filters (MIXES.md 6.1.2); sets `familiar`."""
     return keep_reason(c, p, cfg, repeat_days=repeat_days) is None
 
@@ -465,7 +448,7 @@ def known_of(c: Cand, p: Profile) -> dict[str, Any] | None:
     v2 = isinstance(p, V2Profile)
     return {"key": known.key, "s": known.score, "positive": known.positive_raw if v2 else None,
             "negative": known.negative if v2 else None, "artist_score": p.artists.get(c.artist),
-            "familiar": known.familiar if v2 else True}
+            "familiar": (known.liked or known.heard30) if v2 else True}
 
 
 # --- the audio term ----------------------------------------------------------------------------------------------

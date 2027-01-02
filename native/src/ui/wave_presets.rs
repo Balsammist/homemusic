@@ -16,6 +16,7 @@ struct Advanced {
     session: gtk::Scale,
     gap: gtk::Scale,
     repeat: gtk::Scale,
+    by_count: gtk::CheckButton,
     genres: gtk::Entry,
     strict_genre: gtk::CheckButton,
 }
@@ -44,8 +45,11 @@ impl Advanced {
         let novelty = scale(&variety, "Новые треки, %", 0., 100., 1., 50.);
         let new_artists = scale(&variety, "Новые исполнители, %", 0., 100., 1., 35.);
         let gap = scale(&variety, "Интервал между треками артиста", 2., 16., 1., 8.);
+        let by_count = gtk::CheckButton::with_label("Не повторять последние 30 прослушанных треков");
+        variety.append(&by_count);
         let repeat = scale(&variety, "Дней до повтора", 0., 30., 1., 3.);
 
+        by_count.bind_property("active", &repeat, "sensitive").invert_boolean().sync_create().build();
         let relevance = settings_group(&panel, "Подбор");
         let audio = scale(&relevance, "Звуковое сходство", 0., 2., 0.1, 1.);
         let session = scale(&relevance, "Влияние текущей сессии", 0., 2., 0.1, 1.);
@@ -63,7 +67,7 @@ impl Advanced {
         panel.set_margin_top(8);
         let expander = gtk::Expander::builder().label("Дополнительные настройки").child(&panel).build();
         expander.add_css_class("wave-advanced");
-        (Self { novelty, new_artists, audio, session, gap, repeat, genres, strict_genre }, expander, apply)
+        (Self { novelty, new_artists, audio, session, gap, repeat, by_count, genres, strict_genre }, expander, apply)
     }
 
     fn load(&self, options: &Value) {
@@ -75,6 +79,7 @@ impl Advanced {
         self.audio.set_value(tuning["audio_weight"].as_f64().unwrap_or(1.));
         self.session.set_value(tuning["session_weight"].as_f64().unwrap_or(1.));
         self.gap.set_value(tuning["artist_gap"].as_f64().unwrap_or(8.));
+        self.by_count.set_active(tuning["repeat_days"].is_null());
         self.repeat.set_value(tuning["repeat_days"].as_f64().unwrap_or(3.));
         self.genres.set_text(&list(&tuning["genres"]));
         self.strict_genre.set_active(tuning["strict_genre"] == true);
@@ -88,7 +93,7 @@ impl Advanced {
         options["tuning"] = json!({
             "novelty":percentage(&self.novelty),"new_artists":percentage(&self.new_artists),
             "audio_weight":self.audio.value(),"session_weight":self.session.value(),"artist_gap":self.gap.value() as u32,
-            "repeat_days":self.repeat.value() as u32,
+            "repeat_days":(!self.by_count.is_active()).then(|| self.repeat.value() as u32),
             "strict_genre":!genres.is_empty() && self.strict_genre.is_active(),"genres":genres
         });
     }
@@ -298,16 +303,17 @@ pub(super) fn open(ui: &Rc<Ui>) {
     let moods = {
         let applied = applied.clone();
         let change = change.clone();
-        let labels = MOODS.iter().skip(1).map(|item| item.0).collect::<Vec<_>>();
+        let labels = MOODS.iter().map(|item| item.0).collect::<Vec<_>>();
         fill_chips(&mood_chips, &labels, move |index| {
             let mut choice = applied.borrow().clone();
-            let mood = MOODS[index + 1].1;
-            choice.options["mood"] = if choice.options["mood"] == mood { Value::Null } else { json!(mood) };
+            let mood = MOODS[index].1;
+            choice.options["mood"] = if mood.is_empty() { Value::Null } else { json!(mood) };
             choice.preset = None;
             change(choice, false);
         })
     };
-    for (chip, (_, mood)) in moods.iter().zip(MOODS.iter().skip(1)) {
+    for (chip, (_, mood)) in moods.iter().zip(MOODS.iter()) {
+        let mood = if mood.is_empty() { "any" } else { mood };
         chip.set_widget_name(&format!("wave-mood-{mood}"));
     }
     let languages = {
@@ -358,7 +364,8 @@ pub(super) fn open(ui: &Rc<Ui>) {
             advanced.set_draft(&previous, &choice, reset_draft.replace(false));
             highlight(&characters, choice.character());
             custom.set_visible(choice.character().is_none());
-            highlight(&moods, MOODS.iter().skip(1).position(|(_, key)| choice.options["mood"] == *key));
+            let mood = MOODS.iter().position(|(_, key)| choice.options["mood"] == *key).unwrap_or(0);
+            highlight(&moods, Some(mood));
             highlight(&languages, choice.language());
             for (chip, id) in builtins.borrow().iter() {
                 let active = choice.preset.as_ref().is_some_and(|preset| preset["id"] == id.as_str())

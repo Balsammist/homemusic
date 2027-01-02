@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, StringConstraints
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.mix_response import personal_groups
 from app.api.schemas import (
     MixOut,
     MixRebuildIn,
@@ -20,15 +19,20 @@ from app.api.schemas import (
     TasteArtistsIn,
     TasteOnboardingOut,
 )
+from app.api.schemas import (
+    PersonalMixRename as PersonalMixRename,
+)
 from app.auth import current_user
 from app.catalog.models import CatalogArtist, CatalogTrack, split_ref
 from app.config import get_settings
 from app.db import get_session
 from app.jobs.queue import notify
 from app.library.owned import annotate_tracks
-from app.mixes import core, genres, personal_store
-from app.mixes import personal as personal_mixes
+from app.mixes import core, genres, personal_read, personal_store
+from app.mixes import rebuild as rebuild_service
 from app.mixes.build import GENERATOR_TITLES, MODE_TITLES
+from app.mixes.personal_read import personal_title as personal_title
+from app.mixes.personal_store import personal_rows as personal_rows
 from app.models import Job, Mix, MixItem, MixSettings, PersonalMixSeries, Track, User
 from app.services import svc
 
@@ -114,26 +118,11 @@ async def rebuild(body: MixRebuildIn | None = None, user: User = Depends(current
     if not user.is_admin:
         raise HTTPException(403, "Только для администратора")
     user_id = (body.user_id if body else None) or user.id
-    if await s.get(User, user_id) is None:
-        raise HTTPException(404, "Пользователь не найден")
-    queued = await core.enqueue_build(s, user_id, priority=0)
-    await s.commit()
-    notify()
+    try:
+        queued = await rebuild_service.rebuild_today(s, user_id)
+    except rebuild_service.UserMissing as exc:
+        raise HTTPException(404, "Пользователь не найден") from exc
     return {"queued": queued}
-
-
-def personal_title(mix: Mix, series: PersonalMixSeries, daily_number: int) -> str:
-    if series.custom_title:
-        return series.custom_title
-    if personal_mixes.kind(series.anchors) == "daily":
-        return f"Микс дня №{series.anchors.get('series_number', daily_number)}"
-    return genres.MOOD_TITLES.get(series.anchors.get("mood"), mix.title)
-
-
-async def personal_rows(s: AsyncSession, snapshot_id: int) -> list[tuple[Mix, PersonalMixSeries]]:
-    return [(mix, series) for mix, series in (await s.execute(select(Mix, PersonalMixSeries).join(
-        PersonalMixSeries, PersonalMixSeries.id == Mix.personal_series_id,
-    ).where(Mix.personal_snapshot_id == snapshot_id, Mix.status == "active").order_by(Mix.id))).all()]
 
 
 @router.get("/api/mixes/personal")
@@ -142,67 +131,32 @@ async def personal(user: User = Depends(current_user),
     """Read the most recent complete snapshot, also while its replacement is building."""
     settings = await s.get(MixSettings, user.id)
     hour = settings.mix_hour if settings else get_settings().cfg.mixes.default_hour
-    snapshot = await personal_store.latest(s, user.id)
-    groups = []
-    stale_edition = False
-    if snapshot:
-        rows = await personal_rows(s, snapshot.id)
-        stale_edition = any((mix.stats_json or {}).get("personal_edition") != personal_store.EDITION_VERSION
-                            for mix, _ in rows)
-        if stale_edition:
-            rows = []
-        tracks = await mix_tracks(s, [mix.id for mix, _ in rows], user.id)
-        daily_number = 0
-        for mix, series in rows:
-            kind = personal_mixes.kind(series.anchors)
-            group = {"id": series.id, "title": personal_title(mix, series, daily_number + 1), "mix_id": mix.id,
-                     "kind": kind, "tracks": tracks[mix.id], "custom_title": series.custom_title}
-            if kind == "daily":
-                daily_number += 1
-                number = series.anchors.get("series_number", daily_number)
-                group.update(series_number=number, description=mix.title)
-            if kind == "mood":
-                group["mood"] = series.anchors["mood"]
-                count = len(group["tracks"])
-                if count < 30:
-                    group["description"] = f"Подходит треков — {count}" if count else "Пока нет подходящих треков"
-            groups.append(group)
-        order = {"supermix": 0, "daily": 1, "new_releases": 2, "mood": 3}
-        groups.sort(key=lambda g: (order[g["kind"]], g.get("series_number", 0), g.get("mood", "")))
+    edition = await personal_read.current(s, user.id)
+    snapshot = edition.snapshot
+    tracks = await mix_tracks(s, [mix.id for mix, _ in edition.rows], user.id)
+    groups = personal_groups(edition, tracks)
     return {"groups": groups, "basis": snapshot.basis if snapshot else "artists",
             "day": (snapshot.period if snapshot else personal_store.period_at(hour)).isoformat(),
-            "snapshot_id": snapshot.id if snapshot and not stale_edition else None,
-            "building": stale_edition or await personal_store.busy(s, user.id),
+            "snapshot_id": snapshot.id if snapshot and not edition.stale else None,
+            "building": edition.stale or await personal_store.busy(s, user.id),
             "next_refresh_at": personal_store.next_refresh_at(hour)}
 
 
 @router.post("/api/mixes/personal/refresh")
 async def refresh_personal(user: User = Depends(current_user),
                            s: AsyncSession = Depends(get_session, scope="function")):
-    settings = await core.settings_of(s, user.id)
-    queued = await personal_store.request(s, user.id, personal_store.period_at(settings.mix_hour), manual=True)
-    await s.commit()
-    if queued:
-        notify()
+    queued = await rebuild_service.refresh_personal(s, user.id)
     return {"queued": queued}
 
 
 @router.post("/api/mixes/personal/{series_id}/refresh")
 async def refresh_personal_series(series_id: str, user: User = Depends(current_user),
                                   s: AsyncSession = Depends(get_session, scope="function")):
-    snapshot = await personal_store.latest(s, user.id)
-    if snapshot is None or await personal_store.active_series_mix(s, snapshot.id, series_id) is None:
-        raise HTTPException(404, "Микс не найден")
-    queued = await personal_store.request(s, user.id, snapshot.period, manual=True,
-                                         series_id=series_id, snapshot_id=snapshot.id)
-    await s.commit()
-    if queued:
-        notify()
+    try:
+        queued = await rebuild_service.refresh_personal(s, user.id, series_id)
+    except rebuild_service.SeriesMissing as exc:
+        raise HTTPException(404, "Микс не найден") from exc
     return {"queued": queued}
-
-
-class PersonalMixRename(BaseModel):
-    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)] | None
 
 
 @router.patch("/api/mixes/personal/{series_id}")
@@ -231,9 +185,12 @@ async def get_mix(mix_id: int, user: User = Depends(current_user),
 
 async def library_artists(s: AsyncSession, limit: int = 20) -> list[CatalogArtist]:
     """The artists the library has most songs of (everyone's music), as catalog artists."""
+    owns_transaction = not s.in_transaction()
     rows = (await s.execute(select(Track.artist, func.max(Track.deezer_track_id)).where(
         Track.deezer_track_id.is_not(None)).group_by(Track.artist).order_by(func.count(Track.id).desc())
         .limit(limit))).all()
+    if owns_transaction:
+        await s.commit()  # Only release the read transaction opened here.
     assert svc.deezer is not None
 
     async def one(track_id: str) -> CatalogArtist | None:
@@ -251,7 +208,6 @@ async def library_artists(s: AsyncSession, limit: int = 20) -> list[CatalogArtis
 async def onboarding(q: str | None = Query(None, max_length=100), user: User = Depends(current_user),
                      s: AsyncSession = Depends(get_session, scope="function")):
     """«Что вы слушаете?»: artists to pick from — the library's most present ones and the chart, or found by `q`."""
-    st = await core.settings_of(s, user.id)
     suggestions = []
     if svc.deezer is not None:
         try:
@@ -262,6 +218,8 @@ async def onboarding(q: str | None = Query(None, max_length=100), user: User = D
                 suggestions = list({a.ref: a for a in found}.values())  # an artist once, at its first place
         except Exception as e:
             raise HTTPException(502, f"Каталог не ответил: {e}") from e
+    # Defer the initial settings INSERT until provider calls have succeeded.
+    st = await core.settings_of(s, user.id)
     needed = not st.artists_json and not await core.has_history(s, user.id)
     return TasteOnboardingOut(needed=needed, selected=list(st.artists_json or []), suggestions=suggestions)
 

@@ -468,6 +468,9 @@ async def search_provider(
     # Track pages can supply or correct duration, title, version, bitrate and upload date.
     ranked = rank_candidates(q, [c for c in top + ranked[n_enrich:] if uploaded_in_time(c, cutoffs)], cfg,
                              automatic=automatic)
+    if automatic and p.name == "hitmoz":
+        # A search snippet can omit the version. Prefer checked pages, retaining other matches as backups.
+        ranked.sort(key=lambda c: not c.enriched)
     return ranked, timeout_error if timed_out and not ranked else None
 
 

@@ -67,6 +67,9 @@ class Model:
         self.hann = np.hanning(512).astype(np.float32)
         options = ort.SessionOptions()
         options.intra_op_num_threads = options.inter_op_num_threads = 1
+        # This occasional background job shares a long-lived process with the API.
+        # Release the convolution buffers between recordings.
+        options.enable_cpu_mem_arena = False
         self.encoder, *self.heads = [
             ort.InferenceSession(verified((directory / Path(url).name).read_bytes(), digest),
                                  options, providers=["CPUExecutionProvider"])
@@ -91,7 +94,12 @@ class Model:
         if len(frames) != 3:
             return {}
         mel = self.spectrogram(np.concatenate(frames))
-        embeddings, = self.encoder.run(["embeddings"], {"melspectrogram": mel})
+        # Encode independent patches serially to bound peak convolution memory.
+        # Both regression heads still receive all six embeddings in time order.
+        embeddings = np.concatenate([
+            self.encoder.run(["embeddings"], {"melspectrogram": patch[None]})[0]
+            for patch in mel
+        ])
         predictions = [head.run(None, {head.get_inputs()[0].name: embeddings})[0] for head in self.heads]
         return summarize(np.stack(predictions))
 

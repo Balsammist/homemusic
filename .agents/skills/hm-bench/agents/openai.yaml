@@ -1,0 +1,4 @@
+interface:
+  display_name: "Измерения HomeMusic"
+  short_description: "Сравнить задержки и память GTK на одном стенде"
+  default_prompt: "Используй $hm-bench для локальной проверки HomeMusic по плану."

@@ -200,26 +200,37 @@ def sad_recordings(monkeypatch):
 
 
 @pytest.mark.usefixtures("sad_recordings")
-async def test_strict_wave_verifies_new_radio_tracks_in_background(env, monkeypatch):
+@pytest.mark.parametrize("combined", [False, True])
+async def test_strict_wave_verifies_new_radio_tracks_in_background(env, monkeypatch, combined):
     from app.catalog import lyrics_language
     from app.catalog.cache import cache_set
     from app.config import get_settings
 
     c = env["client"]
     await history(env["admin"])
-    fake_sources(monkeypatch, [tr(5000), tr(5001)])
+
+    async def evidence(refs):
+        tags = {"dz:5000": {"melancholy"}, "dz:5001": {"rock"}, "dz:5002": {"rock", "melancholy"}}
+        return {ref: tags.get(ref, set()) for ref in refs}
+
+    if combined:
+        monkeypatch.setattr(wave.genres, "evidence", evidence)
+    fake_sources(monkeypatch, [tr(5000), tr(5001), tr(5002)])
+    target = "dz:5002" if combined else "dz:5000"
     monkeypatch.setattr(get_settings(), "disable_background", False)
     calls = []
 
     async def verify(tracks, user_id, *, local_refs):
         calls.extend(track.ref for track in tracks)
         label = vocal.manual_observation(vocal.VocalLabel(status="vocal", vocal_languages=["ru"]))
-        await cache_set(vocal.lyrics_key("dz:5000"), label.model_dump(), 3600)
+        await cache_set(vocal.lyrics_key(tracks[0].ref), label.model_dump(), 3600)
         return 1
 
     monkeypatch.setattr(lyrics_language, "verify_candidates", verify)
     result = await c.post("/api/wave/start", json={
-        "language_policy": {"mode": "strict", "languages": ["ru"]}, "mood": "sad",
+        "language_policy": {"mode": "strict", "languages": ["ru"]},
+        "mood": "sad",
+        "tuning": {"genres": ["rock"], "strict_genre": True} if combined else None,
     })
     assert result.status_code == 200, result.text
     data = result.json()
@@ -227,8 +238,11 @@ async def test_strict_wave_verifies_new_radio_tracks_in_background(env, monkeypa
     sid = data["session_id"]
     await wave.settle(sid)
     next_ = (await c.post(f"/api/wave/{sid}/next", json={"append": True})).json()
-    assert calls[:2] == ["dz:5000", "dz:5001"]
-    assert [track["vocal_language_ref"] for track in next_["tracks"]] == ["dz:5000"]
+    if combined:
+        assert calls == ["dz:5002"]
+    else:
+        assert calls[:3] == ["dz:5000", "dz:5001", "dz:5002"]
+    assert [track["vocal_language_ref"] for track in next_["tracks"]] == [target]
 
 
 @pytest.mark.parametrize("append", [False, True])
@@ -262,6 +276,9 @@ async def test_strict_wave_exhaustion_preserves_uniqueness_and_recent_history(en
             "played": [event for ref in refs for event in (ev("start", ref), ev("finish", ref, 200))]}
     follow = (await c.post(f"/api/wave/{sid}/next", json=body)).json()
     assert follow["tracks"] == []
+    await wave.settle(sid)
+    settled = (await c.post(f"/api/wave/{sid}/next", json=body)).json()
+    assert settled["deficit"] == "language_candidates_exhausted"
     await wave.reset()
     retry = (await c.post(f"/api/wave/{sid}/next", json=body)).json()
     assert retry["tracks"] == []

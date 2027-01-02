@@ -56,13 +56,17 @@ def test_six_patches_and_reference_mel_frontend():
     assert model.predict([bytes(192000)] * 3) == {}
     assert model.predict([bytes(64000)] * 3) == {}
 
+    patches = []
+
     def encode(outputs, inputs):
         assert outputs == ["embeddings"]
-        assert inputs["melspectrogram"].shape == (6, 187, 96)
-        return [np.zeros((6, 200))]
+        assert inputs["melspectrogram"].shape == (1, 187, 96)
+        patches.append(inputs["melspectrogram"])
+        return [np.full((1, 200), len(patches))]
 
     def regress(_, inputs):
         assert inputs["embedding"].shape == (6, 200)
+        np.testing.assert_array_equal(inputs["embedding"][:, 0], np.arange(1, 7))
         return [np.tile([4., 6.], (6, 1))]
 
     model.encoder = SimpleNamespace(run=encode)

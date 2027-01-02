@@ -19,6 +19,8 @@ class Draft:
     preferred_artists: list[str] = field(default_factory=list)
     required_lead: bool = False
     songs: list[build.Cand] = field(default_factory=list)
+    known_artists: set[str] = field(default_factory=set)
+    daily_stages: dict[str, dict[str, int]] | None = None
 
 
 def refs(candidate: build.Cand) -> set[str]:
@@ -113,8 +115,11 @@ def allocate(drafts: list[Draft], occupied: list[build.Cand], verified: dict[str
     for index, draft in enumerate(drafts):
         if not draft.preferred_artists or anchor_names[index]:
             continue
-        lead = None if draft.required_lead else next(
-            (c for c in draft.pool if c.artist and available(index, c)), None)
+        # Respect the remaining anchors before falling back to the radio ranking.
+        priority = {a: i for i, a in enumerate(draft.preferred_artists)}
+        lead = None if draft.required_lead else min(
+            (c for c in draft.pool if c.artist and available(index, c)),
+            key=lambda c: priority.get(c.artist, len(priority)), default=None)
         if lead is None:
             draft.pool = []
         else:
@@ -146,9 +151,14 @@ def allocate(drafts: list[Draft], occupied: list[build.Cand], verified: dict[str
 
             artist_album_counts = counts[index]
 
-            def value(c, tallies=artist_album_counts, familiar=want_familiar):
+            # Split discovery between new songs by known artists and strangers.
+            want_known = sum(c.artist in draft.known_artists for c in draft.songs) < round(
+                (share + (1 - share) * .4) * (len(draft.songs) + 1))
+
+            def value(c, tallies=artist_album_counts, familiar=want_familiar,
+                      artists=draft.known_artists, known=want_known):
                 repeats = sum(tallies[key] for key in footprints[c.track.ref] if key[0] in {"artist", "album"})
-                return c.familiar == familiar, c.score - 0.3 * repeats
+                return c.familiar == familiar, (c.artist in artists) == known, c.score - 0.3 * repeats
 
             candidate = max((c for c in draft.pool if available(index, c)), key=value, default=None)
             if candidate is not None:
@@ -157,7 +167,27 @@ def allocate(drafts: list[Draft], occupied: list[build.Cand], verified: dict[str
         if not added:
             break
 
-    for draft in drafts:
+    def final_constraint(index, c):
+        footprint = footprints[c.track.ref]
+        if any(key in excluded or owners.get(key, index) != index for key in footprint):
+            return "other_mix"
+        if any(key[0] in {"artist", "artist_ref"} and counts[index][key] >= cap for key in footprint):
+            return "artist_cap"
+        if any(key[0] in {"album", "album_ref"} and counts[index][key] >= 2 for key in footprint):
+            return "album_cap"
+        if any(key[0] not in {"artist", "artist_ref", "album", "album_ref"} and key in chosen[index]
+               for key in footprint):
+            return "same_recording"
+        return None
+
+    for index, draft in enumerate(drafts):
+        if draft.daily_stages is not None:
+            # Classify the final constraints, independent of traversal order.
+            selected = {c.track.ref for c in draft.songs}
+            draft.daily_stages["unselected_familiar"] = dict(Counter(
+                final_constraint(index, c) or "ranking" for c in draft.pool
+                if c.familiar and c.track.ref not in selected
+            ))
         if not draft.songs:
             continue
         first = draft.songs[0]
@@ -166,14 +196,20 @@ def allocate(drafts: list[Draft], occupied: list[build.Cand], verified: dict[str
             ordered.remove(first)
         else:
             first = ordered.pop(0)
+        # Spread the actual supply of familiar songs through the playlist.
+        # Artist/album spacing takes priority over this soft target.
+        familiar_share = sum(c.familiar for c in draft.songs) / len(draft.songs)
         draft.songs = [first]
+        delivered = int(first.familiar)
         while ordered:
+            want_familiar = delivered < round(familiar_share * (len(draft.songs) + 1))
             recent_keys = [footprints[c.track.ref] for c in reversed(draft.songs[-3:])]
 
             def distance(c, recent=recent_keys):
                 groups = {key for key in footprints[c.track.ref] if key[0].startswith(("artist", "album"))}
                 return next((i for i, preceding in enumerate(recent) if groups & preceding), 3)
 
-            pick = max(ordered, key=distance)
+            pick = max(ordered, key=lambda c: (distance(c), c.familiar == want_familiar))
+            delivered += pick.familiar
             ordered.remove(pick)
             draft.songs.append(pick)

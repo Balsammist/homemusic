@@ -8,11 +8,26 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import islice
 
-from sqlalchemy import JSON, Boolean, Column, DateTime, Integer, MetaData, String, Table, delete, func, or_, select
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Column,
+    DateTime,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    delete,
+    func,
+    or_,
+    select,
+    text,
+)
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.catalog.recordings import identities
+from app.db import session_scope
 from app.mixes.rank_eval import FEATURE_SCHEMA, Candidate, Dataset, Offer, Outcome
 from app.mixes.taste_snapshot import utc
 from app.models import PlayEvent, utcnow
@@ -55,6 +70,18 @@ class OfferCandidate:
 
 def _bounded_float(value: float | None, low: float, high: float) -> float | None:
     return value if value is not None and math.isfinite(value) and low <= value <= high else None
+
+
+async def record_snapshot(*, user_id: int, offer_id: str, session_id: str, request_id: str,
+                          policy_version: str, strict_filter: bool, candidates: Iterable[OfferCandidate]) -> bool:
+    """Write the delivered offer in its own transaction after the request's catalog reads."""
+    # Background language evidence can commit during response assembly. Start from a fresh
+    # SQLite snapshot and reserve the write before checking identities and earlier offers.
+    async with session_scope() as session:
+        await session.execute(text("BEGIN IMMEDIATE"))
+        return await remember(session, user_id=user_id, offer_id=offer_id, session_id=session_id,
+                              request_id=request_id, policy_version=policy_version,
+                              strict_filter=strict_filter, candidates=candidates)
 
 
 async def remember(s: AsyncSession, *, user_id: int, offer_id: str, session_id: str, request_id: str,

@@ -52,7 +52,7 @@ def test_early_skip_is_penalty_not_filter_rest_or_familiarity_and_penalties_are_
     assert not build.keep(c, p, get_settings().cfg.mixes)
 
 
-def test_v2_calendar_rest_uses_last_heard_not_last_start_or_skip():
+def test_v2_rest_is_applied_once_and_supports_explicit_calendar_override():
     t = seed_track(1)
     t.liked = t.heard30 = True
     t.last_played, t.last_heard = NOW, NOW - timedelta(days=8)
@@ -60,8 +60,12 @@ def test_v2_calendar_rest_uses_last_heard_not_last_start_or_skip():
     assert [x.ref for x in build.favorites(p)] == [t.ref]
     assert build.keep(cand(1), p, get_settings().cfg.mixes)
     t.last_heard = NOW - timedelta(days=2)
+    assert build.keep(cand(1), p, get_settings().cfg.mixes)
+    assert not build.keep(cand(1), p, get_settings().cfg.mixes, repeat_days=3)
+    p.recent_keys[t.key] = 30
     assert not build.keep(cand(1), p, get_settings().cfg.mixes)
-    assert not build.favorites(p)
+    assert build.keep(cand(1), p, get_settings().cfg.mixes, repeat_days=0)
+    assert build.favorites(p)
     t.last_heard = NOW - timedelta(days=61)
     t.score, t.album_liked, t.liked = -1, True, False
     assert [x.ref for x in build.stash(p)] == [t.ref]
@@ -353,3 +357,113 @@ def test_the_known_track_snapshot_names_what_the_profile_knew():
     assert build.known_of(c, p) == {"key": "dz:1", "s": -3, "positive": 1.5, "negative": 4.5, "artist_score": -5,
                                     "familiar": False}
     assert build.known_of(cand(2, "A2"), p) is None
+
+
+def test_counted_rest_uses_real_listens_across_contexts_and_recording_aliases():
+    from app.mixes.taste_math import calculate_profile
+    from app.mixes.taste_snapshot import TasteEvent, TasteSnapshot
+
+    old = NOW - timedelta(days=10)
+    first = TasteEvent(1, "first", old, "finish", "dz:1", nd_song_id="local",
+                       track_metadata={"artist_credit": "Example", "title": "Song"})
+    later = [TasteEvent(1, f"played{i}", NOW, "finish", "dz:2", context="album") for i in range(29)]
+    ignored = [TasteEvent(1, "begin", NOW, "start", "dz:3"),
+               TasteEvent(1, "brief", NOW, "skip", "dz:3", position_s=29),
+               TasteEvent(1, "late", NOW, "finish", "dz:3", received_at=NOW + timedelta(seconds=1))]
+    cfg = get_settings().cfg.mixes
+    snapshot = TasteSnapshot(1, (first, *later, later[0], *ignored))
+    profile = calculate_profile(snapshot, now=NOW, timezone="UTC", mode="available-at")
+    t = profile.find(ref="dz:1")
+    assert (t.artist, t.title, profile.recent_keys[t.key]) == ("Example", "Song", 1)
+    alias = build.Cand(tr(42, "Example").model_copy(update={"title": "Song"}), {})
+    assert build.keep_reason(alias, profile, cfg) == "recent"
+    assert not build.keep(cand(1), profile, cfg)
+    last = TasteEvent(1, "last", NOW, "skip", "dz:4", position_s=30, context="wave:test")
+    profile = calculate_profile(TasteSnapshot(1, (*snapshot.events, last)), now=NOW, timezone="UTC", mode="available-at")
+    assert build.keep(alias, profile, cfg) and alias.familiar
+    assert build.keep(cand(1), profile, cfg)
+
+
+def test_conflicting_event_names_are_not_assigned_and_catalog_wins():
+    from app.mixes.taste_math import calculate_profile
+    from app.mixes.taste_snapshot import TasteEvent, TasteSnapshot, TrackMetadata
+
+    events = tuple(TasteEvent(1, name, NOW, "finish", "dz:1", track_metadata={"artist_credit": name})
+                   for name in ("Example", "Different"))
+    p = calculate_profile(TasteSnapshot(1, events), now=NOW, timezone="UTC")
+    assert not p.find(ref="dz:1").artist
+    meta = (TrackMetadata("dz:1", artist="Verified"),)
+    p = calculate_profile(TasteSnapshot(1, events[:1], metadata=meta), now=NOW, timezone="UTC")
+    assert p.find(ref="dz:1").artist == "Verified"
+
+
+def test_wave_targets_songs_separately_from_artists():
+    from app.api.schemas import WaveTuning
+
+    p = vp(*(seed_track(i) for i in range(20)))
+    for t in p.tracks.values():
+        t.liked = True
+    p.artist_listens = {artist_key(f"A{i}"): 9 for i in range(40)}
+    pool = [build.Cand(tr(i, f"A{i}"), {}) for i in range(20)]
+    pool += [build.Cand(tr(i+50, f"A{i}"), {}) for i in range(20, 40)]
+    pool += [build.Cand(tr(i+100, f"Visitor{i}"), {}, score=20) for i in range(20)]
+    for c in pool:
+        assert build.keep(c, p, get_settings().cfg.mixes)
+    assert sum(c.familiar for c in pool) == 20
+    for novelty, artists in ((.5, .35), (.15, .1), (.8, .65)):
+        st = wave.State(taste_model="v2", tuning=WaveTuning(novelty=novelty, new_artists=artists))
+        chosen = wave.pick(st, p, "normal", {}, n=20, candidates=pool)
+        assert sum(c.familiar for c in chosen) == round(20 * (1 - novelty))
+        assert sum(c.artist not in p.artist_listens for c in chosen) == round(20 * artists)
+        delivered = []
+        for _ in range(4):
+            batch = wave.pick(st, p, "normal", {}, candidates=[c for c in pool if c not in delivered])
+            delivered.extend(batch)
+            st.played.extend(wave._as_played(c) for c in batch)
+        assert len(delivered) == 20
+        assert sum(c.familiar for c in delivered) == round(20 * (1 - novelty))
+        assert sum(c.artist not in p.artist_listens for c in delivered) == round(20 * artists)
+
+
+def test_neighbors_require_repeated_proximity_and_known_artists():
+    from app.mixes.personal import listening_neighbors
+    from app.mixes.taste_math import calculate_profile
+    from app.mixes.taste_snapshot import TasteEvent, TasteSnapshot
+
+    events = tuple(TasteEvent(1, str(i), NOW - timedelta(minutes=age), "finish", f"dz:{i}",
+                              track_metadata={"artist_credit": name})
+                   for i, (name, age) in enumerate([("Remote", 180), ("Remote", 175), ("Lead", 90),
+                                                    ("Close", 86), ("Lead", 15), ("Close", 12), ("Once", 8)]))
+    p = calculate_profile(TasteSnapshot(1, events), now=NOW, timezone="UTC")
+    assert listening_neighbors(p, {"lead"}, {"remote", "close", "once"}) == {"close"}
+    assert listening_neighbors(p, {"lead"}, {"remote", "once"}) == set()
+
+
+@pytest.mark.parametrize("append", [True, False])
+def test_liked_and_previously_heard_are_spread_across_wave_deliveries(append):
+    from app.api.schemas import WaveTuning
+
+    p = vp(*(seed_track(i) for i in range(40)))
+    for i, t in enumerate(p.tracks.values()):
+        t.liked = i < 20
+        t.heard30 = True
+    p.artist_listens = {artist_key(f"A{i}"): 5 for i in range(50)}
+    pool = [build.Cand(tr(i, f"A{i}"), {}, score=100 if i < 20 else 1) for i in range(60)]
+    for c in pool:
+        assert build.keep(c, p, get_settings().cfg.mixes)
+    st = wave.State(taste_model="v2", tuning=WaveTuning(novelty=.15, new_artists=.1))
+    chosen = []
+    for _ in range(4):
+        batch = wave.pick(st, p, "favorites", {}, candidates=pool,
+                          excluded={c.track.ref for c in chosen}, preceding=tuple(c.artist for c in st.out.values()))
+        chosen.extend(batch)
+        if append:
+            st.out.update({c.track.ref: c for c in batch})
+        else:
+            st.played.extend(wave._as_played(c) for c in batch)
+    assert len(chosen) == 20 and sum(c.familiar for c in chosen) == 17
+    flags = [wave._liked(p, c) for c in chosen]
+    assert 6 <= sum(flags) <= 8
+    assert not any(flags[i] and flags[i+1] for i in range(19))
+    assert all(any(flags[i:i+4]) for i in range(17))
+    assert sum(c.artist not in p.artist_listens for c in chosen) == 2

@@ -20,6 +20,8 @@ pub(super) struct QueuePresentation {
     source: Option<String>,
 }
 
+pub(super) const PANEL_TABS: [&str; 3] = ["now", "queue", "history"];
+
 fn queue_track(item: &glib::WeakRef<gtk::ListItem>) -> Option<Track> {
     let object = item.upgrade()?.item().and_downcast::<glib::BoxedAnyObject>()?;
     match &*object.borrow::<QueueRow>() {
@@ -34,7 +36,40 @@ fn history_track(item: &glib::WeakRef<gtk::ListItem>) -> Option<Track> {
     Some(track)
 }
 
+#[derive(Default)]
+pub(super) struct Prefetch {
+    refs: Vec<String>,
+    busy: bool,
+    retry: Option<Instant>,
+}
+
 impl Ui {
+    // Re-evaluate on the playback tick so edits, wave refills and source pins all
+    // follow the same path. Serialize requests: the Hub replaces its previous list.
+    pub(super) fn prefetch_queue(&self) {
+        let queue = self.queue.borrow();
+        let wrap = self.repeat.get() == 1 && self.wave.borrow().is_none();
+        let refs: Vec<_> = queue.iter().skip(self.index.get() + 1)
+            .chain(queue.iter().take(if wrap { self.index.get() } else { 0 }))
+            .take(if self.repeat.get() == 2 { 0 } else { 2 })
+            .map(|track| self.playback_source(track).0)
+            .filter(|source| !source.starts_with("local-file:"))
+            .collect();
+        let mut state = self.queue_prefetch.lock().unwrap();
+        if state.busy || (state.refs == refs && state.retry.is_none_or(|retry| Instant::now() < retry)) {
+            return;
+        }
+        let api = self.api.clone();
+        let pending = self.queue_prefetch.clone();
+        state.busy = self.net.run(move || {
+            let result = api.post_with_status("/api/listen/prefetch", json!({"refs": refs}), Duration::from_secs(5));
+            let mut state = pending.lock().unwrap();
+            state.busy = false;
+            state.refs = refs;
+            state.retry = result.err().map(|_| Instant::now() + Duration::from_secs(5));
+        });
+    }
+
     pub(super) fn set_queue_source(&self, name: &str) {
         self.clear_queue_collection();
         self.queue_context.set("queue");
@@ -54,29 +89,63 @@ impl Ui {
         self.index.get().saturating_add(visible).min(self.queue.borrow().len())
     }
 
-    pub(super) fn save_playback(&self) {
-        let snapshot = json!({"version":1,"queue":*self.queue.borrow(),
+    pub(super) fn leave_wave(&self) {
+        self.wave_tuning.cancel_launch();
+        if self.personal_wave_active() {
+            let mut saved = self.playback_snapshot();
+            let queue = self.queue.borrow();
+            saved["covers"] = json!([self.current.borrow().as_ref(), queue.get(self.index.get() + 1)]
+                .map(|t| t.map(|track| home_art::preview_urls(std::slice::from_ref(track)))));
+            self.suspended_wave.replace(saved);
+        }
+        self.wave.take();
+        self.set_wave_buffer(&Value::Null);
+        self.consecutive_wave_failures.set(0);
+    }
+
+    fn playback_snapshot(&self) -> Value {
+        json!({"version":1,"queue":*self.queue.borrow(),
             "original":*self.queue_original.borrow(),"index":self.index.get(),"user_queue_end":self.user_queue_end.get(),
             "queue_context":self.queue_context.get(),"wave":*self.wave.borrow(),"source":*self.queue_source.borrow(),"collection":*self.queue_collection.borrow(),
             "position":self.position_to_restore(),
             "wave_buffer_revision":self.wave_buffer_revision.get(),"wave_buffer_request":*self.wave_buffer_request.borrow(),
             "wave_strict_policy":*self.wave_strict_policy.borrow(),"wave_mood":*self.wave_mood.borrow(),
-            "repeat":self.repeat.get(),"shuffled":self.shuffled.get()});
+            "repeat":self.repeat.get(),"shuffled":self.shuffled.get()})
+    }
+
+    pub(super) fn save_playback(&self) {
+        let mut snapshot = self.playback_snapshot();
+        snapshot["suspended_wave"] = self.suspended_wave.borrow().clone();
         self.save_preferences(&[("playback", snapshot)], &[]);
     }
     pub(super) fn restore_playback(self: &Rc<Self>) {
-        let saved = read_pref("playback");
+        let mut saved = read_pref("playback");
+        if saved["version"] != 1 { return; }
+        self.suspended_wave.replace(saved["suspended_wave"].take());
+        self.restore_queue(saved, true);
+    }
+
+    pub(super) fn resume_wave(self: &Rc<Self>) -> bool {
+        let saved = self.suspended_wave.take();
+        if !saved["wave"].is_string() { return false; }
+        self.wave_tuning.cancel_launch();
+        self.consecutive_wave_failures.set(0);
+        self.restore_queue(saved, false)
+    }
+
+    fn restore_queue(self: &Rc<Self>, saved: Value, startup: bool) -> bool {
         if saved["version"] != 1 {
-            return;
+            return false;
         }
         let Ok(queue) = serde_json::from_value::<Vec<Track>>(saved["queue"].clone()) else {
-            return;
+            return false;
         };
         let index = saved["index"].as_u64().unwrap_or(0) as usize;
         if index >= queue.len() {
-            return;
+            return false;
         }
         self.invalidate_continuation();
+        self.clear_queue_collection();
         self.reset_queue_display();
         let queue_len = queue.len();
         *self.queue_original.borrow_mut() = queue.clone();
@@ -94,9 +163,11 @@ impl Ui {
         self.queue_context.set(Self::listening_context(saved["queue_context"].as_str()
             .or(saved["collection"].as_str()).unwrap_or("queue")));
         *self.queue_collection.borrow_mut() = saved["collection"].as_str().map(String::from);
-        self.repeat.set(0);
-        for _ in 0..saved["repeat"].as_u64().unwrap_or(0).min(2) {
-            self.repeat_button.emit_clicked();
+        if startup {
+            self.repeat.set(0);
+            for _ in 0..saved["repeat"].as_u64().unwrap_or(0).min(2) {
+                self.repeat_button.emit_clicked();
+            }
         }
         // The persisted queue is already shuffled. Update the button without
         // invoking a fresh shuffle or moving the restored current occurrence.
@@ -106,9 +177,10 @@ impl Ui {
         if let Ok(original) = serde_json::from_value::<Vec<Track>>(saved["original"].clone()) {
             *self.queue_original.borrow_mut() = original;
         }
-        let position = settings::pref_bool("restore_track_position", true)
+        let position = (!startup || settings::pref_bool("restore_track_position", true))
             .then(|| saved["position"].as_f64().unwrap_or(0.).max(0.));
-        self.open_queue_entry(index, position, true);
+        self.open_queue_entry(index, position, startup);
+        true
     }
 
     pub(super) fn queue_is_visible(&self) -> bool {
@@ -117,8 +189,7 @@ impl Ui {
     pub(super) fn select_panel(self: &Rc<Self>, name: &str) {
         let changed = self.panel_stack.visible_child_name().as_deref() != Some(name);
         if changed {
-            let order = ["now", "queue", "history"];
-            let index_of = |name: &str| order.iter().position(|item| *item == name).unwrap_or(0) as isize;
+            let index_of = |name: &str| PANEL_TABS.iter().position(|item| *item == name).unwrap_or(0) as isize;
             let previous = self.panel_stack.visible_child_name();
             self.panel_stage.transition(
                 motion::Transition::Lateral(index_of(name) - index_of(previous.as_deref().unwrap_or("now"))),
@@ -244,6 +315,10 @@ impl Ui {
         drag.set_propagation_phase(gtk::PropagationPhase::Capture);
         let moving = Rc::new(Cell::new(None::<(usize, usize)>));
         let origin = Rc::new(Cell::new(0.));
+        // Selectable labels claim the press before the parent can see motion.
+        // Own the sequence here and activate the link only on a short release.
+        let link = Rc::new(RefCell::new(None));
+        let pressed = link.clone();
         let state = moving.clone();
         let y_origin = origin.clone();
         let weak = Rc::downgrade(self);
@@ -252,6 +327,9 @@ impl Ui {
                 return;
             };
             state.set(None);
+            pressed.borrow_mut().take();
+            let target = u.queue_panel.pick(x, y, gtk::PickFlags::DEFAULT);
+            let point = gtk::graphene::Point::new(x as f32, y as f32);
             let bounds = u.queue_panel.compute_bounds(&u.window);
             let x = x + bounds.as_ref().map(|b| b.x() as f64).unwrap_or(0.);
             let y = y + bounds.as_ref().map(|b| b.y() as f64).unwrap_or(0.);
@@ -267,6 +345,16 @@ impl Ui {
                 }) {
                     let from = row["index"].as_u64().unwrap_or(0) as usize;
                     if from > u.index.get() || u.current.borrow().is_none() {
+                        if let Some(label) = target.filter(|w| w.has_css_class("queue-link"))
+                            && let Some(at) = u.queue_panel.compute_point(&label, &point)
+                        {
+                            g.set_state(gtk::EventSequenceState::Claimed);
+                            if label.has_css_class("media-link")
+                                && search::click_inside(&label, at.x() as f64, at.y() as f64)
+                            {
+                                pressed.replace(Some((label.downgrade(), at)));
+                            }
+                        }
                         y_origin.set(y);
                         state.set(Some((from, from)));
                         return;
@@ -277,7 +365,11 @@ impl Ui {
         });
         let state = moving.clone();
         let weak = Rc::downgrade(self);
-        drag.connect_drag_update(move |gesture, _, dy| {
+        let active = link.clone();
+        drag.connect_drag_update(move |gesture, dx, dy| {
+            if dx.abs() >= 5. || dy.abs() >= 5. {
+                active.borrow_mut().take();
+            }
             let (Some(u), Some((from, _))) = (weak.upgrade(), state.get()) else {
                 return;
             };
@@ -308,12 +400,24 @@ impl Ui {
         });
         let cancel_state=moving.clone();
         let weak = Rc::downgrade(self);
-        drag.connect_drag_end(move |_, _, dy| {
+        drag.connect_drag_end(move |_, dx, dy| {
             if let Some(u) = weak.upgrade() {
                 mark_insertion(&u.queue_panel.clone().upcast(), None, 0);
                 if let Some((from, to)) = moving.take() {
                     if dy.abs() >= 5. {
                         u.reorder_queue(from, to);
+                    } else if dx.abs() < 5.
+                        && let Some((weak, at)) = link.borrow_mut().take()
+                        && let Some(label) = weak.upgrade()
+                        && search::click_inside(&label, at.x() as f64 + dx, at.y() as f64 + dy)
+                        && let Some(track) = { u.queue.borrow().get(from).cloned() }
+                    {
+                        u.capture_navigation_source(&label);
+                        if label.widget_name() == "queue-track-artist" {
+                            u.open_artist(&track);
+                        } else {
+                            u.open_album_from(&track, false);
+                        }
                     }
                 }
             }
@@ -493,10 +597,12 @@ impl Ui {
             texts.set_valign(gtk::Align::Center);
             let title = label("", "track-title");
             title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            title.add_css_class("queue-link");
             title.set_widget_name("queue-track-title");
             let weak = item.downgrade();
             u.link_track_title(&title, move || queue_track(&weak));
             let artist = label("", "small muted");
+            artist.add_css_class("queue-link");
             artist.set_widget_name("queue-track-artist");
             artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
             let weak = item.downgrade();
@@ -802,8 +908,9 @@ impl Ui {
             button.connect_clicked(move |_| {
                 if let (Some(ui), Some(track)) = (owner.upgrade(), history_track(&binding)) {
                     ui.invalidate_continuation();
+                    ui.leave_wave();
+                    ui.set_queue_source("История");
                     ui.user_queue_end.set(0);
-                    ui.wave.take();
                     ui.queue_original.replace(vec![track.clone()]);
                     ui.queue.replace(vec![track]);
                     ui.play_index(0);

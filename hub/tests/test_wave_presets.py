@@ -5,7 +5,8 @@ import pytest
 from app.mixes import wave
 from tests.support import app_client
 from tests.test_mixes import add_user
-from tests.test_wave import env, fake_sources, tr  # noqa: F401
+from tests.test_wave import env as env
+from tests.test_wave import fake_sources, tr
 
 
 async def test_presets_are_account_owned_and_updates_compare_revision(env):
@@ -32,6 +33,31 @@ async def test_presets_are_account_owned_and_updates_compare_revision(env):
     assert (await client.delete(f"{target}?revision=1")).status_code == 409
     assert (await client.delete(f"{target}?revision=2")).status_code == 204
     assert (await client.delete(f"{path}/russian?revision=1")).status_code == 403
+
+
+async def test_custom_preset_releases_connection_before_provider_lookup(env, monkeypatch):
+    from app.db import engine
+
+    client = env["client"]
+    created = await client.post("/api/wave/presets", json={"name": "Утро", "options": {"seed": {"ref": "dz:100"}}})
+    assert created.status_code == 201
+    request = {"preset_id": created.json()["id"], "preset_revision": 1}
+    fake_sources(monkeypatch, [tr(i) for i in range(5000, 5020)])
+    pool = engine().sync_engine.pool
+    before = pool.checkedout()
+    observed = []
+    start = wave.start
+
+    async def checked_start(*args, **kwargs):
+        observed.append(pool.checkedout())
+        return await start(*args, **kwargs)
+
+    monkeypatch.setattr(wave, "start", checked_start)
+    stale = await client.post("/api/wave/start", json={**request, "preset_revision": 2})
+    assert stale.status_code == 409 and stale.json()["detail"] == "wave_preset_changed"
+    result = await client.post("/api/wave/start", json=request)
+    assert result.status_code == 200 and result.json()["preset_revision"] == 1
+    assert observed == [before] == [0]
 
 
 async def test_wave_pins_preset_and_buffer_retries_do_not_advance_twice(env, monkeypatch):
@@ -161,3 +187,28 @@ async def test_strict_wave_starts_without_waiting_for_remote_sources(env, monkey
                 assert index >= 2 and track["vocal_language_ref"] == track["wave_playback_ref"]
     finally:
         remote.set()
+
+
+async def test_update_and_delete_cannot_both_use_the_same_revision(env):
+    client = env["client"]
+    path = "/api/wave/presets"
+    body = {"name": "First", "options": {}}
+    created = await client.post(path, json=body)
+    assert created.status_code == 201
+    preset_id = created.json()["id"]
+    target = f"{path}/{preset_id}?revision=1"
+
+    edit, removal = await asyncio.gather(
+        client.put(target, json={**body, "name": "Second"}),
+        client.delete(target),
+    )
+
+    saved = [row for row in (await client.get(path)).json() if row["id"] == preset_id]
+    if edit.status_code == 200:
+        assert removal.status_code == 409 and removal.json() == {"detail": "wave_preset_changed"}
+        assert saved == [edit.json()]
+        assert saved[0]["revision"] == 2 and saved[0]["name"] == "Second"
+    else:
+        assert removal.status_code == 204
+        assert edit.status_code == 404 and edit.json() == {"detail": "wave_preset_not_found"}
+        assert not saved

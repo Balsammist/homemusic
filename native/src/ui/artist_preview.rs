@@ -15,47 +15,53 @@ pub(super) struct ArtistCard {
 
 impl ArtistCard {
     pub(super) fn new() -> Self {
-        let button = gtk::Button::new();
-        button.add_css_class("now-artist-about");
-        button.set_halign(gtk::Align::Start);
-        button.set_valign(gtk::Align::Start);
-        button.set_margin_start(16);
-        button.set_margin_top(12);
-        button.set_widget_name("now-artist-about");
-        button.set_cursor_from_name(Some("pointer"));
+        // The name and the card are siblings so activating either one cannot
+        // also trigger the other action through event propagation.
         let body = gtk::Overlay::new();
         body.set_overflow(gtk::Overflow::Hidden);
         body.add_css_class("now-artist-card");
         body.set_widget_name("now-artist-card");
-        let open = gtk::Button::new();
-        open.add_css_class("now-artist-open");
-        open.set_widget_name("now-artist-open");
-        open.set_cursor_from_name(Some("pointer"));
-        let artwork = gtk::Overlay::new();
-        open.set_child(Some(&artwork));
-        body.set_child(Some(&open));
+        body.set_vexpand(true);
+        let button = gtk::Button::new();
+        button.add_css_class("now-artist-about");
+        button.set_widget_name("now-artist-about");
+        button.set_focus_on_click(false);
+        button.set_cursor_from_name(Some("pointer"));
+        button.set_tooltip_text(Some("Об исполнителе"));
+        body.set_child(Some(&button));
+
         let picture = gtk::Picture::new();
         picture.set_widget_name("now-artist-picture");
         picture.set_content_fit(gtk::ContentFit::Cover);
         picture.set_can_shrink(true);
-        picture.set_size_request(176, 176);
         picture.set_can_target(false);
-        artwork.set_child(Some(&picture));
-        let copy = vbox(5);
+        let artwork = gtk::Overlay::new();
+        artwork.set_overflow(gtk::Overflow::Hidden);
+        button.set_child(Some(&artwork));
+        // Portrait dimensions must not affect the layout as the image arrives.
+        artwork.add_overlay(&picture);
+        let copy = vbox(3);
         copy.add_css_class("now-artist-card-text");
-        copy.set_valign(gtk::Align::Fill);
-        let title = hbox(8);
-        title.append(&symbol("avatar-default-symbolic"));
-        title.append(&label("Об исполнителе", "now-artist-about-title"));
-        button.set_child(Some(&title));
+        copy.set_can_target(false);
         let spacer = vbox(0);
-        spacer.set_height_request(24);
+        spacer.set_height_request(38);
         spacer.set_vexpand(true);
         copy.append(&spacer);
+        let open = gtk::Button::new();
+        open.add_css_class("now-artist-open");
+        open.set_widget_name("now-artist-open");
+        open.set_focus_on_click(false);
+        open.set_cursor_from_name(Some("pointer"));
+        open.set_halign(gtk::Align::Start);
+        open.set_valign(gtk::Align::Start);
+        open.set_margin_start(10);
+        open.set_margin_end(10);
+        open.set_margin_top(8);
         let name_label = label("", "now-artist-name");
         name_label.set_widget_name("now-artist-name");
         name_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        copy.append(&name_label);
+        name_label.set_single_line_mode(true);
+        open.set_child(Some(&name_label));
         let statistics = label("", "");
         statistics.set_visible(false);
         statistics.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -68,9 +74,12 @@ impl ArtistCard {
         description.set_ellipsize(gtk::pango::EllipsizeMode::End);
         description.set_visible(false);
         copy.append(&description);
+        let base = vbox(0);
+        base.set_height_request(124);
+        artwork.set_child(Some(&base));
         artwork.add_overlay(&copy);
         artwork.set_measure_overlay(&copy, true);
-        body.add_overlay(&button);
+        body.add_overlay(&open);
         body.set_visible(false);
         Self {
             widget: body,
@@ -95,6 +104,9 @@ impl ArtistCard {
             self.generation.set(self.generation.get() + 1);
             self.requested.set(false);
             self.name_label.set_text(&track.artist);
+            self.button.update_property(&[gtk::accessible::Property::Label(
+                &format!("Об исполнителе · {}", track.artist),
+            )]);
             self.open.update_property(&[gtk::accessible::Property::Label(
                 &format!("Страница исполнителя · {}", track.artist),
             )]);

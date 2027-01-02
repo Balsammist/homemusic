@@ -40,6 +40,7 @@ mod viewer;
 use crate::{
     api::{self, Api, Track},
     audio::Player,
+    navigation::{self, Display as CollectionDisplay, Generation, Navigation, PageAction, Revision, Stage},
     theme,
 };
 use gtk::{gdk, gio, glib, prelude::*};
@@ -91,14 +92,6 @@ enum Item {
         cover: String,
     },
 }
-#[derive(Default)]
-struct CollectionCache {
-    value: Option<Arc<Value>>,
-    received: Option<Instant>,
-    fetching: bool,
-    revision: u64,
-}
-
 #[derive(PartialEq)]
 struct HomeShelves {
     recent: Vec<Value>,
@@ -107,23 +100,27 @@ struct HomeShelves {
     show_mixes: bool,
 }
 
+const NAVIGATION_WORKERS: usize = 2;
+
 enum Event {
+    TestNavigationFence(async_channel::Sender<()>),
     Login(Result<(), String>),
     Stars(Result<Value, String>),
     Favorite(String, bool, Result<Value, String>),
-    Page(u64, String, Result<Value, String>),
-    CollectionCache(&'static str, u64, Result<Value, String>),
-    EnrichedPage(u64, String, Value, Value),
-    ArtistAlbumCounts(u64, HashMap<String, u64>),
+    Page(Generation, String, Result<Value, String>),
+    CollectionCache(&'static str, Revision, Result<Value, String>),
+    EnrichedPage(Generation, String, Value, Value),
+    ArtistAlbumCounts(Generation, HashMap<String, u64>),
     Resolved(u64, Result<Value, String>),
     NowLyrics(u64, Option<lyric_sources::Match>),
+    DownloadWarning(String),
     CurrentDownload(String, Option<Value>),
     Notice(Result<Value, String>, String),
     Cover(String, Result<gdk::Texture, String>),
     Collection(u64, u64, collection_playback::Collection, Result<Value, String>),
-    AlbumMetadata(u64, Option<String>, Result<Value, String>),
+    AlbumMetadata(Generation, Option<String>, Result<Value, String>),
     NowMetadata(u64, Option<Track>),
-    ArtistMetadata(u64, Result<String, String>),
+    ArtistMetadata(Generation, Result<String, String>),
     Import(Result<Value, String>),
     Sidebar(Result<Value, String>),
     PersonalMixes(Result<Value, String>),
@@ -133,8 +130,8 @@ enum Event {
     HomeMix(u64, Value),
     TasteSuggestions(u64, String, Result<Value, String>),
     TasteSaved(Result<Value, String>),
-    WaveNeedsArtists(u64),
-    More(u64, Result<Value, String>),
+    WaveNeedsArtists(Generation),
+    More(Generation, Result<Value, String>),
 }
 struct Ui {
     window: gtk::ApplicationWindow,
@@ -142,19 +139,14 @@ struct Ui {
     home_button: gtk::Button,
     artwork_layer: motion::ArtworkLayer,
     navigation_origin: RefCell<Option<motion::Origin>>,
-    pending_origin: RefCell<Option<(u64, motion::Origin)>>,
+    pending_origin: RefCell<Option<(Generation, motion::Origin)>>,
     history_origins: RefCell<VecDeque<(String, String, motion::Origin)>>,
     panel_stage: motion::Stage,
-    page_loading: Cell<bool>,
-    delayed_page: Cell<Option<u64>>,
-    dismissed_page: Cell<Option<u64>>,
     api: Api,
     net: Network,
     navigation: Network,
-    navigation_request: Arc<AtomicU64>,
     enrichment: Network,
     collection_writer: Network,
-    collection_cache: RefCell<HashMap<&'static str, CollectionCache>>,
     home_recent: RefCell<Vec<Value>>,
     home_wave: std::cell::OnceCell<home_art::Wave>,
     images: Network,
@@ -167,7 +159,6 @@ struct Ui {
     list_filter: gtk::SearchEntry,
     collection_view: gtk::DropDown,
     list_adjustment: gtk::Adjustment,
-    list_anchors: RefCell<HashMap<String, f64>>,
     restoring_list: Cell<bool>,
     list_update_ms: Cell<f64>,
     personal_refresh_due: Cell<Option<u64>>,
@@ -197,6 +188,7 @@ struct Ui {
     more_offset: Cell<Option<u64>>,
     subtitle: gtk::Label,
     status: gtk::Label,
+    status_expires: Cell<bool>,
     status_timeout: Rc<RefCell<Option<glib::SourceId>>>,
     status_loader: gtk::DrawingArea,
     status_level: Cell<u32>,
@@ -218,11 +210,10 @@ struct Ui {
     wave_deadline: Cell<Instant>,
     wave_hint: RefCell<String>,
     wave_relax_language: gtk::Button,
-    request: Cell<u64>,
     resolve: Cell<u64>,
     preview_transport_revision: Cell<u64>,
     source_upgrade: RefCell<Option<(u64, String)>>,
-    page: RefCell<String>,
+    page: Navigation<Value>,
     cache: RefCell<VecDeque<(String, Value)>>,
     stars: RefCell<HashSet<String>>,
     stars_loaded: Cell<bool>,
@@ -233,6 +224,7 @@ struct Ui {
     personal_refresh: gtk::Button,
     player: Player,
     queue: RefCell<Vec<Track>>,
+    queue_prefetch: Arc<Mutex<queue::Prefetch>>,
     index: Cell<usize>,
     user_queue_end: Cell<usize>,
     restore_position: Cell<Option<f64>>,
@@ -240,10 +232,10 @@ struct Ui {
     refill_after: Cell<Instant>,
     wave_waiting: Cell<bool>,
     consecutive_wave_failures: Cell<u8>,
-    wave_start_request: Cell<Option<u64>>,
+    wave_start_request: Cell<Option<Generation>>,
     current: RefCell<Option<Track>>,
     metadata_warm: RefCell<metadata_disk::QueueWarm>,
-    rendered_metadata_page: Cell<u64>,
+    suspended_wave: RefCell<Value>,
     wave: RefCell<Option<String>>,
     playing: Cell<bool>,
     started: Cell<bool>,
@@ -272,6 +264,7 @@ struct Ui {
     source_download_started: Cell<Option<Instant>>,
     source_selection: RefCell<Value>,
     personal_sidebar: gtk::Box,
+    daily_playlist: RefCell<Option<(String, String)>>,
     mix_pictures: Vec<gtk::Picture>,
     album_artist: RefCell<Option<Track>>,
     now_picture: gtk::Picture,
@@ -365,6 +358,7 @@ struct Ui {
 pub fn build(app: &gtk::Application, present: bool) {
     if let Some(window) = app.active_window().or_else(|| app.windows().into_iter().next()) {
         if present {
+            window.unminimize();
             window.present();
         }
         return;
@@ -529,15 +523,6 @@ pub fn build(app: &gtk::Application, present: bool) {
     panel_button.set_widget_name("right-panel-toggle");
     right_controls.append(&panel_button);
     right_controls.append(&preferences);
-    let minimize = icon_button("window-minimize-symbolic", "Свернуть", "flat");
-    minimize.set_widget_name("window-minimize");
-    right_controls.append(&minimize);
-    tray::install(app, &window, &minimize);
-    let close = icon_button("window-close-symbolic", "Закрыть", "flat");
-    close.add_css_class("custom-window-close");
-    right_controls.append(&close);
-    let w = window.clone();
-    close.connect_clicked(move |_| w.close());
 
     let page_header = hbox(24);
     page_header.add_css_class("page-header");
@@ -932,7 +917,13 @@ pub fn build(app: &gtk::Application, present: bool) {
     now_album.set_valign(gtk::Align::Center);
     now_byline.append(&now_album);
     let now_lyrics = lyric_display::NowLyrics::new();
-    details_panel.append(now_lyrics.widget());
+    // Keep the top of the lyric preview and the bottom of the artist card
+    // fixed. The expandable card gives up room as the preview wraps.
+    let now_extra = vbox(14);
+    now_extra.set_valign(gtk::Align::Start);
+    now_extra.set_vexpand(false);
+    now_extra.append(now_lyrics.widget());
+    details_panel.append(&now_extra);
     let source_label = label("", "now-source");
     source_label.set_widget_name("now-source-caption");
     source_label.set_single_line_mode(true);
@@ -975,8 +966,14 @@ pub fn build(app: &gtk::Application, present: bool) {
     now_actions.add_css_class("now-actions");
     now_actions.append(&source_button);
     now_actions.append(&about_track);
-    details_panel.append(&now_actions);
-    details_panel.append(&now_artist_card.widget);
+    now_extra.append(&now_actions);
+    now_extra.append(&now_artist_card.widget);
+    let extra = now_extra.downgrade();
+    now_artist_card.widget.connect_visible_notify(move |card| {
+        if let Some(extra) = extra.upgrade() {
+            extra.set_height_request(if card.is_visible() { 348 } else { -1 });
+        }
+    });
     let panel_space = vbox(0);
     panel_space.set_vexpand(false);
     details_panel.append(&panel_space);
@@ -1153,16 +1150,11 @@ pub fn build(app: &gtk::Application, present: bool) {
         pending_origin: RefCell::new(None),
         history_origins: RefCell::new(VecDeque::new()),
         panel_stage,
-        page_loading: Cell::new(false),
-        delayed_page: Cell::new(None),
-        dismissed_page: Cell::new(None),
         api: Api::new(),
         net: Network::new(2),
-        navigation: Network::new(2),
-        navigation_request: Arc::new(AtomicU64::new(0)),
+        navigation: Network::new(NAVIGATION_WORKERS),
         enrichment: Network::with_capacity(1, 8),
         collection_writer: Network::with_capacity(1, 8),
-        collection_cache: RefCell::new(HashMap::new()),
         home_recent: RefCell::new(read_pref("home_played_collections").as_array()
             .into_iter().flatten().filter(|item| item["path"].is_string() && item["title"].is_string())
             .take(4).cloned().collect()),
@@ -1177,7 +1169,6 @@ pub fn build(app: &gtk::Application, present: bool) {
         list_filter: list_filter.clone(),
         collection_view: collection_view.clone(),
         list_adjustment: scroll.vadjustment(),
-        list_anchors: RefCell::new(HashMap::new()),
         restoring_list: Cell::new(false),
         list_update_ms: Cell::new(0.),
         personal_refresh_due: Cell::new(None),
@@ -1206,6 +1197,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         more_offset: Cell::new(None),
         subtitle,
         status,
+        status_expires: Cell::new(false),
         status_timeout: Rc::new(RefCell::new(None)),
         status_loader,
         status_level: Cell::new(2),
@@ -1227,11 +1219,10 @@ pub fn build(app: &gtk::Application, present: bool) {
         wave_deadline: Cell::new(Instant::now()),
         wave_hint: RefCell::new(String::new()),
         wave_relax_language,
-        request: Cell::new(0),
         resolve: Cell::new(0),
         preview_transport_revision: Cell::new(0),
         source_upgrade: RefCell::new(None),
-        page: RefCell::new(String::new()),
+        page: Navigation::default(),
         cache: RefCell::new(VecDeque::new()),
         stars: RefCell::new(HashSet::new()),
         stars_loaded: Cell::new(false),
@@ -1242,6 +1233,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         personal_refresh: personal_refresh.clone(),
         player,
         queue: RefCell::new(vec![]),
+        queue_prefetch: Default::default(),
         index: Cell::new(0),
         user_queue_end: Cell::new(0),
         restore_position: Cell::new(None),
@@ -1252,7 +1244,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         wave_start_request: Cell::new(None),
         current: RefCell::new(None),
         metadata_warm: RefCell::default(),
-        rendered_metadata_page: Cell::new(0),
+        suspended_wave: RefCell::new(Value::Null),
         wave: RefCell::new(None),
         playing: Cell::new(false),
         started: Cell::new(false),
@@ -1281,6 +1273,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         source_download_started: Cell::new(None),
         source_selection: RefCell::default(),
         personal_sidebar: vbox(2),
+        daily_playlist: RefCell::default(),
         mix_pictures: (0..4)
             .map(|_| {
                 let p = gtk::Picture::new();
@@ -1389,6 +1382,14 @@ pub fn build(app: &gtk::Application, present: bool) {
     cover_viewer::install(&ui);
     layout::install(&ui, &sidebar_handle, &sidebar_drag, true);
     layout::install(&ui, &right_handle, &right_drag, false);
+    {
+        let weak = Rc::downgrade(&ui);
+        ui.now_picture.connect_scale_factor_notify(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.refresh_player_cover();
+            }
+        });
+    }
     {
         let u = ui.clone();
         ui.more_button.connect_clicked(move |_| u.load_more());
@@ -1505,7 +1506,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     {
         let u = ui.clone();
         playlist_manage.connect_clicked(move |b| {
-            let path = u.page.borrow().clone();
+            let path = u.page.route().clone();
             if path.starts_with("/api/playlists/") {
                 u.playlist_menu(path, u.title.text().to_string(), b.upcast_ref());
             }
@@ -1552,7 +1553,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         filter.connect_selected_notify(move |_| {
             u.search_kind.set_visible(u.search_scope.selected() == 0);
             let query = u.search.text().trim().to_string();
-            if !query.is_empty() && u.page.borrow().starts_with("search") {
+            if !query.is_empty() && u.page.route().starts_with("search") {
                 u.navigate(&format!("search:{query}"), true);
             }
         });
@@ -1563,7 +1564,7 @@ pub fn build(app: &gtk::Application, present: bool) {
             if u.restoring_list.get() {
                 return;
             }
-            if let Some(key) = Ui::list_sort_section(&u.page.borrow()) {
+            if let Some(key) = Ui::list_sort_section(&u.page.route()) {
                 let mut sorts = read_pref("list_sorts");
                 if !sorts.is_object() {
                     sorts = json!({});
@@ -1592,7 +1593,7 @@ pub fn build(app: &gtk::Application, present: bool) {
             if u.restoring_list.get() || control.selected() > 1 {
                 return;
             }
-            let page = u.page.borrow().clone();
+            let page = u.page.route().clone();
             if Ui::is_collection(&page) {
                 let mut views = read_pref("list_views");
                 if !views.is_object() {
@@ -1626,7 +1627,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         let u = Rc::downgrade(&ui);
         album_download.connect_clicked(move |_| {
             let Some(u) = u.upgrade() else { return };
-            let route = u.page.borrow().clone();
+            let route = u.page.route().clone();
             if Ui::is_album(&route) {
                 let name = u.title.text();
                 let tracks = u.source_items.borrow().iter().filter_map(|item| match item {
@@ -1645,7 +1646,7 @@ pub fn build(app: &gtk::Application, present: bool) {
         let weak = Rc::downgrade(&ui);
         downloads_jobs.connect_clicked(move |source| {
             if let Some(u) = weak.upgrade() {
-                let route = if u.page.borrow().as_str() == "downloads" { "download_jobs" } else { "downloads" };
+                let route = if u.page.route().as_str() == "downloads" { "download_jobs" } else { "downloads" };
                 u.navigate_from_widget(route, source);
             }
         });
@@ -1653,7 +1654,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     {
         let u = ui.clone();
         preferences.connect_clicked(move |source| {
-            if u.page.borrow().as_str() == "settings" {
+            if u.page.route().as_str() == "settings" {
                 if u.history_index.get() == 0 {
                     u.navigate("home", false);
                 } else {
@@ -1728,7 +1729,7 @@ pub fn build(app: &gtk::Application, present: bool) {
     {
         let u = ui.clone();
         refresh.connect_clicked(move |_| {
-            let key = u.page.borrow().clone();
+            let key = u.page.route().clone();
             u.navigate(&key, true);
         });
     }
@@ -1778,12 +1779,12 @@ pub fn build(app: &gtk::Application, present: bool) {
     {
         let u = ui.clone();
         mix_button.connect_clicked(move |_| {
-            let route = u.page.borrow().clone();
+            let route = u.page.route().clone();
             if u.toggle_collection(&route) { return; }
             let first = u.items.borrow().iter().position(|i| matches!(i, Item::Track(_)));
             if let Some(first) = first {
                 u.activate_collection(first);
-            } else if u.page.borrow().as_str() == "wave" {
+            } else if u.page.route().as_str() == "wave" {
                 u.start_wave();
             }
         });
@@ -1815,10 +1816,10 @@ pub fn build(app: &gtk::Application, present: bool) {
             }
             if !q.is_empty() {
                 u.invalidate_continuation();
+                u.leave_wave();
                 u.set_page_queue_source(&q, true);
                 u.user_queue_end.set(0);
                 *u.queue_original.borrow_mut() = q.clone();
-                *u.wave.borrow_mut() = None;
                 *u.queue.borrow_mut() = q;
                 u.play_index(0);
                 u.bind_recent_start();
@@ -1911,7 +1912,7 @@ pub fn build(app: &gtk::Application, present: bool) {
             let album = u.album_info.borrow().clone();
             if let Some((title, artist)) = album {
                 details::show_album(&u.window, u.api.clone(), title, artist);
-            } else if u.page.borrow().contains("/artist") {
+            } else if u.page.route().contains("/artist") {
                 details::show_artist(&u.window, u.api.clone(), u.title.text().to_string());
             }
         });
@@ -1941,17 +1942,11 @@ pub fn build(app: &gtk::Application, present: bool) {
         });
         ui.window.add_controller(mouse);
     }
+    tray::install(app, &ui, &previous, &next, present);
     {
         let u = ui.clone();
         ui.window.connect_close_request(move |_| {
-            if !u.test {
-                let volume = u.player.number("volume");
-                u.save_preferences(&[("volume_curve_v2", json!(volume)), ("volume", json!((volume / 100.).powi(2) * 100.))], &[]);
-            }
-            u.save_playback();
-            u.save_startup_page();
-            u.report("interrupted");
-            u.player.command(&["stop"]);
+            u.finish_playback();
             glib::Propagation::Proceed
         });
     }
@@ -1960,6 +1955,26 @@ pub fn build(app: &gtk::Application, present: bool) {
         glib::spawn_future_local(async move {
             while let Ok(event) = rx.recv().await {
                 u.handle(event);
+            }
+        });
+    }
+    {
+        let weak = Rc::downgrade(&ui);
+        search::bind_link(&ui.status, move || {
+            if let Some(u) = weak.upgrade() {
+                u.navigate("download_jobs", true);
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.window.connect_map(move |_| {
+            if let Some(u) = weak.upgrade() {
+                u.schedule_notice_expiry();
+            }
+        });
+        let pending = ui.status_timeout.clone();
+        ui.window.connect_unmap(move |_| {
+            if let Some(timeout) = pending.borrow_mut().take() {
+                timeout.remove();
             }
         });
     }
@@ -1975,6 +1990,33 @@ pub fn build(app: &gtk::Application, present: bool) {
 }
 
 impl Ui {
+    fn finish_playback(&self) {
+        self.page.close();
+        if !self.test {
+            let volume = self.player.number("volume");
+            self.save_preferences(&[("volume_curve_v2", json!(volume)), ("volume", json!((volume / 100.).powi(2) * 100.))], &[]);
+        }
+        self.save_playback();
+        self.save_startup_page();
+        self.report("interrupted");
+        self.player.command(&["stop"]);
+    }
+
+    fn quit(&self) {
+        // GtkWindow.close() has no effect before the first realization.
+        self.finish_playback();
+        if let Some(app) = self.window.application() {
+            app.quit();
+        }
+    }
+
+    fn download_notice(&self, text: &str, error: bool) {
+        self.notice(text, error);
+        self.status.set_can_target(true);
+        search::set_link_enabled(&self.status, true);
+        self.status.set_tooltip_text(Some("Открыть задачи загрузки"));
+    }
+
     fn notice(&self, text: &str, error: bool) {
         self.set_notice(text, error, true);
     }
@@ -1983,6 +2025,9 @@ impl Ui {
         if let Some(timeout) = self.status_timeout.borrow_mut().take() {
             timeout.remove();
         }
+        self.status.set_can_target(false);
+        search::set_link_enabled(&self.status, false);
+        self.status.set_tooltip_text(None);
         self.status.set_text(text);
         if error {
             self.status.add_css_class("error");
@@ -1990,7 +2035,14 @@ impl Ui {
             self.status.remove_css_class("error");
         }
         self.update_status_visibility();
-        if expires && !text.is_empty() {
+        self.status_expires.set(expires && !text.is_empty());
+        self.schedule_notice_expiry();
+    }
+
+    fn schedule_notice_expiry(&self) {
+        if self.window.is_mapped() && self.status_expires.get()
+            && !self.status.text().is_empty() && self.status_timeout.borrow().is_none()
+        {
             let status = self.status.downgrade();
             let pending = Rc::downgrade(&self.status_timeout);
             let timeout = glib::timeout_add_local_once(Duration::from_secs(5), move || {
@@ -2015,19 +2067,13 @@ impl Ui {
         self.status.set_visible(visible && !self.status.text().is_empty());
     }
 
-    fn set_page_loading(&self, loading: bool) -> bool {
+    fn set_page_loading(&self, loading: bool) {
         self.status_loader.set_visible(loading);
-        self.page_loading.replace(loading)
+        self.page.set_loading(loading);
     }
     fn load_collection(self: &Rc<Self>, route: &'static str, refresh: bool) {
-        let revision = {
-            let mut cache = self.collection_cache.borrow_mut();
-            let entry = cache.entry(route).or_default();
-            if entry.fetching || (!refresh && entry.received.is_some_and(|time| time.elapsed() < Duration::from_secs(12))) {
-                return;
-            }
-            entry.fetching = true;
-            entry.revision
+        let Some(revision) = self.page.fetch(route, refresh, Instant::now()) else {
+            return;
         };
         let api = self.api.clone();
         let tx = self.tx.clone();
@@ -2036,34 +2082,31 @@ impl Ui {
             let result = api.get_with_timeout(path, Duration::from_secs(40))
                 .map(|value| collection_disk::snapshot(route, value));
             let _ = tx.send_blocking(Event::CollectionCache(route, revision, result));
-        }) {
-            self.collection_cache.borrow_mut().entry(route).or_default().fetching = false;
-            if self.page.borrow().as_str() == route {
-                self.set_page_loading(false);
-                self.render_items();
-                self.notice("Список занят. Повторите попытку.", true);
-            }
+        }) && self.page.on_collection(route, revision, None, Instant::now())
+            .is_some_and(|action| action.display != CollectionDisplay::Skip)
+        {
+            self.set_page_loading(false);
+            self.render_items();
+            self.notice("Список занят. Повторите попытку.", true);
         }
     }
 
     fn restore_collections(&self) {
-        let mut cache = self.collection_cache.borrow_mut();
         for route in ["likes", "downloads"] {
             if let Some(value) = collection_disk::path(&self.api, route).and_then(|path| collection_disk::load(&path)) {
-                cache.entry(route).or_default().value = Some(Arc::new(value));
+                self.page.restore(route, value);
             }
         }
     }
 
     fn open_cached_collection(self: &Rc<Self>, route: &'static str, refresh: bool) {
-        let cached = self.collection_cache.borrow().get(route).and_then(|entry| entry.value.clone());
+        let cached = self.page.cached(route);
         if let Some(value) = cached {
-            let generation = self.request.get();
+            let generation = self.page.generation();
             let ui = Rc::downgrade(self);
             self.navigation_stage.after_paint(move || {
                 if let Some(ui) = ui.upgrade()
-                    && ui.request.get() == generation
-                    && ui.page_loading.get()
+                    && ui.page.awaiting(generation)
                 {
                     ui.handle(Event::Page(generation, route.to_owned(), Ok((*value).clone())));
                 }
@@ -2076,12 +2119,7 @@ impl Ui {
     }
 
     fn invalidate_collection(&self, route: &'static str) {
-        let mut cache = self.collection_cache.borrow_mut();
-        let entry = cache.entry(route).or_default();
-        entry.revision += 1;
-        entry.value = None;
-        entry.received = None;
-        entry.fetching = false;
+        self.page.invalidate(route);
     }
 
     fn show_popular_tracks(&self, page: &Value) {
@@ -2103,16 +2141,15 @@ impl Ui {
         }
     }
 
-    fn render_cached_page(self: &Rc<Self>, generation: u64, route: String, value: Value) {
-        if !self.page_loading.get() || self.page.borrow().as_str() != route {
+    fn render_cached_page(self: &Rc<Self>, generation: Generation, route: String, value: Value) {
+        if !self.page.loading() || self.page.route().as_str() != route {
             self.handle(Event::Page(generation, route, Ok(value)));
             return;
         }
         let u = Rc::downgrade(self);
         self.navigation_stage.after_paint(move || {
             if let Some(u) = u.upgrade()
-                && u.request.get() == generation
-                && u.page_loading.get()
+                && u.page.awaiting(generation)
             {
                 u.handle(Event::Page(generation, route, Ok(value)));
             }
@@ -2138,15 +2175,11 @@ impl Ui {
         query: Vec<(String, String)>,
         post: Option<Value>,
     ) {
-        let generation = self.request.get() + 1;
-        self.request.set(generation);
-        self.navigation_request.store(generation, Ordering::Relaxed);
+        let generation = self.page.request();
         self.status_loader.set_visible(true);
         self.notice("Загружаем…", false);
         let metadata_page = post.is_none() && metadata_disk::is_page(&path);
-        if !metadata_page && (post.is_none() || kind.starts_with("wave_preview:") && path.ends_with("/start"))
-            && !matches!(kind.as_str(), "downloads" | "download_jobs")
-        {
+        if navigation::use_snapshot(&kind, metadata_page, post.is_none(), path.ends_with("/start")) {
             let cached = self
                 .cache
                 .borrow()
@@ -2163,7 +2196,7 @@ impl Ui {
         let is_navigation = post.is_none();
         let pool = if is_navigation { &self.navigation } else { &self.net };
         let enrichment = self.enrichment.clone();
-        let latest = self.navigation_request.clone();
+        let latest = self.page.latest();
         if metadata_page && let Some(store) = metadata_disk::Store::new(&api) {
             let weak = Rc::downgrade(self);
             let route = kind.clone();
@@ -2174,7 +2207,7 @@ impl Ui {
             });
             glib::spawn_future_local(async move {
                 if let (Ok(Some(value)), Some(ui)) = (receive.recv().await, weak.upgrade())
-                    && ui.request.get() == generation && ui.page_loading.get()
+                    && ui.page.awaiting(generation)
                 {
                     ui.render_cached_page(generation, route, value);
                 }
@@ -2184,7 +2217,7 @@ impl Ui {
             .then(|| self.wave_deadline.get());
         let artist_mix_seed = self.artist_mix_seed(&kind);
         if !pool.run(move || {
-            if is_navigation && latest.load(Ordering::Relaxed) != generation {
+            if is_navigation && !latest.accepts(generation) {
                 return;
             }
             let result = if let Some(mut body) = post {
@@ -2233,7 +2266,7 @@ impl Ui {
                 let params: Vec<_> = query.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 api.query_with_timeout(&path, &params, Duration::from_secs(25))
             };
-            if is_navigation && latest.load(Ordering::Relaxed) != generation {
+            if is_navigation && !latest.accepts(generation) {
                 return;
             }
             let result = if metadata_page && let Some(store) = metadata_disk::Store::new(&api) {
@@ -2288,11 +2321,7 @@ impl Ui {
         if self.content_list.is_visible() && self.list_filter.text().is_empty()
             && !self.items.borrow().is_empty()
         {
-            let mut anchors = self.list_anchors.borrow_mut();
-            if anchors.len() >= 64 {
-                anchors.clear();
-            }
-            anchors.insert(self.page.borrow().clone(), self.list_adjustment.value());
+            self.page.remember_anchor(self.list_adjustment.value());
         }
     }
 
@@ -2307,12 +2336,12 @@ impl Ui {
         self.navigate(key, false);
     }
 
-    fn defer_navigation_source(&self, generation: u64) {
+    fn defer_navigation_source(&self, generation: Generation) {
         let origin = self.navigation_origin.borrow_mut().take();
         self.pending_origin.replace(origin.map(|origin| (generation, origin)));
     }
 
-    fn resume_navigation_source(&self, generation: u64) {
+    fn resume_navigation_source(&self, generation: Generation) {
         if let Some((request, origin)) = self.pending_origin.borrow_mut().take()
             && request == generation && motion::container_enabled(self.motion_mode.get())
         {
@@ -2322,7 +2351,7 @@ impl Ui {
 
     fn animate_navigation(&self, key: &str, refresh: bool) {
         self.pending_origin.borrow_mut().take();
-        let previous = self.page.borrow().clone();
+        let previous = self.page.route().clone();
         let source = ripple::take_source(&self.window);
         let movement = self.history_move.get();
         let origin = self.navigation_origin.borrow_mut().take();
@@ -2410,12 +2439,8 @@ impl Ui {
         self.restoring_list.set(false);
         self.search_filters.set_visible(key.starts_with("search"));
         self.notice("", false);
-        // Invalidate pending responses even for locally rendered destinations.
-        self.request.set(self.request.get() + 1);
-        self.navigation_request.store(self.request.get(), Ordering::Relaxed);
-        *self.page.borrow_mut() = key.into();
-        self.set_page_loading(!matches!(key, "home" | "settings" | "search")
-            && !key.starts_with("artist_tracks:") && !key.starts_with("personal:"));
+        self.page.navigate(key);
+        self.status_loader.set_visible(self.page.loading());
         self.subtitle.set_text("");
         self.more_button.set_visible(false);
         self.settings_view.set_visible(false);
@@ -2432,7 +2457,7 @@ impl Ui {
             self.list_revision.set(self.list_revision.get().wrapping_add(1));
             let ui = Rc::downgrade(self);
             self.navigation_stage.after_transition(move || {
-                if let Some(ui) = ui.upgrade() && ui.page.borrow().as_str() == "home" {
+                if let Some(ui) = ui.upgrade() && ui.page.route().as_str() == "home" {
                     ui.set_items(vec![]);
                 }
             });
@@ -2495,8 +2520,7 @@ impl Ui {
                 .cloned();
             if let Some(group) = group {
                 self.personal_rename.set_visible(group["kind"] != "supermix" && id != "supermix");
-                self.title
-                    .set_text(group["title"].as_str().unwrap_or("Микс"));
+                self.title.set_text(playlists::mix_title(&group));
                 let count = group["tracks"].as_array().map_or(0, Vec::len);
                 self.subtitle.set_text(&artist::count_label(count, ["трек", "трека", "треков"]));
                 self.set_items(
@@ -2508,8 +2532,7 @@ impl Ui {
                 self.more_button.set_visible(false);
             } else {
                 self.title.set_text("Микс обновлён");
-                self.subtitle
-                    .set_text("Выберите актуальный микс дня в медиатеке");
+                self.subtitle.set_text("Выберите актуальный микс в плейлистах");
             }
             return;
         }
@@ -2600,7 +2623,7 @@ impl Ui {
 
     fn navigate_from(self: &Rc<Self>, key: &str, title: &str, source: &gtk::Button, artwork: &gtk::Picture) {
         self.navigate_from_widget(key, source);
-        if self.page_loading.get() && key.starts_with("/api/") {
+        if self.page.loading() && key.starts_with("/api/") {
             self.title.set_text(title);
             if let Some(texture) = artwork.paintable() {
                 self.page_cover.set_paintable(Some(&texture));
@@ -2646,7 +2669,7 @@ impl Ui {
 
     fn update_collection_playback(&self) {
         let available = self.items.borrow().iter().any(|item| matches!(item, Item::Track(_)));
-        self.update_collection_header(&self.page.borrow(), available);
+        self.update_collection_header(&self.page.route(), available);
         self.collection_shuffle.set_sensitive(available);
     }
 
@@ -2672,7 +2695,7 @@ impl Ui {
         *self.source_items.borrow_mut() = items;
         self.render_items();
         self.update_collection_playback();
-        let anchor = self.list_anchors.borrow().get(self.page.borrow().as_str()).copied();
+        let anchor = self.page.anchor();
         if let Some(anchor) = anchor.filter(|_| self.model.n_items() > 0) {
             let first = self.model.item(0);
             let model = self.model.clone();
@@ -2692,9 +2715,9 @@ impl Ui {
 
     fn apply_list_options(self: &Rc<Self>) {
         self.render_items();
-        if Self::is_collection(&self.page.borrow()) {
+        if Self::is_collection(&self.page.route()) {
             self.fill_card_page();
-        } else if self.page.borrow().starts_with("search:") && self.artist_view.is_visible() {
+        } else if self.page.route().starts_with("search:") && self.artist_view.is_visible() {
             self.fill_search();
         }
         self.update_collection_playback();
@@ -2702,7 +2725,7 @@ impl Ui {
 
     fn render_items(&self) {
         let started = Instant::now();
-        let filter = if Self::list_sort_section(&self.page.borrow()).is_some() {
+        let filter = if Self::list_sort_section(&self.page.route()).is_some() {
             self.list_filter.text().trim().to_lowercase()
         } else {
             String::new()
@@ -2716,8 +2739,8 @@ impl Ui {
                 || subtitle.to_lowercase().contains(&filter)
         }).cloned().collect();
         let sort = self.sort.selected();
-        if sort != 0 && (Self::list_sort_section(&self.page.borrow()).is_some()
-            || self.page.borrow().starts_with("search:"))
+        if sort != 0 && (Self::list_sort_section(&self.page.route()).is_some()
+            || self.page.route().starts_with("search:"))
         {
             items.sort_by_cached_key(|item| {
                 match item {
@@ -2728,11 +2751,11 @@ impl Ui {
                 }.to_lowercase()
             });
         }
-        let page = self.page.borrow();
-        self.empty.set_visible(items.is_empty() && !self.page_loading.get() && page.as_str() != "home");
+        let page = self.page.route();
+        self.empty.set_visible(items.is_empty() && !self.page.loading() && page.as_str() != "home");
         if let Some(empty) = self.empty.first_child().and_downcast::<gtk::Label>() {
             empty.set_text(match page.as_str() {
-                _ if self.page_loading.get() => "",
+                _ if self.page.loading() => "",
                 "downloads" => "Нет скачанных треков",
                 "download_jobs" => "Нет задач загрузки",
                 "wave" | "wave_preview" => "Подборка «Моя волна»",
@@ -2746,12 +2769,12 @@ impl Ui {
 
         let revision = self.list_revision.get().wrapping_add(1);
         self.list_revision.set(revision);
-        let returning_to_tracks = self.dismissed_page.get() == Some(self.request.get())
+        let returning_to_tracks = self.page.dismissed()
             && !Self::is_collection(&page)
             && self.content_list.is_visible();
         let stage_tracks = (page.as_str() == "likes" || returning_to_tracks)
             && items.len() > 80
-            && self.list_anchors.borrow().get(page.as_str()).is_none_or(|value| *value < 300.);
+            && self.page.anchor().is_none_or(|value| value < 300.);
         let first = if stage_tracks { 20 } else { items.len() };
         let objects = list_objects(&items[..first]);
         let total = items.len();
@@ -2798,7 +2821,7 @@ impl Ui {
         self.play_personal_wave();
     }
 
-    fn empty_wave_batch(self: &Rc<Self>, generation: u64, kind: &str, value: &Value) {
+    fn empty_wave_batch(self: &Rc<Self>, generation: Generation, kind: &str, value: &Value) {
         let strict = value["language_policy"]["mode"] == "strict";
         self.wave_relax_language.set_visible(strict);
         if value["pending"] == true && self.wave_deadline.get() > Instant::now() + Duration::from_secs(1)
@@ -2813,11 +2836,11 @@ impl Ui {
             let route = if kind.starts_with("wave_preview:") { "wave_preview" } else { "wave" };
             let kind = kind.to_owned();
             glib::timeout_add_local_once(Duration::from_secs(1), move || {
-                if let Some(u) = weak.upgrade() && u.request.get() == generation
-                    && u.page.borrow().as_str() == route
+                if let Some(u) = weak.upgrade() && u.page.generation() == generation
+                    && u.page.route().as_str() == route
                 {
                     if route == "wave" {
-                        u.wave_start_request.set(Some(generation + 1));
+                        u.wave_start_request.set(Some(generation.next()));
                     }
                     u.request(kind, path, vec![], Some(json!({
                         "append":true, "played":[], "queued":[], "language_policy":policy,
@@ -2863,19 +2886,20 @@ impl Ui {
                 }
             }
             Some(Item::Track(track)) => {
-                if self.page.borrow().starts_with("search") {
+                if self.page.route().starts_with("search") {
                     self.play_search_track(track);
                     return;
                 }
                 self.invalidate_continuation();
-                if self.page.borrow().as_str() == "wave_preview" {
+                if self.page.route().as_str() == "wave_preview" {
+                    self.leave_wave();
                     self.accept_wave_session(&self.preview_wave.borrow());
                 }
                 if !matches!(
-                    self.page.borrow().as_str(),
+                    self.page.route().as_str(),
                     "wave" | "wave_preview" | "queue"
                 ) {
-                    *self.wave.borrow_mut() = None;
+                    self.leave_wave();
                 }
                 let queue: Vec<_> = self
                     .items
@@ -2947,7 +2971,7 @@ impl Ui {
             self.report(if self.current.borrow().as_ref() == self.queue.borrow().get(self.index.get()) { "skip" } else { "selected_other" });
         }
         let previous_index = self.index.replace(index);
-        self.restore_position.set(position);
+        self.restore_position.set(position.filter(|p| p.is_finite() && *p > 0.));
         self.resolving_pause.set(Some(paused));
         let prepared_source = if let Some((player, resolved)) = prepared {
             self.player.replace_prepared(player, paused);
@@ -3123,7 +3147,7 @@ impl Ui {
         self.mini_picture.set_paintable(None::<&gdk::Texture>);
         self.now_symbol.set_opacity(1.);
         let cover = t.cover();
-        self.load_cover(&cover, &self.now_picture);
+        self.load_cover(&t.player_cover(), &self.now_picture);
         self.load_cover(&cover, &self.mini_picture);
     }
     fn update_like_controls(&self) {
@@ -3196,12 +3220,12 @@ impl Ui {
         let Some(offset) = self.more_offset.get() else {
             return;
         };
-        let page = self.page.borrow().clone();
+        let page = self.page.route().clone();
         let Some(query) = page.strip_prefix("search:") else {
             return;
         };
         let query = query.to_string();
-        let generation = self.request.get();
+        let generation = self.page.generation();
         let api = self.api.clone();
         let tx = self.tx.clone();
         self.more_button.set_sensitive(false);
@@ -3236,6 +3260,52 @@ impl Ui {
         self.show_timeline();
     }
 
+    // Keep the new stream paused until it can seek. Otherwise the first
+    // buffers from time zero reach the speakers before the next UI tick.
+    fn source_loaded(self: &Rc<Self>, source: &Value, paused: bool) {
+        self.receive_audio_source(source);
+        self.notice("", false);
+        let Some(position) = self.restore_position.get() else { return };
+        self.resolving_pause.set(Some(paused));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let generation = self.resolve.get();
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(40), move || {
+            let Some(ui) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if ui.resolve.get() != generation || ui.resolving_pause.get().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            if ui.player.flag("idle-active") {
+                ui.resolving_pause.set(None);
+                ui.update_play_control();
+                return glib::ControlFlow::Break;
+            }
+            if !ui.player.prerolled() {
+                if Instant::now() < deadline {
+                    return glib::ControlFlow::Continue;
+                }
+                ui.resolving_pause.set(None);
+                ui.player.command(&["stop"]);
+                ui.notice("Источник не ответил вовремя. Нажмите Play, чтобы повторить", true);
+                ui.update_play_control();
+                return glib::ControlFlow::Break;
+            }
+            let paused = ui.resolving_pause.take().unwrap_or(true);
+            ui.update_timeline_duration(ui.player.number("duration"));
+            if ui.seek_to(position) {
+                if !paused {
+                    ui.player.set("pause", "no");
+                }
+            } else {
+                ui.restore_position.set(None);
+                ui.notice("Не удалось восстановить позицию. Нажмите Play, чтобы начать с начала", true);
+            }
+            ui.update_play_control();
+            ui.show_timeline();
+            glib::ControlFlow::Break
+        });
+    }
+
     fn playback_failed(self: &Rc<Self>, message: &str, paused: bool) -> bool {
         let failures = self.consecutive_wave_failures.get();
         if !paused && failures < 3 && self.wave.borrow().is_some() {
@@ -3252,7 +3322,7 @@ impl Ui {
     }
 
     fn update_play_control(&self) {
-        let wave_pending = self.wave_start_request.get() == Some(self.request.get())
+        let wave_pending = self.wave_start_request.get() == Some(self.page.generation())
             || (self.current.borrow().is_none() && self.wave_tuning.pending.get());
         let requested_play = wave_pending || self.resolving_pause.get().map_or_else(
             || !self.player.flag("idle-active") && !self.player.flag("pause"),
@@ -3309,6 +3379,9 @@ impl Ui {
         self.update_panel_button();
     }
     fn tick(self: &Rc<Self>) {
+        if self.playing.get() {
+            self.prefetch_queue();
+        }
         self.warm_metadata();
         let waiting_for_download = audio_sources::download_pending(&self.source_download.borrow());
         let check_import = self.current.borrow().as_ref().is_some_and(|track| {
@@ -3344,13 +3417,6 @@ impl Ui {
         self.flush_deferred_covers();
         self.resize_search();
         self.update_panels();
-        if let Some(position) = self.restore_position.get() {
-            let duration = self.player.number("duration");
-            if !self.player.flag("idle-active") && duration > 0. {
-                self.update_timeline_duration(duration);
-                self.seek_to(position);
-            }
-        }
         if self.refill_after.get() <= Instant::now()
             && self
                 .queue
@@ -3415,6 +3481,9 @@ impl Ui {
     }
     fn handle(self: &Rc<Self>, event: Event) {
         match event {
+            Event::TestNavigationFence(done) => {
+                let _ = done.try_send(());
+            }
             Event::NowLyrics(generation, found) => {
                 self.now_lyrics.loaded(generation, found, self.player.position().unwrap_or(0.));
             }
@@ -3431,44 +3500,26 @@ impl Ui {
                 }
             }
             Event::CollectionCache(route, revision, result) => {
-                let active = self.page.borrow().as_str() == route;
-                let mut cache = self.collection_cache.borrow_mut();
-                let entry = cache.entry(route).or_default();
-                if entry.revision != revision {
+                let Some(action) = self.page.on_collection(route, revision, result.as_ref().ok(), Instant::now()) else {
                     return;
-                }
-                entry.fetching = false;
-                let had_value = entry.value.is_some();
-                let first_result = entry.received.is_none();
-                let changed = match &result {
-                    Ok(value) => {
-                        entry.received = Some(Instant::now());
-                        let changed = entry.value.as_deref() != Some(value);
-                        if changed {
-                            entry.value = Some(Arc::new(value.clone()));
-                        }
-                        changed
-                    }
-                    Err(_) => true,
                 };
-                drop(cache);
-                if (first_result || changed) && let Ok(value) = &result
+                if action.persist && let Ok(value) = &result
                     && let Some(path) = collection_disk::path(&self.api, route)
                 {
                     let value = value.clone();
                     self.collection_writer.run(move || { let _ = collection_disk::save(&path, &value); });
                 }
-                if active && changed {
-                    if had_value { self.remember_list_anchor(); }
+                if action.display != CollectionDisplay::Skip {
+                    if action.display == CollectionDisplay::PreserveAnchor { self.remember_list_anchor(); }
                     if let Ok(value) = result {
-                        self.render_cached_page(self.request.get(), route.to_owned(), value);
+                        self.render_cached_page(self.page.generation(), route.to_owned(), value);
                     } else {
-                        self.handle(Event::Page(self.request.get(), route.to_owned(), result));
+                        self.handle(Event::Page(self.page.generation(), route.to_owned(), result));
                     }
                 }
             }
             Event::EnrichedPage(generation, route, local, value) => {
-                if self.request.get() == generation && self.page.borrow().as_str() == route {
+                if self.page.generation() == generation && self.page.route().as_str() == route {
                     self.remember_list_anchor();
                     self.handle(Event::Page(generation, route, Ok(value)));
                 } else if let Some((_, cached)) = self.cache.borrow_mut().iter_mut().find(|(key, _)| key == &route)
@@ -3484,10 +3535,15 @@ impl Ui {
                 }
                 let needed = self.taste.wave_needs_artists.get() || mix["onboarding"].as_bool() == Some(true);
                 self.show_taste(needed);
-                if needed && self.page.borrow().as_str() == "home" && self.status.text() == api::NOT_FOUND {
+                if needed && self.page.route().as_str() == "home" && self.status.text() == api::NOT_FOUND {
                     self.notice("", false);
                 }
                 let tracks: Vec<_> = api::tracks(&mix["mix"]["tracks"]).into_iter().take(4).collect();
+                let daily = tracks.first().map(|track| (text(&mix["mix"], "nd_playlist_id"), track.cover()));
+                if *self.daily_playlist.borrow() != daily {
+                    self.daily_playlist.replace(daily);
+                    self.refresh_playlist_index();
+                }
                 for (p, t) in self.mix_pictures.iter().zip(tracks.iter()) {
                     self.load_cover(&t.cover(), p);
                 }
@@ -3499,7 +3555,7 @@ impl Ui {
                     self.wave_start_request.set(None);
                     self.update_play_control();
                 }
-                if generation == self.request.get() {
+                if generation == self.page.generation() {
                     self.taste.wave_needs_artists.set(true);
                     self.show_taste(true);
                     self.navigate("home", false);
@@ -3517,7 +3573,7 @@ impl Ui {
                         .borrow_mut()
                         .retain(|(k, _)| k != &path && k != "playlists");
                     self.load_sidebar();
-                    if *self.page.borrow() == path {
+                    if *self.page.route() == path {
                         if deleted {
                             self.navigate("playlists", true)
                         } else {
@@ -3538,7 +3594,7 @@ impl Ui {
                     let previous = self.personal_mixes.replace(value);
                     let latest = self.personal_mixes.borrow();
                     let changed = previous["groups"] != latest["groups"];
-                    let page = self.page.borrow().clone();
+                    let page = self.page.route().clone();
                     let current_changed = page.strip_prefix("personal:").is_some_and(|id| {
                         let group = |snapshot: &Value| snapshot["groups"].as_array()
                             .and_then(|groups| groups.iter().find(|group| group["id"] == id
@@ -3548,6 +3604,7 @@ impl Ui {
                     drop(latest);
                     if changed {
                         self.fill_personal_sidebar();
+                        self.refresh_playlist_index();
                     }
                     if page == "home" {
                         self.fill_home();
@@ -3571,7 +3628,7 @@ impl Ui {
                 }
             }
             Event::More(generation, result) => {
-                if generation != self.request.get() {
+                if generation != self.page.generation() {
                     return;
                 }
                 self.more_button.set_sensitive(true);
@@ -3690,44 +3747,41 @@ impl Ui {
             }
             Event::Login(result) => self.connection_result(result),
             Event::Page(generation, kind, result) => {
-                if generation != self.request.get() {
-                    return;
-                }
-                if self.page_loading.get() && self.page.borrow().as_str() == kind
-                    && self.navigation_stage.dismissing()
-                {
-                    let ui = Rc::downgrade(self);
-                    self.navigation_stage.after_transition(move || {
-                        if let Some(ui) = ui.upgrade()
-                            && ui.request.get() == generation && ui.page_loading.get()
-                        {
-                            ui.dismissed_page.set(Some(generation));
-                            ui.handle(Event::Page(generation, kind, result));
-                        }
-                    });
-                    return;
-                }
-                if self.page_loading.get() && self.page.borrow().as_str() == kind
-                    && self.navigation_stage.waiting_for_first_frame()
-                    && self.delayed_page.replace(Some(generation)) != Some(generation)
-                {
-                    let u = Rc::downgrade(self);
-                    self.navigation_stage.after_paint(move || {
-                        if let Some(u) = u.upgrade() && u.page_loading.get() {
-                            u.handle(Event::Page(generation, kind, result));
-                        }
-                    });
-                    return;
-                }
+                let stage = if self.navigation_stage.dismissing() {
+                    Stage::Dismissing
+                } else if self.navigation_stage.waiting_for_first_frame() {
+                    Stage::BeforeFirstPaint
+                } else {
+                    Stage::Ready
+                };
+                let animate = match self.page.on_page(generation, &kind, result.is_ok(), stage) {
+                    PageAction::Ignore => return,
+                    PageAction::WaitForDismissal => {
+                        let ui = Rc::downgrade(self);
+                        self.navigation_stage.after_transition(move || {
+                            if let Some(ui) = ui.upgrade() && ui.page.finish_dismissal(generation) {
+                                ui.handle(Event::Page(generation, kind, result));
+                            }
+                        });
+                        return;
+                    }
+                    PageAction::WaitForPaint => {
+                        let ui = Rc::downgrade(self);
+                        self.navigation_stage.after_paint(move || {
+                            if let Some(ui) = ui.upgrade() && ui.page.awaiting(generation) {
+                                ui.handle(Event::Page(generation, kind, result));
+                            }
+                        });
+                        return;
+                    }
+                    PageAction::Apply { animate } => animate,
+                };
                 if self.wave_start_request.get() == Some(generation) {
                     self.wave_start_request.set(None);
                     self.update_play_control();
                 }
                 self.status_loader.set_visible(false);
-                if (kind == *self.page.borrow() || kind.starts_with("wave_preview:"))
-                    && self.set_page_loading(false) && result.is_ok()
-                    && self.dismissed_page.get() != Some(generation)
-                {
+                if animate {
                     self.navigation_stage.transition(motion::Transition::Content, self.motion_mode.get());
                 }
                 match result {
@@ -3749,20 +3803,14 @@ impl Ui {
                         self.notice(&e, true);
                     }
                     Ok(v) => {
-                        if metadata_disk::is_page(&kind)
-                            && self.cache.borrow().iter().any(|(route, previous)| route == &kind && previous == &v)
-                            && (self.artist_view.is_visible() || self.content_list.is_visible())
-                            && self.rendered_metadata_page.get() == generation
-                        {
-                            return;
-                        }
                         if metadata_disk::is_page(&kind) {
-                            self.rendered_metadata_page.set(generation);
+                            let identical_visible = (self.artist_view.is_visible() || self.content_list.is_visible())
+                                && self.cache.borrow().iter().any(|(route, previous)| route == &kind && previous == &v);
+                            if !self.page.render_metadata(generation, identical_visible) {
+                                return;
+                            }
                         }
-                        if (!kind.starts_with("wave") || kind.starts_with("wave_preview:") && v["pending"] != true)
-                            && !(kind.starts_with("search:") && v["errors"][0].is_string())
-                            && !matches!(kind.as_str(), "likes" | "downloads" | "download_jobs")
-                        {
+                        if navigation::keep_snapshot(&kind, v["pending"] == true, v["errors"][0].is_string()) {
                             self.remember_page(&kind, &v);
                         }
                         if kind.starts_with("artist_tracks:") {
@@ -3850,8 +3898,13 @@ impl Ui {
                                     cover: String::new(),
                                 });
                             }
-                            for x in v.as_array().unwrap_or(&vec![]) {
+                            let daily = self.daily_playlist.borrow();
+                            for x in v.as_array().into_iter().flatten() {
                                 let playlist = kind == "playlists";
+                                // Navidrome also exposes the generated daily playlist.
+                                if playlist && daily.as_ref().is_some_and(|(id, _)| !id.is_empty() && x["id"] == *id) {
+                                    continue;
+                                }
                                 items.push(Item::Card {
                                     title: text(x, if playlist { "name" } else { "title" }),
                                     sub: if playlist {
@@ -3879,6 +3932,9 @@ impl Ui {
                                         })
                                         .unwrap_or_default(),
                                 });
+                            }
+                            if kind == "playlists" {
+                                self.append_mix_items(&mut items);
                             }
                         } else if kind == "downloads" {
                             items = downloads::tracks(&v).into_iter().map(Item::Track).collect();
@@ -4100,6 +4156,7 @@ impl Ui {
                         }
                         if kind == "mix_play" || kind == "likes_play" {
                             self.invalidate_continuation();
+                            self.leave_wave();
                             self.set_queue_source(if kind == "mix_play" { "Микс дня" } else { "Любимые треки" });
                             self.queue_context.set(if kind == "mix_play" { "mix:daily" } else { "library" });
                             let tracks: Vec<_> = self
@@ -4114,7 +4171,6 @@ impl Ui {
                                     }
                                 })
                                 .collect();
-                            *self.wave.borrow_mut() = None;
                             self.user_queue_end.set(0);
                             *self.queue_original.borrow_mut() = tracks.clone();
                             *self.queue.borrow_mut() = tracks;
@@ -4204,6 +4260,7 @@ impl Ui {
                     return;
                 }
                 let paused = self.resolving_pause.take().unwrap_or(false);
+                let start_paused = paused || self.restore_position.get().is_some();
                 match result {
                     Err(e) => {
                         if self.playback_failed(&e, paused) {
@@ -4218,9 +4275,8 @@ impl Ui {
                     Ok(v) => {
                         if let Some(path) = v["local_path"].as_str() {
                             let buffer = read_pref("audio_buffer").as_u64().unwrap_or(0);
-                            if self.player.load_local(std::path::Path::new(path), paused, buffer) {
-                                self.receive_audio_source(&v);
-                                self.notice("", false);
+                            if self.player.load_local(std::path::Path::new(path), start_paused, buffer) {
+                                self.source_loaded(&v, paused);
                             } else if self.playback_failed("Не удалось открыть выбранный файл", paused) {
                                 return;
                             }
@@ -4235,25 +4291,9 @@ impl Ui {
                                 url.push_str("&q=mobile");
                             }
                             let buffer = read_pref("audio_buffer").as_u64().unwrap_or(0);
-                            let loaded = self.player.load(&url, &self.api.cookie(), paused, buffer);
+                            let loaded = self.player.load(&url, &self.api.cookie(), start_paused, buffer);
                             if loaded {
-                                self.receive_audio_source(&v);
-                                self.notice("", false);
-                                let refs: Vec<_> = self
-                                    .queue
-                                    .borrow()
-                                    .iter()
-                                    .skip(self.index.get() + 1)
-                                    .take(2)
-                                    .map(|t| t.reference.clone())
-                                    .collect();
-                                if !refs.is_empty() {
-                                    let api = self.api.clone();
-                                    self.net.run(move || {
-                                        let _ =
-                                            api.post("/api/listen/prefetch", json!({"refs":refs}));
-                                    });
-                                }
+                                self.source_loaded(&v, paused);
                             } else if self.playback_failed("Аудиоплеер не смог открыть поток. Нажмите Play, чтобы повторить", paused) {
                                 return;
                             }
@@ -4269,12 +4309,13 @@ impl Ui {
                     self.offer_imported_source(&reference, &download);
                 }
             }
+            Event::DownloadWarning(message) => self.download_notice(&message, true),
             Event::Notice(r, text) => match r {
                 Ok(_) => self.notice(&text, false),
                 Err(e) => self.notice(&e, true),
             },
             Event::ArtistMetadata(generation, result) => {
-                if generation != self.request.get() {
+                if generation != self.page.generation() {
                     return;
                 }
                 match result {
@@ -4317,7 +4358,7 @@ impl Ui {
                 }
             }
             Event::AlbumMetadata(generation, from_now, result) => {
-                if generation != self.request.get() {
+                if generation != self.page.generation() {
                     return;
                 }
                 match result {
@@ -4358,6 +4399,17 @@ impl Ui {
                 self.cover_pending.borrow_mut().remove(&url);
                 let waiters = self.cover_waiters.borrow_mut().remove(&url);
                 if result.is_err() {
+                    // Fall back only for the track still bound to this request.
+                    let current_art = self.cover_bindings.borrow()
+                        .get(&(self.now_picture.as_ptr() as usize))
+                        .is_some_and(|(_, key)| key == &url);
+                    if current_art
+                        && let Some(track) = self.current.borrow().as_ref()
+                        && let Some((_, source)) = url.split_once('|')
+                        && source != track.cover()
+                    {
+                        self.load_cover(&track.cover(), &self.now_picture);
+                    }
                     let retry = {
                         let mut retries = self.cover_retries.borrow_mut();
                         if retries.len() > 256 {
@@ -4513,6 +4565,29 @@ impl Ui {
         }
     }
 
+    fn player_cover_size(&self) -> i32 {
+        // Bucket by panel width so dragging the divider cannot fill the texture cache.
+        let width = self.right_width.get();
+        let edge = match width {
+            ..=288 => 288,
+            ..=384 => 384,
+            _ => 480,
+        };
+        (edge * self.now_picture.scale_factor()).min(960)
+    }
+
+    fn refresh_player_cover(self: &Rc<Self>) {
+        if let Some(track) = self.current.borrow().as_ref() {
+            let size = self.player_cover_size();
+            let bound = self.cover_bindings.borrow()
+                .get(&(self.now_picture.as_ptr() as usize))
+                .is_some_and(|(_, key)| key.starts_with(&format!("{size}|")));
+            if !bound {
+                self.load_cover(&track.player_cover(), &self.now_picture);
+            }
+        }
+    }
+
     fn cover_size(picture: &gtk::Picture) -> i32 {
         match (picture.width_request(), picture.scale_factor() > 1) {
             (161.., _) | (65..=160, true) => 384,
@@ -4533,7 +4608,11 @@ impl Ui {
             picture.set_paintable(None::<&gdk::Texture>);
             return;
         }
-        let size = Self::cover_size(picture);
+        let size = if picture == &self.now_picture {
+            self.player_cover_size()
+        } else {
+            Self::cover_size(picture)
+        };
         let url = source.to_owned();
         let key = format!("{size}|{source}");
         self.cover_bindings.borrow_mut().insert(
@@ -4636,7 +4715,7 @@ impl Ui {
                 // A pending gesture can outlive a row detached by link navigation.
                 let _surface=source.widget()?.native()?.surface()?;
                 let item = weak.upgrade()?;
-                let path = source_ui.page.borrow().clone();
+                let path = source_ui.page.route().clone();
                 if !path.starts_with("/api/playlists/") || source_ui.sort.selected() != 0 {
                     return None;
                 }
@@ -4657,7 +4736,7 @@ impl Ui {
                 else {
                     return false;
                 };
-                if source != ui.page.borrow().as_str() {
+                if source != ui.page.route().as_str() {
                     return false;
                 }
                 let Ok(from) = position.parse() else {
@@ -4736,7 +4815,7 @@ impl Ui {
                         material::set_row_playback(&b, state);
                     }
                     title.set_text(&t.title);
-                    let page = u.page.borrow();
+                    let page = u.page.route();
                     let album = if Self::is_album(&page) || page.starts_with("wave") {
                         ""
                     } else {
@@ -4910,15 +4989,18 @@ fn label(text: &str, classes: &str) -> gtk::Label {
     l
 }
 fn decode_artwork(api: &Api, url: &str, size: i32) -> Result<gdk::Texture, String> {
-    let cached = metadata_disk::cached_art(api, url);
-    let bytes = match cached {
-        Some(bytes) => bytes,
-        None => api.image(url)?,
+    let decode = |bytes: Vec<u8>| {
+        let input = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
+        gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(&input, size, size, true, gio::Cancellable::NONE)
+            .map(|image| gdk::Texture::for_pixbuf(&image))
+            .map_err(|error| error.to_string())
     };
-    let input = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
-    gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(&input, size, size, true, gio::Cancellable::NONE)
-        .map(|image| gdk::Texture::for_pixbuf(&image))
-        .map_err(|error| error.to_string())
+    if let Some(bytes) = metadata_disk::cached_art(api, url)
+        && let Ok(texture) = decode(bytes)
+    {
+        return Ok(texture);
+    }
+    decode(api.image(url)?).or_else(|_| decode(api.refresh_image(url)?))
 }
 fn hbox(spacing: i32) -> gtk::Box {
     gtk::Box::new(gtk::Orientation::Horizontal, spacing)
@@ -5048,6 +5130,51 @@ fn install_test_control(ui: &Rc<Ui>) {
         while let Ok((cmd, reply)) = rx.recv().await {
             let mut capture = Value::Null;
             match cmd["action"].as_str().unwrap_or("") {
+                "navigation_fence" => {
+                    // Hold each worker until every earlier reply has crossed the UI event queue.
+                    let (done, markers) = async_channel::bounded(NAVIGATION_WORKERS);
+                    let mut workers = Vec::new();
+                    for _ in 0..NAVIGATION_WORKERS {
+                        let (release, wait) = mpsc::channel::<()>();
+                        let (tx, done) = (u.tx.clone(), done.clone());
+                        if u.navigation.run(move || {
+                            let _ = tx.send_blocking(Event::TestNavigationFence(done));
+                            let _ = wait.recv_timeout(Duration::from_secs(3));
+                        }) {
+                            workers.push(release);
+                        }
+                    }
+                    drop(done);
+                    for _ in 0..NAVIGATION_WORKERS {
+                        if markers.recv().await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = reply.send(json!({"workers": workers.len(), "expected": NAVIGATION_WORKERS}));
+                    continue;
+                }
+                "navigation_probe" => {
+                    let selection = u.list.model().and_downcast::<gtk::SingleSelection>().unwrap();
+                    if let Some(index) = cmd["select"].as_u64() {
+                        selection.set_selected(index as u32);
+                    }
+                    let selected = selection.selected();
+                    let rows: Vec<_> = u.items.borrow().iter().map(|item| match item {
+                        Item::Track(track) => track.reference.clone(),
+                        Item::Card { path, .. } => path.clone(),
+                    }).collect();
+                    let refs = |value: &Value| api::tracks(value).into_iter()
+                        .map(|track| track.reference).collect::<Vec<_>>();
+                    let playlists: Vec<_> = u.cache.borrow().iter()
+                        .filter(|(path, _)| path.starts_with("/api/playlists/"))
+                        .map(|(path, data)| (path.clone(), refs(&data["tracks"]))).collect();
+                    let likes = u.page.cached("likes").map(|data| refs(&data["songs"]));
+                    let _ = reply.send(json!({
+                        "rows": rows, "selected": (selected != gtk::INVALID_LIST_POSITION).then_some(selected),
+                        "playlists": playlists, "likes": likes, "loading": u.page.loading(),
+                    }));
+                    continue;
+                }
                 "screenshot" => {
                     let name = cmd["name"].as_str().unwrap_or("window");
                     capture = match capture_test_window(&u.window, name) {
@@ -5173,7 +5300,8 @@ fn install_test_control(ui: &Rc<Ui>) {
                 }
                 "play_track" => {
                     if let Ok(track) = serde_json::from_value::<Track>(cmd["track"].clone()) {
-                        *u.page.borrow_mut() = "test_tracks".into();
+                        u.page.navigate("test_tracks");
+                        u.page.set_loading(false);
                         u.home_scroll.set_visible(false);
                         u.artist_view.set_visible(false);
                         u.settings_view.set_visible(false);
@@ -5365,17 +5493,31 @@ fn install_test_control(ui: &Rc<Ui>) {
                 "seek" => {
                     u.seek_to(cmd["position"].as_f64().unwrap_or(0.));
                 }
-                "quit" => u.window.close(),
+                "close_window" => u.window.close(),
+                "quit" => u.quit(),
                 _ => (),
             };
-            let mut value = json!({"title":u.title.text().as_str(),"subtitle":u.subtitle.text().as_str(),"primary":Some(u.brand_mark.color().to_string()),"status":u.status.text().as_str(),"items":u.items.borrow().len(),"track":u.current.borrow().as_ref().map(|t|t.title.clone()),"position":u.player.number("time-pos"),"duration":u.player.number("duration"),"paused":u.player.flag("pause"),"playing":u.playing.get(),"theme":theme::path().to_string_lossy(),"queue":u.queue.borrow().len(),"details":u.panel_revealer.reveals_child(),"width":u.window.width(),"covers_pending":u.cover_pending.borrow().len(),"engine":"GStreamer","repeat":u.repeat.get(),"shuffled":u.shuffled.get(),"queue_refs":u.queue.borrow().iter().map(|t|t.reference.clone()).collect::<Vec<_>>(),"index":u.index.get(),"user_queue_end":u.user_queue_end.get(),"volume":u.player.number("volume"),"page":u.page.borrow().clone(),"motion_mode":u.motion_mode.get(),"page_opacity":u.content_list.opacity(),"page_margin":u.content_list.margin_top(),"settings_height":u.settings_view.height(),"settings_visible":u.settings_view.is_visible(),"queue_panel":u.queue_is_visible(), "wave_id":u.wave.borrow().clone(), "autoplay":u.autoplay.get(), "lyrics":details::test_state()});
+            // Walking the entire widget tree for geometry on each poll can
+            // stall the very animation or playback start being measured.
+            if cmd["timing_only"].as_bool() == Some(true) {
+                let _ = reply.send(json!({
+                    "position": u.player.position().unwrap_or(0.),
+                    "playing": u.playing.get(),
+                    "canonical_ref": u.current.borrow().as_ref().map(|track| track.reference.clone()),
+                    "panel_tab": u.panel_stack.visible_child_name().map(|name| name.to_string()),
+                    "panel_width": u.panel_revealer.width(),
+                    "panel_motion": u.panel_stage.probe(),
+                }));
+                continue;
+            }
+            let mut value = json!({"title":u.title.text().as_str(),"subtitle":u.subtitle.text().as_str(),"primary":Some(u.brand_mark.color().to_string()),"status":u.status.text().as_str(),"items":u.items.borrow().len(),"track":u.current.borrow().as_ref().map(|t|t.title.clone()),"position":u.player.number("time-pos"),"duration":u.player.number("duration"),"paused":u.player.flag("pause"),"playing":u.playing.get(),"theme":theme::path().to_string_lossy(),"queue":u.queue.borrow().len(),"details":u.panel_revealer.reveals_child(),"width":u.window.width(),"covers_pending":u.cover_pending.borrow().len(),"engine":"GStreamer","repeat":u.repeat.get(),"shuffled":u.shuffled.get(),"queue_refs":u.queue.borrow().iter().map(|t|t.reference.clone()).collect::<Vec<_>>(),"index":u.index.get(),"user_queue_end":u.user_queue_end.get(),"volume":u.player.number("volume"),"page":u.page.route().clone(),"motion_mode":u.motion_mode.get(),"page_opacity":u.content_list.opacity(),"page_margin":u.content_list.margin_top(),"settings_height":u.settings_view.height(),"settings_visible":u.settings_view.is_visible(),"queue_panel":u.queue_is_visible(), "wave_id":u.wave.borrow().clone(), "autoplay":u.autoplay.get(), "lyrics":details::test_state()});
             value.as_object_mut().unwrap().extend(json!({"panel_tab":u.panel_stack.visible_child_name().map(|s|s.to_string()),"history_count":u.played_history.borrow().len(),"source_pin_count":u.pins.borrow().len(),"playback_ref":u.current.borrow().as_ref().and_then(|t|t.playback_ref.clone()),"canonical_ref":u.current.borrow().as_ref().map(|t|t.reference.clone()),"metadata_duration":u.current.borrow().as_ref().and_then(|t|t.duration_s),"sidebar_scroll_height":u.sidebar_scroll.height(),"sidebar_scroll_parent_height":u.sidebar_revealer.height(),"cover_cache_count":u.cover_cache.borrow().len(),"cover_pixels":u.cover_cache.borrow().iter().map(|(_,t)|t.width()).max(),"artist_visible":u.artist_view.is_visible(),"playing_rows":u.active_rows.borrow().iter().filter_map(|w|w.upgrade()).filter(|i|i.child().is_some_and(|r|r.has_css_class("playing"))).count()}).as_object().unwrap().clone());
+            value["status_link"] = json!(u.status.can_target() && u.status.has_css_class("media-link"));
+            value["search_focused"] = json!(u.search.focus_child().is_some());
+            value["search_query"] = json!(u.search.text().as_str());
             value["window_visible"] = json!(u.window.is_visible());
-            value["window_minimize_rect"] = json!(settings::test_widget("window-minimize")
-                .and_then(|widget| widget.compute_bounds(&u.window))
-                .map(|b| (b.x(), b.y(), b.width(), b.height())));
             value["window_css_classes"] = json!(u.window.css_classes().iter().map(|s| s.as_str()).collect::<Vec<_>>());
-            if u.page.borrow().as_str() == "home" {
+            if u.page.route().as_str() == "home" {
                 value["home_recent_count"] = json!(u.home_recent.borrow().len());
                 value["home_recent_paths"] = json!(u.home_recent.borrow().iter().map(|row| &row["path"]).collect::<Vec<_>>());
                 value["home_mix_count"] = json!(settings::test_widget("home-mix-grid")
@@ -5414,6 +5556,8 @@ fn install_test_control(ui: &Rc<Ui>) {
                 let widget = settings::test_widget(name);
                 value["widget_text"] = json!(widget.as_ref().and_then(|w| w.downcast_ref::<gtk::Label>())
                     .map(|w| w.text().to_string()));
+                value["widget_button_label"] = json!(widget.as_ref().and_then(|w| w.downcast_ref::<gtk::Button>())
+                    .and_then(|w| w.label()).map(|label| label.to_string()));
                 value["widget_opacity"] = json!(widget.as_ref().map(gtk::Widget::opacity));
                 value["widget_can_target"] = json!(widget.as_ref().map(gtk::Widget::can_target));
                 value["widget_collection_playing"] = json!(widget.as_ref().is_some_and(|widget| widget.has_css_class("collection-playing")));
@@ -5424,7 +5568,7 @@ fn install_test_control(ui: &Rc<Ui>) {
                 value["widget_choices"] = json!(widget.and_downcast::<gtk::DropDown>()
                     .and_then(|w| w.model()).map(|model| model.n_items()));
             }
-            if u.page.borrow().as_str() == "wave" {
+            if u.page.route().as_str() == "wave" {
                 value["wave_hint"] = json!(u.wave_hint.borrow().as_str());
                 value["wave_mood_index"] = json!(wave_tuning::MOODS.iter().position(|(_, mood)| u.wave_tuning.selected().options["mood"] == *mood).unwrap_or(0));
                 value["nav_active"] = json!(u.nav_buttons.iter().filter(|(button, _)| button.is_active())
@@ -5467,6 +5611,8 @@ fn install_test_control(ui: &Rc<Ui>) {
                  "animation_running": preview.animation_running});
             value["now_album"] = json!({"text": u.now_album.text().as_str(), "visible": u.now_album.is_visible()});
             value["now_title_rect"] = json!(label_text_bounds(&u.now_title, &u.window));
+            value["now_cover_size"] = json!(u.now_picture.paintable().map(|p| p.intrinsic_width()));
+            value["now_cover_width"] = json!(u.now_picture.width());
             value["now_has_cover"] = json!(u.now_picture.paintable().is_some());
             value["transport_face"] = json!({
                 "loading": u.play_button.has_css_class("buffering"),
@@ -5481,6 +5627,7 @@ fn install_test_control(ui: &Rc<Ui>) {
             value["lyrics_preview"] = settings::lyrics_preview_probe();
             value["player_cover_fit"] = json!(u.mini_picture.content_fit() == gtk::ContentFit::Cover);
             value["timeline_fraction"] = json!(u.timeline.fraction.get());
+            value["normalized"] = json!(u.player.flag("normalized"));
             value["timeline_rect"] = json!(u.timeline.canvas.compute_bounds(&u.window)
                 .map(|b| (b.x(), b.y(), b.width(), b.height())));
             value["ux"] = ux_probe::state(&u);
@@ -5503,8 +5650,8 @@ fn install_test_control(ui: &Rc<Ui>) {
 
                 }
             }
-            if u.settings_view.is_visible() || matches!(u.page.borrow().as_str(), "downloads" | "download_jobs") {
-                for name in ["pref-theme_mode", "connection-status", "download-status", "shortcut-settings", "shortcut-apply"] {
+            if u.settings_view.is_visible() || matches!(u.page.route().as_str(), "downloads" | "download_jobs") {
+                for name in ["pref-theme_mode", "connection-status", "download-status", "shortcut-settings", "shortcut-search"] {
                     if let Some(widget) = settings::test_widget(name) {
                         value[name] = if let Some(label) = widget.downcast_ref::<gtk::Label>() {
                             json!(label.text().as_str())
@@ -5554,7 +5701,7 @@ fn install_test_control(ui: &Rc<Ui>) {
             value["keyboard_navigation"] = json!(u.window.has_css_class("keyboard-navigation"));
             value["mini_like_color"] = json!(u.mini_like.child().map(|w| w.color().to_string()));
             value["search_sections"] =
-                json!(u.page.borrow().starts_with("search:") && u.artist_view.is_visible());
+                json!(u.page.route().starts_with("search:") && u.artist_view.is_visible());
             value["cover_debug"] = json!({"deferred":u.deferred_covers.borrow().len(),"pending":u.cover_pending.borrow().len(),"sample":u.deferred_covers.borrow().values().take(4).filter_map(|(w,_)|w.upgrade()).map(|p|json!({"mapped":p.is_mapped(),"visible":p.is_visible(),"bounds":p.compute_bounds(&u.window).map(|b|(b.x(),b.y(),b.width(),b.height()))})).collect::<Vec<_>>()});
             value["content_right"] = json!(
                 u.content_list
@@ -5659,6 +5806,8 @@ fn glyph(name: &str) -> &'static str {
         "media-skip-forward-symbolic" => "\u{e044}",
         "go-home-symbolic" => "\u{e88a}",
         "system-search-symbolic" => "\u{e8b6}",
+        "go-up-symbolic" => "\u{e5d8}",
+        "go-down-symbolic" => "\u{e5db}",
         "go-previous-symbolic" => "\u{e5c4}",
         "go-next-symbolic" => "\u{e5c8}",
         "media-playlist-shuffle-symbolic" => "\u{e043}",
@@ -5676,7 +5825,6 @@ fn glyph(name: &str) -> &'static str {
         "emblem-system-symbolic" => "\u{e8b8}",
         "preferences-system-symbolic" => "\u{e429}",
         "document-edit-symbolic" => "\u{e3c9}",
-        "window-minimize-symbolic" => "\u{e15b}",
         "window-close-symbolic" => "\u{e5cd}",
         "view-refresh-symbolic" => "\u{e5d5}",
         "view-reveal-symbolic" => "\u{e8f4}",

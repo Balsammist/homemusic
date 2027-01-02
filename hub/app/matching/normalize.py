@@ -125,7 +125,7 @@ _KIND_PATTERNS: list[tuple[str, str]] = [
     ("bass boosted", r"bass\s?boost\w*"),
     ("remix", r"remix\w*|rmx|ремикс\w*|bootleg|rework|flip|(?<!original )(?<!album )mix|vip|dub"),
     ("acoustic", r"acoustic\w*|акустик\w*|акустич\w*|unplugged|piano\s+version"),
-    ("live", r"live|лайв|концерт\w*|concert|живой|живьем"),
+    ("live", r"live|лайв|концерт\w*|concert|живой|живьем|вживую"),
     ("demo", r"demo|демо"),
     ("extended", r"extended"),
     ("edit", r"(?<!radio )(?<!clean )edit"),

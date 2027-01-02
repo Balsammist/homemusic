@@ -248,7 +248,7 @@ async def request_with_backoff(
         except (httpx.TransportError, httpx.TimeoutException) as e:
             last_exc = e
             delay = base_delay * 2**attempt
-            log.warning("http %s %s failed: %r, retry in %.1fs", method, url, e, delay)
+            log.warning("http %s %s failed: %s, retry in %.1fs", method, url, type(e).__name__, delay)
         if attempt < retries:
             await asyncio.sleep(delay + random.uniform(0, 0.5))
     if resp is not None:

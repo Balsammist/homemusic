@@ -124,6 +124,47 @@ def test_a_queued_track_is_not_swapped_for_a_hair_better_one() -> None:
     assert [c.track.ref for c in wave.pick(st, profile(), "discover", {}, n=1, queued={"dz:1"})] == ["dz:1"]
 
 
+def test_ranking_is_stable_and_leaves_the_buffer_intact() -> None:
+    from copy import deepcopy
+
+    queued = cand(5, score=.8)
+    st = state(cand(3), cand(2), cand(4, score=5))
+    st.out[queued.track.ref] = queued
+    before = deepcopy(st.dump())
+    values = {}
+    selected = wave.pick(st, profile(), "discover", {}, n=3, queued={"dz:5"}, excluded={"dz:4"}, values=values)
+    assert [c.track.ref for c in selected] == ["dz:5", "dz:3", "dz:2"]
+    assert values == pytest.approx({"dz:5": 1.1, "dz:3": 1., "dz:2": 1.})
+    assert st.dump() == before
+
+
+async def test_batch_only_reports_delivered_features_and_waits_for_sources() -> None:
+    import asyncio
+
+    from app.mixes import vocal
+
+    first, other = cand(1), cand(2)
+    st = wave.State(language_policy=vocal.LanguagePolicy(mode="strict", languages=["ru"]),
+                    buffer_revision=4, last_request_id="batch-test")
+    st.out = {c.track.ref: c for c in (first, other)}
+    st.last_features = {"dz:1": {"v2_score": .7}, "dz:2": {"v2_score": .6}}
+    st.offered_languages = dict.fromkeys(st.out, vocal.UNKNOWN)
+    rt = wave.Runtime(1, "normal", st)
+    task = asyncio.create_task(asyncio.sleep(0))
+    rt.tasks.add(task)
+    try:
+        pending = wave._batch("sid", rt, None, [first])
+        assert pending.pending and pending.deficit is None
+    finally:
+        await task
+    ready = wave._batch("sid", rt, None, [first])
+    assert not ready.pending and ready.deficit == "language_candidates_exhausted"
+    assert ready.buffer_revision == 4 and ready.request_id == "batch-test"
+    assert ready.features == {"dz:1": {"v2_score": .7}}
+    assert ready.language_observations == {"dz:1": vocal.UNKNOWN}
+    assert list(st.out) == ["dz:1", "dz:2"]
+
+
 def test_state_survives_its_json() -> None:
     st = state(cand(1), played=["Арт A"])
     st.out["dz:2"] = cand(2)
@@ -757,6 +798,8 @@ async def test_handed_out_tracks_are_recorded_once_and_counted_again(env, monkey
 
 
 async def test_a_failing_analytics_write_does_not_break_the_wave(env, monkeypatch) -> None:
+    from app.mixes import wave_store
+
     c = env["client"]
     await history(env["admin"])
     fake_sources(monkeypatch, [tr(5000 + i) for i in range(30)])
@@ -764,7 +807,7 @@ async def test_a_failing_analytics_write_does_not_break_the_wave(env, monkeypatc
     async def broken(*args, **kwargs):
         raise RuntimeError("disk full")
 
-    monkeypatch.setattr(wave, "save_items", broken)
+    monkeypatch.setattr(wave_store, "save_items", broken)
     r = await c.post("/api/wave/start", json={})
 
     assert r.status_code == 200, r.text
@@ -862,12 +905,12 @@ async def test_personal_worker_publishes_stable_snapshots_with_local_identity(en
     async def more():
         return [CatalogTrack(ref=f"hm:{index}", source="hm", id=str(index), title=f"Catalog song {index}",
                              artist=f"Catalog artist {index}", album_title=f"Catalog album {index}", duration_s=200)
-                for index in range(90)]
+                for index in range(130)]
 
-    p.artists.update({artist_key(f"Catalog artist {i}"): 1. for i in (0, 1)})
+    p.artists.update({artist_key(f"Catalog artist {i}"): 1. for i in range(80)})
 
     async def evidence(refs):
-        return {ref: {"ambient"} for ref in refs & {"hm:0", "hm:1"}}
+        return {ref: {"ambient"} for ref in refs & {f"hm:{i}" for i in range(80)}}
 
     monkeypatch.setattr(build, "generators", lambda p, seeds: {"stash": more})
     monkeypatch.setattr(genres, "evidence", evidence)
@@ -938,6 +981,13 @@ async def test_personal_worker_publishes_stable_snapshots_with_local_identity(en
                                             basis="artists", directions=[]) is None
     assert (await client.get("/api/mixes/personal")).json() == rebuilt
 
+    async def insufficient(refs):
+        return {ref: {"ambient"} for ref in refs & {"hm:0"}}
+
+    monkeypatch.setattr(genres, "evidence", insufficient)
+    await personal_store.handle_build(Job(id=later.id + 1, payload_json=later.payload_json))
+    assert (await client.get("/api/mixes/personal")).json() == rebuilt
+
     # Previously published rows cannot prove edition-wide disjointness.
     async with session_scope() as s:
         await s.execute(update(Mix).where(Mix.personal_snapshot_id == rebuilt["snapshot_id"]).values(stats_json={}))
@@ -995,6 +1045,7 @@ async def test_catalog_track_metadata_endpoint_preserves_identity_without_audio(
 
 async def test_start_returns_first_ready_batch_while_slow_source_continues(env, monkeypatch):
     import asyncio
+
     from app.config import get_settings
 
     await history(env["admin"])
@@ -1018,8 +1069,8 @@ async def test_start_returns_first_ready_batch_while_slow_source_continues(env, 
 
 
 async def test_file_metadata_uses_exact_remembered_artwork_without_audio(env, monkeypatch):
-    from app.providers.base import Candidate
     from app import listen
+    from app.providers.base import Candidate
 
     async def remembered(ref):
         return Candidate(provider="hitmoz", provider_id="exact", artist="Artist", title="File song",

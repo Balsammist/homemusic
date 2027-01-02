@@ -73,7 +73,7 @@ impl Ui {
 
     pub(super) fn set_page_queue_source(&self, tracks: &[Track], explicit_collection: bool) {
         let title = self.title.text();
-        let route = self.page.borrow();
+        let route = self.page.route();
         self.set_queue_source(&title);
         self.queue_context.set(Self::listening_context(&route));
         if !Collection::tracked(&route) {
@@ -222,7 +222,7 @@ impl Ui {
         }
         self.wave_tuning.cancel_launch();
         self.invalidate_continuation();
-        self.wave.take();
+        self.leave_wave();
         self.set_queue_source(&collection.title);
         self.queue_context.set(Self::listening_context(&collection.route));
         if Collection::tracked(&collection.route) {
@@ -257,7 +257,7 @@ impl Ui {
                 &collection.caption,
                 &collection.cover,
             );
-            if self.page.borrow().as_str() == "home" {
+            if self.page.route().as_str() == "home" {
                 self.fill_home();
             }
         }

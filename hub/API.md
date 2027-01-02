@@ -110,7 +110,7 @@ The old unscoped `hm.recentSearches` localStorage key is not imported into an ac
 |---|---|---|
 | GET | `/api/search?q=&local_only=false` | `SearchOut` includes up to 20 library tracks, `suggestions` (query completions), artists, albums and `collections` (up to 12 each), the first 25 Deezer tracks plus verified matches and ownership. Collections include the account's saved mixes and own Navidrome playlists. With `local_only=true`, the Hub searches its local records and mixes without contacting providers or rebuilding a cold taste profile. |
 | GET | `/api/search/tracks?q=&offset=&limit=25` | `SearchTracksOut` `{tracks, next_offset}` — further tracks of the same search from `offset` (`tracks_next`, then `next_offset`; `null` — the end). Offsets count Deezer's results, so a page may hold fewer tracks than `limit` (repeats are dropped) and may repeat a track of an earlier page: the client drops those by `ref`. `502` if Deezer fails |
-| GET | `/api/search/providers?q=&provider=&group=` | `ProviderSearchOut`: raw downloadable files from hitmoz / hitmos_fm / ytdlp and re-uploads by small channels: `yt_reupload` (plain YouTube without official copies) and `soundcloud` (for a Russian track both are regular sources of downloads and listening, ahead of YouTube Music). `provider` — one source; `group=sources` — only the regular ones, `group=reuploads` — only re-uploads (slower: SoundCloud takes seconds, so the PWA asks for the two groups separately); no `group` — all. A re-upload has `extra.reupload=true`, `extra.channel`, `extra.original_title` (its own title; `artist`/`title` are parsed from it, either order of "Artist - Title"), `extra.uncensored` — the uploader's word: `true` for "(без цензуры)"/"(правильная версия)", `false` for "(без мата)"/clean, absent otherwise. The Hub remembers every file it returns (30 days): it can be listened to (`/api/listen*`) and downloaded (`track_refs`) by its ref `file:<provider>:<provider_id>` |
+| GET | `/api/search/providers?q=&provider=&group=` | `ProviderSearchOut`: raw downloadable files from hitmoz / hitmos_fm / ytdlp and re-uploads by small channels: `yt_reupload` (plain YouTube without official copies) and `soundcloud` (for Russian tracks both are regular download sources ahead of YouTube Music). `provider` — one source; `group=sources` — only the regular ones, `group=reuploads` — only re-uploads (slower: SoundCloud takes seconds, so the PWA asks for the two groups separately); no `group` — all. A re-upload has `extra.reupload=true`, `extra.channel`, `extra.original_title` (its own title; `artist`/`title` are parsed from it, either order of "Artist - Title"), `extra.uncensored` — the uploader's word: `true` for "(без цензуры)"/"(правильная версия)", `false` for "(без мата)"/clean, absent otherwise. The Hub remembers every file it returns (30 days): it can be listened to (`/api/listen*`) and downloaded (`track_refs`) by its ref `file:<provider>:<provider_id>` |
 | GET | `/api/catalog/artist/{ref}` | `ArtistPageOut` — `ref` like `dz:4505880` or `hm:123`; albums/singles/compilations sorted newest first |
 | GET | `/api/catalog/album/{ref}` | `AlbumOut` with `tracks: TrackOut[]` (`owned`, `nd_song_id`, `downloading`, `star_pending`) |
 
@@ -170,6 +170,8 @@ A picked re-upload (`items[].candidate` with `extra.reupload`) is looked up in D
 `full=1` remains supported. Omitting it or passing `full=0` does not enable clips.
 `ListenOut.kind` is `full` for a provider file or `library` for an owned file. A `file:` ref keeps the exact user choice.
 For a Deezer catalog track the Hub checks the library, regular providers, then `sources.download_fallback`.
+Automatic playback skips SoundCloud in both lists and ignores earlier automatic SoundCloud picks.
+The Files tab can still play an explicitly selected SoundCloud upload by its `file:soundcloud:…` ref.
 If only a clip is available both endpoints return `503` with an explanation. A retry checks the sources again.
 
 Use `GET /api/listen?ref=dz:…&preview=1` for an explicit 30-second Deezer preview. It returns `kind=preview`
@@ -182,8 +184,8 @@ original-name lookup to 3 s, each regular search to 6 s, fallback search to 8 s,
 the Hub waits up to 40 s for that, a longer ad counts as a file that does not open);
 these are stage limits, not a guaranteed total startup time. Download matching itself keeps its normal budget.
 Source order (`config.yaml`, `sources`): a Russian track (Cyrillic, a CIS release, or `lang=ru`) — hitmoz → hitmos_fm →
-SoundCloud → YouTube re-uploads → YouTube Music (official copies are often edited since the 2026 law); other tracks —
-YouTube Music → hitmoz. Files a source uploaded on or after its cutoff (`sources.uploaded_before`: SoundCloud — 2026-05-01)
+YouTube re-uploads → YouTube Music (official copies are often edited since the 2026 law); other tracks follow
+`sources.default`. Files a source uploaded on or after its cutoff (`sources.uploaded_before`: SoundCloud — 2026-05-01)
 are not taken by listening and downloads; the provider search (Files tab) still shows them.
 Full picks are remembered per `ref` for 30 days and survive restarts. The Hub renews the upstream link and ignores cached previews from earlier versions.
 A pick from a source that a changed order now puts behind one not asked at the time is picked again.
@@ -373,8 +375,13 @@ A conflicting edit returns `409` with `wave_preset_changed`. Built-in presets ar
 `POST /api/wave/start` accepts `{preset_id, preset_revision?}` or explicit wave options. Its session retains the
 effective settings and the selected preset revision when a saved preset is changed later. Optional `tuning`
 includes `novelty` and `new_artists` (target fractions), `audio_weight`, `session_weight`, `artist_gap`,
-`repeat_days`, `genres` and `strict_genre`. A strict genre only accepts normalized tags from local files or verified
+`repeat_days`, `genres` and `strict_genre`. For v2, omitted or null `repeat_days` excludes the last 30 qualifying listens across contexts. Starts and short skips do not advance the window. Explicit values 1–30 select calendar days, 0 disables this window. A strict genre only accepts normalized tags from local files or verified
 recordings. The response can return `genre_candidates_exhausted`, with the exact source in `wave_playback_ref`.
+
+V2 separates liked recordings from previously heard recordings without a like. Within the familiar
+share it aims for about two liked recordings in five, accounting for the played and buffered prefix
+when appending. A mood wave also considers earlier personal mixes before its first delivery. Current
+recording evidence, language, genre and repeat checks still apply.
 
 The start and refill responses carry `buffer_revision`. A refill can provide the expected revision and
 a stable `request_id`. Retrying the most recent committed request replays that offer. A competing write
@@ -392,7 +399,10 @@ the default artifact loader.
 
 `GET /api/mixes/personal` returns the last published daily snapshot, with stable series IDs, tracks, build status,
 and `next_refresh_at` as epoch seconds. A refresh in progress preserves the previous snapshot.
-`POST /api/mixes/personal/refresh` requests an account-scoped refresh. `PATCH /api/mixes/personal/{series_id}`
+`POST /api/mixes/personal/refresh` requests one complete account-scoped edition. The response
+contains `queued`. Active builds and full builds requested within 15 minutes suppress duplicates.
+`POST /api/mixes/personal/{series_id}/refresh` only updates the selected series.
+`PATCH /api/mixes/personal/{series_id}`
 accepts `{title: string | null}`, with null restoring the generated title. The legacy numeric mix endpoints
 and their Navidrome synchronization are preserved. An operator can enable public artist radio via
 `mixes.listenbrainz_radio`. The requests send verified public MusicBrainz IDs and do not send private history.

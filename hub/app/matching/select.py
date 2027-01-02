@@ -77,6 +77,36 @@ def uploaded_in_time(c: Candidate, cutoffs: dict[str, date]) -> bool:
     return before is None or c.upload_date is None or c.upload_date < before
 
 
+_LIVE = re.compile(r"\b(?:live|лайв|концерт\w*|concert|вживую|живьем|живой звук)\b", re.I)
+
+
+def _live_album(album: str | None) -> bool:
+    return bool(album and (version_kind(normalize_title(album).version) == "live"
+                           or re.search(r"\b(?:live (?:at|in|from)|in concert|концерт в)\b", album, re.I)))
+
+
+def _recording_kinds(q: TrackQuery, c: Candidate) -> set[str]:
+    """Display titles may omit tags that survive in the download name or page heading."""
+    kinds = set()
+    if kind := version_kind(c.extra.get("version")):
+        kinds.add(kind)
+    for raw in (c.title, c.extra.get("original_title"), c.extra.get("full_title"), c.extra.get("file_name")):
+        if not raw:
+            continue
+        text = _prep(raw.replace("_", " ")).casefold()
+        text = text.removeprefix(_prep(c.artist).casefold() + " - ")
+        if kind := version_kind(normalize_title(text).version):
+            kinds.add(kind)
+        # Ignore words belonging to the actual title or artist, e.g. "Live Forever".
+        title = _prep(q.title.replace("_", " ")).casefold()
+        remainder = re.sub(rf"(?<!\w){re.escape(title)}(?!\w)", " ", text, count=1)
+        if _LIVE.search(remainder):
+            kinds.add("live")
+    if _live_album(c.album):
+        kinds.add("live")
+    return kinds
+
+
 def rank_candidates(
     q: TrackQuery, cands: list[Candidate], cfg: MatchingCfg, *,
     automatic: bool = False, allow_missing_duration: bool = False,
@@ -90,6 +120,8 @@ def rank_candidates(
     """
     q_version = q.version or normalize_title(q.title).version
     q_kind = version_kind(q_version)
+    if automatic and not q_kind and _live_album(q.album):
+        q_kind = "live"
     q_hay = _hay(q.artist, q.title, q.version)
     kept: list[tuple[tuple, Candidate]] = []
     for idx, c in enumerate(cands):
@@ -113,12 +145,7 @@ def rank_candidates(
         if automatic:
             if bd.title < cfg.auto_threshold or (q.duration_s and not c.duration_s and not allow_missing_duration):
                 continue
-            versions = (
-                normalize_title(c.title).version,
-                c.extra.get("version"),
-                normalize_title(c.extra.get("original_title")).version,
-            )
-            kinds = {kind for v in versions if (kind := version_kind(v)) is not None}
+            kinds = _recording_kinds(q, c)
             if kinds != ({q_kind} if q_kind else set()):
                 continue
             explicit = _explicit(c)

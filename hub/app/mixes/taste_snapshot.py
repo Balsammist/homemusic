@@ -40,6 +40,7 @@ class TasteEvent:
     device_id: str | None = None
     listened_ms: int | None = None
     end_reason: str | None = None
+    track_metadata: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -100,9 +101,9 @@ async def load_snapshot(session, user_id: int, *, now: datetime) -> TasteSnapsho
     """
     from sqlalchemy import or_, select
 
-    from app.api.schemas import RECOMMENDATION_EVENT_KINDS
     from app.favorites import AliasIndex, aliases
     from app.library.owned import quiet
+    from app.mixes.contracts import RECOMMENDATION_EVENT_KINDS
     from app.models import Album, Dislike, DownloadItem, FavoriteSubject, MixSettings, PlayEvent, Track
     from app.plays import Ids
 

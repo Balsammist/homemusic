@@ -341,19 +341,19 @@ class Instance:
             state['_pid'] = self.app.pid
             return state
 
-    def until(self, predicate, timeout=15):
+    def until(self, predicate, timeout=15, *, timing_only=False):
         deadline = time.monotonic()+timeout
         last = None
         while time.monotonic() < deadline:
             if self.app.poll() is not None:
                 raise RuntimeError(f'Owned GUI exited with {self.app.returncode}')
             try:
-                last = self.rpc()
+                last = self.rpc(timing_only=timing_only)
                 if predicate(last):
                     return last
             except (OSError, ValueError):
                 pass
-            time.sleep(.1)
+            time.sleep(.015 if timing_only else .1)
         raise AssertionError(f'IPC condition timed out; last state: {last}')
 
     def resize(self, width, height=820):
@@ -412,6 +412,46 @@ class Instance:
                         self.app.wait(timeout=3)
         finally:
             self.log.close()
+
+
+def check_lyrics_provider_order(app):
+    def prefs():
+        return json.loads((app.root / 'settings.json').read_text())
+
+    def move(key, direction):
+        app.rpc('fixture_click_settings', widget=f'pref-lyrics_{key}-{direction}')
+
+    app.rpc('fixture_toggle_setting', widget='pref-lyrics_kugou', enabled=False)
+    move('lrcred', 'up')
+    move('lrcred', 'up')
+    move('unison', 'down')
+    move('unison', 'up')
+    move('kugou', 'down')
+    expected = ['lyrics_lrcred', 'lyrics_lrclib', 'lyrics_simpmusic',
+                'lyrics_kugou', 'lyrics_unison', 'lyrics_betterlyrics']
+    assert prefs()['lyrics_provider_order'] == expected
+    assert not prefs()['lyrics_kugou']
+    app.rpc('fixture_toggle_setting', widget='pref-lyrics_kugou', enabled=True)
+    assert prefs()['lyrics_kugou'] and prefs()['lyrics_provider_order'] == expected
+
+
+def check_timeline_input(app, display):
+    app.rpc('pause')
+    app.rpc('seek', position=15.)
+    start = app.until(lambda s: s['paused'] and abs(s['position'] - 15.) < .05)
+    rect = start['timeline_rect']
+    for down in (True, False):
+        display.wheel(start, rect, down)
+        time.sleep(.15)
+        assert abs(app.rpc()['position'] - 15.) < .05, 'wheel moved timeline'
+    display.pointer(start, rect, 0, click_only=True)
+    middle = app.until(lambda s: abs(s['position'] - s['duration'] / 2) < .6)
+    subprocess.run(['xdotool', 'key', 'Right'], check=True, timeout=5)
+    app.until(lambda s: s['position'] > middle['position'] + .8)
+    subprocess.run(['xdotool', 'key', 'Left'], check=True, timeout=5)
+    app.until(lambda s: abs(s['position'] - middle['position']) < .1)
+    display.pointer(start, rect, round(rect[2] * .2), hold_ms=120)
+    app.until(lambda s: .64 < s['position'] / s['duration'] < .76)
 
 
 def check_wavy_pointer_seek(app, display, playing):
@@ -823,14 +863,18 @@ def check_wave_redesign(fourth, display, fixture, captures, checks, report, stri
     initial = fourth.until(lambda s: s['page'] == 'home' and s['home_mix_count'] == 7)
     assert '/api/nd/albums/fixture-album' not in initial['home_recent_paths'], initial['home_recent_paths']
     report['mood_geometry'] = []
-    for width in (1280, 1440, 1920):
-        fourth.resize(width, 1080)
+    def check_mood_width(width, full):
         viewport = fourth.rpc(probe_widget='home-mood-scroll')['widget_rect'][2]
         card = fourth.rpc(probe_widget='home-mood-open')['widget_rect'][2]
-        visible = (viewport + 10) / (card + 10)
-        assert visible >= 3.3 and card >= 192, (width, viewport, card)
+        fraction = (viewport - full * (card + 10)) / card
+        assert 0.39 <= fraction <= 0.55 and card >= 192, (width, viewport, card)
+        visible = full + fraction
         report['mood_geometry'].append([width, viewport, card, round(visible, 2)])
-    checks.append('four_mood_cards_fit_or_show_part_of_fourth')
+
+    for width in (1280, 1440, 1920):
+        fourth.resize(width, 1080)
+        check_mood_width(width, 3)
+    checks.append('mood_shelf_shows_part_of_next_card_after_resize')
     wave = fourth.rpc(probe_widget='home-wave')
     display.pointer(wave, wave['widget_rect'], 0, click_only=True)
     still_home = fourth.rpc()
@@ -850,6 +894,10 @@ def check_wave_redesign(fourth, display, fixture, captures, checks, report, stri
     fourth.rpc('navigate', page='home')
     home = fourth.until(lambda s: s['page'] == 'home' and s['navigation_motion']['progress'] is None)
     assert home['home_recent_paths'] == initial['home_recent_paths'], home['home_recent_paths']
+    open_control('home-mixes-refresh')
+    fourth.until(lambda _: any(r['method'] == 'POST' and
+        r['path'] == '/api/mixes/personal/refresh' for r in fixture.requests))
+    checks.append('home_refreshes_all_personal_mixes')
     open_control('home-collection-open')
     fourth.until(lambda s: s['page'] == 'personal:fixture-daily-0' and s['items'] == 2)
     before_refresh = getattr(fixture, 'personal_groups', PERSONAL_GROUPS)
@@ -917,6 +965,10 @@ def check_wave_redesign(fourth, display, fixture, captures, checks, report, stri
     fourth.until(lambda s: 24 <= s['position'] < 26 and s['timeline_display']['seek'] >= 24)
     fixture.delays['/api/wave/start'] = .6
     wave_control('wave-mood-calm')
+    wave_control('wave-mood-calm')
+    assert fourth.rpc()['wave_options_selected'].get('mood') == 'calm'
+    wave_control('wave-mood-any')
+    assert fourth.rpc()['wave_options_selected'].get('mood') is None
     wave_control('wave-mood-energetic')
     wave_control('wave-preset-discover', 'Return')
     preset_wave = fourth.until(lambda s: not s['wave_tuning_pending'] and s['wave_id'] != recovered['wave_id'])
@@ -977,6 +1029,7 @@ def check_wave_redesign(fourth, display, fixture, captures, checks, report, stri
             return state if rect and 70 < rect[1] < 640 else None
         fourth.until(mood_scrollbar)
         shelf = fourth.rpc(probe_widget='home-mood-scrollbar')
+        check_mood_width(820, 2)
         x, y, w, h = shelf['widget_rect']
         assert shelf['home_mood_scroll'][1] > 0, shelf['home_mood_scroll']
         display.pointer(shelf, [x + w * .76, y, 4, h], 0, click_only=True)
@@ -1009,6 +1062,20 @@ def check_wave_redesign(fourth, display, fixture, captures, checks, report, stri
     assert seeded['queue_refs'][1] == manual, seeded
     fourth.rpc('navigate', page='home')
     fourth.until(lambda s: s['page'] == 'home')
+    wave_control('home-wave-play')
+    resumed = fourth.until(lambda s: s['wave_id'] == previous['wave_id'] and s['playing'])
+    assert resumed['canonical_ref'] == previous['canonical_ref']
+    assert resumed['queue_refs'][1] == manual
+    fourth.rpc('navigate', page='likes')
+    fourth.until(lambda s: s['page'] == 'likes' and s['items'] == 6)
+    fourth.rpc('context', index=1)
+    wave_control('track-menu-wave')
+    seeded = fourth.until(lambda s: not s['wave_tuning_pending'] and s['wave_id'] != previous['wave_id'])
+    fourth.rpc('navigate', page='home')
+    wave_control('wave-presets')
+    wave_control('wave-mood-calm')
+    wave_control('wave-mood-any')
+    wave_control('wave-close-settings')
     fixture.delays['/api/wave/start'] = 7
     wave_control('home-wave-play')
     fourth.until(lambda s: s['wave_tuning_pending'])
@@ -1346,7 +1413,7 @@ def run(output):
             report['first_navigation_paint_us'] = check_navigation_motion(first, captures)
             checks.append('expressive_left_sidebar_and_settings_transitions_clip_enter_and_return')
             checks.append('home_transition_paints_with_ordinary_latency_and_duration')
-            for page, count in [('library', 1), ('playlists', 2), ('/api/playlists/fixture-playlist', 6),
+            for page, count in [('library', 1), ('playlists', 4 + len(PERSONAL_GROUPS)), ('/api/playlists/fixture-playlist', 6),
                                 ('/api/nd/albums/fixture-album', 6), ('likes', 6)]:
                 first.rpc('navigate', page=page)
                 state = first.until(lambda s: s['page'] == page and s['status'] == '' and s['items'] == count)
@@ -1453,7 +1520,8 @@ def run(output):
             for _ in range(3):
                 first.rpc('navigate', page='/api/nd/albums/fixture-album')
                 state = first.until(lambda s: not s['artist_visible'] and s['items'] == 6 and s['status']=='' and s['subtitle'].startswith('Fixture Artist')
-                                    and s.get('page_cover_rect') and s['page_cover_rect'][2] == 140)
+                                    and s.get('page_cover_rect') and s['page_cover_rect'][2] == 140
+                                    and s['navigation_motion']['progress'] is None)
                 display.pointer(state, state['subtitle_rect'], 0)
                 first.until(lambda s: s['artist_visible'])
             checks.append('repeated_album_artist_and_direct_artist_navigation_stays_alive')
@@ -1670,6 +1738,14 @@ def run(output):
             first.rpc('queue_move',**{'from':5,'to':2})
             first.until(lambda s:s['queue_refs']==q['queue_refs'] and s['user_queue_end']==4)
             checks.append('physical_queue_insertion_across_boundary_reversible')
+            for offset in (-12, 12):
+                rect = [source['x']+80, source['y']+offset, 12, source['height']]
+                display.pointer(q, rect, 0, dy=target['y']+2-source['y']-source['height']/2-offset, hold_ms=200)
+                dropped = first.until(lambda s: s['queue_refs']==moved and s['user_queue_end']==3)
+                assert dropped['page']==q['page'] and dropped['artist_visible']==q['artist_visible']
+                first.rpc('queue_move', **{'from':5,'to':2})
+                first.until(lambda s: s['queue_refs']==q['queue_refs'] and s['user_queue_end']==4)
+            checks.append('queue_drag_from_title_and_artist_without_navigation')
             first.rpc('shuffle')
             shuffled=first.rpc()
             assert shuffled['queue_refs'][:5] == q['queue_refs'][:5], shuffled
@@ -1852,7 +1928,9 @@ def run(output):
             display.pointer(state, [2, 2, 4, 4], 0, key_only=down)
             display.pointer(state, [2, 2, 4, 4], 0, key_only='Escape')
             second.until(lambda s: not second.rpc(probe_widget='search-suggestions')['widget_rect'])
-            assert second.rpc()['page'] == 'home'
+            state = second.rpc()
+            assert state['page'] == 'home' and state['search_query'] == 'all' and not state['search_focused']
+            second.rpc('fixture_focus', widget='catalog-search')
             display.pointer(state, [2, 2, 4, 4], 0, key_only='Return')
             second.until(lambda s:s['page']=='search:all' and s['items']==8 and s['status']=='')
             checks.append('keyboard_search_suggestions_dismiss_and_submit')
@@ -1956,7 +2034,7 @@ def run(output):
             second.rpc('fixture_select_settings', widget='pref-lyrics_animation', index=1)
             second.rpc('fixture_select_settings', widget='pref-lyrics_animation', index=0)
             second.rpc('fixture_select_settings', widget='pref-lyrics_word_animation', index=1)
-            second.rpc('fixture_select_settings', widget='pref-lyrics_provider_first', index=1)
+            check_lyrics_provider_order(second)
             second.rpc('fixture_toggle_setting', widget='pref-lyrics_in_player', enabled=False)
             second.rpc('fixture_toggle_setting', widget='pref-lyrics_live_in_player', enabled=True)
             second.rpc('fixture_toggle_setting', widget='pref-lyrics_soft_focus', enabled=True)
@@ -2298,6 +2376,10 @@ def run(output):
             if isinstance(display, NativeDisplay):
                 check_wavy_pointer_seek(first, display, resumed)
                 checks.append('wave_keeps_moving_during_forward_backward_and_repeated_pointer_seeks')
+                check_timeline_input(first, display)
+                first.rpc('toggle_play')
+                first.until(lambda s: s['bars']['wave_level'] == 1.)
+                checks.append('timeline_ignores_wheel_keeps_click_drag_and_keyboard')
             first.rpc('fixture_select_settings', widget='pref-wave_speed', index=0)
             frozen = first.rpc()['bars']['phase']
             time.sleep(.12)
@@ -2555,10 +2637,30 @@ def run(output):
     return int(report['status'] != 'passed')
 
 
+def run_navigation(output):
+    from navigation_case import exercise
+
+    output.mkdir(mode=0o700)
+    display = NativeDisplay(output)
+    events = []
+    try:
+        display.start()
+        with backend() as (fixture, base):
+            app = Instance(output, 1, base)
+            try:
+                exercise(app, fixture, events)
+            finally:
+                app.close()
+    finally:
+        display.close()
+        print(json.dumps(events, ensure_ascii=False))
+    return 0
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--focus', choices=['redesign'])
+    parser.add_argument('--focus', choices=['redesign', 'navigation'])
     args = parser.parse_args()
-    runner = run_redesign if args.focus else run
+    runner = {'redesign': run_redesign, 'navigation': run_navigation}.get(args.focus, run)
     raise SystemExit(runner(args.output_dir.resolve()))

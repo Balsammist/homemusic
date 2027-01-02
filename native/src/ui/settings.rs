@@ -73,6 +73,7 @@ const LYRICS: &[&str] = &[
     "lyrics_betterlyrics",
     "lyrics_unison",
     "lyrics_provider_first",
+    "lyrics_provider_order",
     "lyrics_romanize",
     "lyrics_romanize_main",
     "lyrics_romanize_script",
@@ -250,7 +251,7 @@ impl Settings {
                 saved[*id]
                     .as_str()
                     .and_then(gtk::accelerator_parse)
-                    .map(|(key, mods)| normalize(key, mods))
+                    .map(|(key, mods)| normalize(saved_layout_key(key), mods))
                     .filter(|binding| allowed(*binding))
                     .unwrap_or(fallback)
             })
@@ -1229,30 +1230,12 @@ impl Ui {
         self.toggle(
             &sources,
             "Предпочитать пословную синхронизацию",
-            "Сравнивает ответы включённых источников, чтобы найти пословный тайминг.",
+            "При равном качестве синхронизации выбирается источник выше в списке. Без этой опции поиск идёт по порядку до первого синхронизированного текста.",
             "lyrics_prefer_words",
             true,
             |u, _| u.now_lyrics.load(u, u.current.borrow().as_ref()),
         );
-        let provider_names: Vec<_> = super::lyric_sources::PROVIDERS.iter().map(|(name, _, _)| *name).collect();
-        self.choice(
-            &sources,
-            "Первый источник",
-            "При одинаковом качестве текст берётся из приоритетного источника.",
-            "lyrics_provider_first",
-            &provider_names,
-            pref_index("lyrics_provider_first", 0, provider_names.len() as u64),
-            |index| json!(index),
-            |u| u.now_lyrics.load(u, u.current.borrow().as_ref()),
-        );
-        for &(name, _, key) in super::lyric_sources::PROVIDERS {
-            let description = if key == "lyrics_simpmusic" {
-                "Используется для треков с идентификатором YouTube."
-            } else {
-                ""
-            };
-            self.toggle(&sources, name, description, key, true, |u, _| u.now_lyrics.load(u, u.current.borrow().as_ref()));
-        }
+        self.lyric_provider_settings(page);
         let translate = group(page, "Перевод");
         self.toggle(
             &translate,
@@ -1382,6 +1365,79 @@ impl Ui {
             LYRICS,
             Self::apply_appearance,
         );
+    }
+
+    fn lyric_provider_settings(self: &Rc<Self>, page: &gtk::Box) {
+        use super::lyric_sources::{PROVIDERS, configured_order};
+
+        let prefs = Value::Object(crate::config::read_settings().unwrap_or_default());
+        let order = Rc::new(RefCell::new(configured_order(&prefs)));
+        let list = group(page, "Источники текста в порядке приоритета");
+        let mut buttons = Vec::new();
+        for (position, &index) in order.borrow().iter().enumerate() {
+            let (name, _, key) = PROVIDERS[index];
+            let description = if key == "lyrics_simpmusic" {
+                "Используется для треков с идентификатором YouTube."
+            } else {
+                ""
+            };
+            let controls = hbox(4);
+            let up = icon_button("go-up-symbolic", &format!("Поднять {name}"), "flat");
+            let down = icon_button("go-down-symbolic", &format!("Опустить {name}"), "flat");
+            up.set_widget_name(&format!("pref-{key}-up"));
+            down.set_widget_name(&format!("pref-{key}-down"));
+            up.set_sensitive(position > 0);
+            down.set_sensitive(position + 1 < PROVIDERS.len());
+            controls.append(&up);
+            controls.append(&down);
+            let toggle = self.preference_switch(key, true, |u, _| {
+                u.now_lyrics.load(u, u.current.borrow().as_ref());
+            });
+            toggle.update_property(&[gtk::accessible::Property::Label(name)]);
+            controls.append(&toggle);
+            let item = row(name, description, &controls);
+            if let Some(title) = item.first_child() { title.set_valign(gtk::Align::Center); }
+            list.append(&item);
+            buttons.push((up, down));
+        }
+        let arrows = Rc::new(buttons.iter().enumerate().map(|(position, (up, down))| {
+            (order.borrow()[position], up.downgrade(), down.downgrade())
+        }).collect::<Vec<_>>());
+        for (position, (up, down)) in buttons.into_iter().enumerate() {
+            let index = order.borrow()[position];
+            for (button, delta) in [(up, -1), (down, 1)] {
+                let order = order.clone();
+                let list = list.downgrade();
+                let arrows = arrows.clone();
+                let ui = Rc::downgrade(self);
+                button.connect_clicked(move |_| {
+                    let (Some(ui), Some(list)) = (ui.upgrade(), list.upgrade()) else { return };
+                    let mut order = order.borrow_mut();
+                    let Some(from) = order.iter().position(|&id| id == index) else { return };
+                    let Some(to) = from.checked_add_signed(delta).filter(|&to| to < order.len()) else { return };
+                    let mut next = order.clone();
+                    next.swap(from, to);
+                    let keys: Vec<_> = next.iter().map(|&id| PROVIDERS[id].2).collect();
+                    if !ui.save_preferences(&[
+                        ("lyrics_provider_order", json!(keys)),
+                        ("lyrics_provider_first", json!(next[0])),
+                    ], &[]) { return; }
+                    let moved = child(list.upcast_ref(), from);
+                    let neighbor = child(list.upcast_ref(), to);
+                    if delta < 0 {
+                        list.reorder_child_after(&moved, neighbor.prev_sibling().as_ref());
+                    } else {
+                        list.reorder_child_after(&moved, Some(&neighbor));
+                    }
+                    *order = next;
+                    for (id, up, down) in arrows.iter() {
+                        if let Some(up) = up.upgrade() { up.set_sensitive(order.first() != Some(id)); }
+                        if let Some(down) = down.upgrade() { down.set_sensitive(order.last() != Some(id)); }
+                    }
+                    ui.now_lyrics.load(&ui, ui.current.borrow().as_ref());
+                });
+            }
+        }
     }
 
     fn lyrics_settings_preview(self: &Rc<Self>, appearance: LyricsAppearance) -> gtk::Box {
@@ -1727,6 +1783,14 @@ impl Ui {
             |index| json!(index),
             Self::apply_volume_limit,
         );
+        self.toggle(
+            &sound,
+            "Выравнивание громкости",
+            "Сглаживает разницу между тихими и громкими записями. Действует со следующего трека.",
+            "normalize_volume",
+            false,
+            |_, _| {},
+        );
         let wheel = gtk::SpinButton::with_range(1., 15., 1.);
         wheel.set_widget_name("pref-volume_wheel_step");
         wheel.set_value(f64::from(material::volume_wheel_step()));
@@ -1768,6 +1832,7 @@ impl Ui {
                 "volume_curve_v2",
                 "volume",
                 "volume_limit",
+                "normalize_volume",
                 "volume_wheel_step",
                 "audio_quality",
                 "audio_buffer",
@@ -1982,83 +2047,52 @@ impl Ui {
 
     fn shortcut_settings(self: &Rc<Self>, page: &gtk::Box) {
         let help = label(
-            "Активируйте кнопку сочетания и нажмите клавишу или сочетание. Щёлкните вне кнопки, чтобы отменить запись.",
+            "Выберите действие и нажмите сочетание. Изменения сохраняются сразу. Esc или щелчок вне кнопки отменяет запись. Ctrl+Shift+Q закрывает плеер.",
             "muted",
         );
         help.set_wrap(true);
         page.append(&help);
         let keyboard = group(page, "Клавиатура");
-        let mut entries = Vec::new();
-        for ((_, id, title, _), (key, mods)) in SHORTCUTS
-            .iter()
-            .zip(self.settings.shortcuts.borrow().iter().copied())
-        {
+        for (index, (_, id, title, _)) in SHORTCUTS.iter().enumerate() {
+            let (key, mods) = self.settings.shortcuts.borrow()[index];
             let input = button(&gtk::accelerator_get_label(key, mods), None, "tonal shortcut-editor");
             input.set_widget_name(&format!("shortcut-{id}"));
             input.set_width_request(140);
-            let draft = Rc::new(Cell::new((key, mods)));
-            let recording = Rc::new(Cell::new(false));
-            let active = recording.clone();
-            input.connect_clicked(move |input| {
-                active.set(true);
+            input.connect_clicked(|input| {
+                input.grab_focus();
+                input.add_css_class("recording");
                 input.set_label("Нажмите клавишу…");
             });
             let focus = gtk::EventControllerFocus::new();
-            let active = recording.clone();
-            let value = draft.clone();
+            let weak = Rc::downgrade(self);
             let field = input.downgrade();
-            focus.connect_leave(move |_| {
-                if active.replace(false) && let Some(field) = field.upgrade() {
-                    let (key, mods) = value.get();
+            let finish = move || {
+                if let (Some(ui), Some(field)) = (weak.upgrade(), field.upgrade()) {
+                    field.remove_css_class("recording");
+                    let (key, mods) = ui.settings.shortcuts.borrow()[index];
                     field.set_label(&gtk::accelerator_get_label(key, mods));
                 }
-            });
+            };
+            let cancel = finish.clone();
+            focus.connect_leave(move |_| cancel());
             input.add_controller(focus);
-            let value = draft.clone();
             let field = input.downgrade();
-            let active = recording.clone();
+            let weak = Rc::downgrade(self);
             watch_bindings(
                 &input,
-                move |_| active.get(),
+                move |_| field.upgrade().is_some_and(|field| field.has_css_class("recording")),
                 move |binding| {
-                    recording.set(false);
-                    value.set(binding);
-                    if let Some(field) = field.upgrade() {
-                        field.set_label(&gtk::accelerator_get_label(binding.0, binding.1));
+                    if binding != (gdk::Key::Escape, gdk::ModifierType::empty())
+                        && let Some(ui) = weak.upgrade()
+                    {
+                        ui.assign_shortcut(index, binding);
                     }
+                    finish();
                     glib::Propagation::Stop
                 },
             );
             keyboard.append(&row(title, "", &input));
-            entries.push(draft);
         }
-        let apply = button("Применить сочетания", None, "primary");
-        apply.set_widget_name("shortcut-apply");
-        apply.set_halign(gtk::Align::Start);
-        let u = Rc::downgrade(self);
-        apply.connect_clicked(move |_| {
-            let Some(u) = u.upgrade() else { return };
-            let bindings: Vec<_> = entries.iter().map(|draft| draft.get()).collect();
-            if bindings_conflict(&bindings) {
-                u.notice("Сочетание уже назначено другому действию", true);
-                return;
-            }
-            let values: serde_json::Map<_, _> = SHORTCUTS
-                .iter()
-                .zip(&bindings)
-                .map(|((_, id, _, _), (key, mods))| {
-                    (
-                        (*id).into(),
-                        json!(gtk::accelerator_name(*key, *mods).as_str()),
-                    )
-                })
-                .collect();
-            if u.save_preferences(&[("shortcuts", Value::Object(values))], &[]) {
-                *u.settings.shortcuts.borrow_mut() = bindings;
-                u.notice("Сочетания сохранены", false);
-            }
-        });
-        page.append(&apply);
         self.reset_section(
             page,
             "Сбросить сочетания",
@@ -2070,6 +2104,28 @@ impl Ui {
                     .collect();
             },
         );
+    }
+
+    fn assign_shortcut(&self, index: usize, binding: Binding) {
+        let mut bindings = self.settings.shortcuts.borrow().clone();
+        if bindings[index] == binding {
+            return;
+        }
+        if is_quit(binding) {
+            self.notice("Ctrl+Shift+Q уже назначено для выхода", true);
+            return;
+        }
+        if let Some(other) = bindings.iter().position(|b| *b == binding) {
+            self.notice(&format!("Сочетание уже назначено · {}", SHORTCUTS[other].2), true);
+            return;
+        }
+        bindings[index] = binding;
+        let values = SHORTCUTS.iter().zip(&bindings).map(|((_, id, _, _), (key, mods))| {
+            ((*id).into(), json!(gtk::accelerator_name(*key, *mods).as_str()))
+        }).collect();
+        if self.save_preferences(&[("shortcuts", Value::Object(values))], &[]) {
+            *self.settings.shortcuts.borrow_mut() = bindings;
+        }
     }
 
     fn connection_settings(self: &Rc<Self>, page: &gtk::Box) {
@@ -2231,7 +2287,7 @@ impl Ui {
             self.invalidate_collection("downloads");
         }
         self.restore_collections();
-        let page = self.page.borrow().clone();
+        let page = self.page.route().clone();
         if page.is_empty() {
             self.navigate(&startup_page(), true);
         } else if !matches!(page.as_str(), "settings" | "search") && !page.starts_with("search:") {
@@ -2251,6 +2307,22 @@ impl Ui {
 
     pub(super) fn install_shortcuts(self: &Rc<Self>, window: &impl IsA<gtk::Window>) {
         let is_main = window.as_ref() == self.window.upcast_ref::<gtk::Window>();
+        if is_main {
+            let outside = gtk::GestureClick::new();
+            outside.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let target = window.as_ref().downgrade();
+            outside.connect_pressed(move |_, _, x, y| {
+                if let Some(window) = target.upgrade()
+                    && let Some(field) = gtk::prelude::RootExt::focus(&window)
+                    && field.has_css_class("shortcut-editor")
+                    && let Some(hit) = window.pick(x, y, gtk::PickFlags::DEFAULT)
+                    && hit != field && !hit.is_ancestor(&field)
+                {
+                    gtk::prelude::RootExt::set_focus(&window, None::<&gtk::Widget>);
+                }
+            });
+            window.as_ref().add_controller(outside);
+        }
         let target = window.as_ref().downgrade();
         let target_window = target.clone();
         let ui = Rc::downgrade(self);
@@ -2264,8 +2336,10 @@ impl Ui {
                 !gtk::prelude::RootExt::focus(&window).is_some_and(|focus| {
                     focus.is::<gtk::Editable>()
                         || focus.is::<gtk::TextView>()
-                        || focus.has_css_class("shortcut-editor")
-                        || focus.has_css_class("media-link") && binding.1.is_empty()
+                        || focus.has_css_class("shortcut-editor") && (focus.has_css_class("recording")
+                            || binding.1.is_empty() && matches!(binding.0, gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter))
+                        || (focus.has_css_class("media-link") || focus.is_ancestor(&ui.now_artist_card.widget))
+                            && binding.1.is_empty()
                             && matches!(binding.0, gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter)
                         || focus == *ui.search.upcast_ref::<gtk::Widget>()
                         || focus.is_ancestor(&ui.search)
@@ -2307,6 +2381,11 @@ impl Ui {
             .iter()
             .position(|candidate| *candidate == binding);
         let Some(action) = action.map(|index| SHORTCUTS[index].0) else {
+            // Honour existing user assignments before the new quit shortcut.
+            if main_page && is_quit(binding) {
+                self.quit();
+                return glib::Propagation::Stop;
+            }
             return glib::Propagation::Proceed;
         };
         if !main_page && !matches!(action, Shortcut::Play) {
@@ -2372,6 +2451,16 @@ impl Ui {
         fallback: bool,
         apply: impl Fn(&Rc<Self>, bool) + 'static,
     ) {
+        let toggle = self.preference_switch(key, fallback, apply);
+        page.append(&row(title, description, &toggle));
+    }
+
+    fn preference_switch(
+        self: &Rc<Self>,
+        key: &'static str,
+        fallback: bool,
+        apply: impl Fn(&Rc<Self>, bool) + 'static,
+    ) -> gtk::Switch {
         let toggle = gtk::Switch::new();
         toggle.set_widget_name(&format!("pref-{key}"));
         toggle.set_active(pref_bool(key, fallback));
@@ -2392,7 +2481,7 @@ impl Ui {
             }
             toggle.set_active(saved.get());
         });
-        page.append(&row(title, description, &toggle));
+        toggle
     }
 
     fn choice(
@@ -2770,6 +2859,46 @@ fn normalize(key: gdk::Key, mods: gdk::ModifierType) -> Binding {
     (key.to_lower(), mods)
 }
 
+fn is_quit(binding: Binding) -> bool {
+    binding == (gdk::Key::q, gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK)
+}
+
+// Resolve a non-Latin layout through the Latin group at the same shift level.
+// Some of its keys still produce ASCII punctuation (e.g. Greek Q gives ';').
+// Keep the local key on Latin layouts, including AZERTY.
+fn latin_key(display: &gdk::Display, code: u32, level: i32, group: i32, key: gdk::Key) -> gdk::Key {
+    let Some(slots) = display.map_keyval(gdk::Key::a) else { return key };
+    let latin = |group| slots.iter().any(|slot| slot.group() == group && slot.level() == 0);
+    if latin(group) {
+        return key;
+    }
+    display.map_keycode(code).into_iter().flatten()
+        .find(|(slot, candidate)| slot.level() == level && latin(slot.group())
+            && candidate.to_unicode().is_some_and(|c| c.is_ascii_graphic()))
+        .map_or(key, |(_, candidate)| candidate)
+}
+
+fn layout_key(event: &gdk::KeyEvent) -> gdk::Key {
+    let key = event.keyval();
+    if !key.to_unicode().is_some_and(|c| !c.is_ascii() || c.is_ascii_punctuation()) {
+        return key;
+    }
+    event.display().map_or(key, |display| {
+        latin_key(&display, event.keycode(), event.level() as i32, event.layout() as i32, key)
+    })
+}
+
+fn saved_layout_key(key: gdk::Key) -> gdk::Key {
+    if key.to_unicode().is_some_and(|c| !c.is_ascii())
+        && let Some(display) = gdk::Display::default()
+        && let Some(slots) = display.map_keyval(key)
+        && let Some(slot) = slots.first()
+    {
+        return latin_key(&display, slot.keycode(), slot.level(), slot.group(), key);
+    }
+    key
+}
+
 fn allowed((key, _): Binding) -> bool {
     key != gdk::Key::VoidSymbol && key.name().is_some()
 }
@@ -2789,15 +2918,12 @@ fn watch_bindings(
     let activate_pressed = activate.clone();
     keys.connect_key_pressed(move |controller, key, _, mods| {
         pressed.set(None);
-        let binding = normalize(key, mods);
+        let event = controller.current_event().and_then(|e| e.downcast::<gdk::KeyEvent>().ok());
+        let binding = normalize(event.as_ref().map_or(key, layout_key), mods);
         if !can_press(binding) || !allowed(binding) {
             return glib::Propagation::Proceed;
         }
-        if controller
-            .current_event()
-            .and_then(|event| event.downcast::<gdk::KeyEvent>().ok())
-            .is_some_and(|event| event.is_modifier())
-        {
+        if event.is_some_and(|e| e.is_modifier()) {
             // Wait for release so a modifier can be assigned alone or held as part of a chord.
             pressed.set(Some(binding));
             return glib::Propagation::Proceed;

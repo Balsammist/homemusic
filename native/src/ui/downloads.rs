@@ -410,7 +410,7 @@ impl Ui {
             loop {
                 glib::timeout_future(Duration::from_secs(3)).await;
                 let Some(u) = ui.upgrade() else { return };
-                if u.download_watch.get() != generation || u.page.borrow().as_str() != "download_jobs" { return; }
+                if u.download_watch.get() != generation || u.page.route().as_str() != "download_jobs" { return; }
                 let api = u.api.clone();
                 let (send, receive) = async_channel::bounded(1);
                 if !u.net.run(move || {
@@ -419,9 +419,9 @@ impl Ui {
                 }) { continue; }
                 drop(u);
                 let (Some(u), Ok(jobs)) = (ui.upgrade(), receive.recv().await) else { return };
-                if u.download_watch.get() != generation || u.page.borrow().as_str() != "download_jobs" { return; }
+                if u.download_watch.get() != generation || u.page.route().as_str() != "download_jobs" { return; }
                 if let Ok(jobs) = jobs { u.download_snapshot.replace(jobs); }
-                if !u.page_loading.get() { u.refresh_download_rows(); }
+                if !u.page.loading() { u.refresh_download_rows(); }
             }
         });
     }
@@ -1183,7 +1183,7 @@ impl Ui {
                         if let Some(submit) = submit.upgrade() { submit.set_sensitive(true); }
                     } else {
                         if let Some(dialog) = dialog.upgrade() { dialog.close(); }
-                        u.notice(&format!("Добавлено в загрузки: {queued}"), false);
+                        u.download_notice(&format!("Добавлено в загрузки: {queued} · Открыть"), false);
                         let api = u.api.clone();
                         let events = u.tx.clone();
                         let extras = ["download_artwork", "download_lyrics", "download_info"]
@@ -1201,7 +1201,7 @@ impl Ui {
                                 }
                             }
                             if let Some(message) = extra_error {
-                                let _ = events.send_blocking(Event::Notice(Err(message), String::new()));
+                                let _ = events.send_blocking(Event::DownloadWarning(message));
                             }
                         });
                     }

@@ -11,7 +11,8 @@ from app.mixes.taste_snapshot import TasteEvent, TasteSnapshot, TrackMetadata
 def test_shadow_is_deterministic_and_does_not_mutate_candidates():
     now = datetime(2026, 10, 27, 12)
     event = TasteEvent(1, "one", now - timedelta(days=9), "finish", "dz:1", received_at=now)
-    snapshot = TasteSnapshot(1, (event,), metadata=(TrackMetadata("dz:1", artist="Artist", title="Song"),))
+    later = tuple(TasteEvent(1, f"later{i}", now, "finish", "dz:2") for i in range(30))
+    snapshot = TasteSnapshot(1, (event, *later), metadata=(TrackMetadata("dz:1", artist="Artist", title="Song"),))
     candidate = Cand(CatalogTrack(ref="dz:1", source="dz", id="1", title="Song", artist="Artist"),
                      gens={"favorites": 0}, sim=.9, score=42)
     before = deepcopy(candidate)
